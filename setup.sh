@@ -27,7 +27,7 @@ setup_worker() {
     esac
     command -v sudo >/dev/null 2>&1 || fail "sudo is required to install system packages."
     sudo apt-get update
-    sudo apt-get install -y openssh-server python3 git
+    sudo apt-get install -y openssh-server python3 git bash
     sudo systemctl enable --now ssh
     mkdir -p "$HOME/compute-handoff-work"
     printf '\nWorker ready. No Codex process or worker daemon was installed.\n'
@@ -53,13 +53,61 @@ install_cli() {
     fi
 
     SKILL_DIR="$HOME/.codex/skills/compute-handoff"
-    if [ ! -e "$SKILL_DIR" ]; then
+    if [ -L "$SKILL_DIR" ] || [ -L "$SKILL_DIR/SKILL.md" ]; then
+        printf 'Existing Codex skill symlink left unchanged: %s\n' "$SKILL_DIR"
+    elif [ ! -e "$SKILL_DIR" ]; then
         mkdir -p "$HOME/.codex/skills"
         cp -R "$ROOT/skills/compute-handoff" "$SKILL_DIR"
         printf 'Installed the Codex compute-handoff skill.\n'
     else
-        printf 'Existing Codex skill left unchanged: %s\n' "$SKILL_DIR"
+        mkdir -p "$SKILL_DIR"
+        if [ -f "$SKILL_DIR/SKILL.md" ] && ! cmp -s "$ROOT/skills/compute-handoff/SKILL.md" "$SKILL_DIR/SKILL.md"; then
+            cp "$SKILL_DIR/SKILL.md" "$SKILL_DIR/SKILL.md.backup-$(date -u +%Y%m%dT%H%M%SZ)"
+        fi
+        cp "$ROOT/skills/compute-handoff/SKILL.md" "$SKILL_DIR/SKILL.md"
+        printf 'Updated the Codex compute-handoff skill.\n'
     fi
+}
+
+install_mcp_config() {
+    python3 - "$HOME/.codex/config.toml" "$COMMAND_PATH" <<'PY'
+import json
+import os
+import pathlib
+import re
+import sys
+import tempfile
+
+config_path = pathlib.Path(sys.argv[1])
+command = sys.argv[2]
+if config_path.is_symlink():
+    raise SystemExit("Refusing to edit a symlinked Codex config file.")
+text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+section = re.compile(r'^\s*\[mcp_servers\.(?:compute_relay|"compute_relay")\]\s*$', re.MULTILINE)
+if section.search(text):
+    print("Existing compute_relay MCP entry left unchanged in " + str(config_path))
+else:
+    entry = (
+        "\n[mcp_servers.compute_relay]\n"
+        "command = " + json.dumps(command) + "\n"
+        "args = [\"mcp\"]\n"
+        "enabled = true\n"
+        "startup_timeout_sec = 10\n"
+        "tool_timeout_sec = 86400\n"
+    )
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix="config.", dir=str(config_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text.rstrip() + "\n" + entry)
+        os.chmod(temp_name, 0o600)
+        os.replace(temp_name, config_path)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+    print("Added compute_relay MCP server to " + str(config_path))
+print("Restart Codex to load or reload the Linux workstation tools.")
+PY
 }
 
 write_config() {
@@ -147,7 +195,8 @@ setup_mac() {
     fi
 
     write_config "$TARGET" "$KEY"
-    ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=7 "$TARGET" 'command -v python3 >/dev/null && command -v git >/dev/null && mkdir -p "$HOME/compute-handoff-work"' || fail "worker setup is incomplete; run ./setup.sh worker on Mint, then rerun this command."
+    ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=7 "$TARGET" 'command -v python3 >/dev/null && command -v git >/dev/null && command -v bash >/dev/null && mkdir -p "$HOME/compute-handoff-work"' || fail "worker setup is incomplete; run ./setup.sh worker on Mint, then rerun this command."
+    install_mcp_config
     "$HOME/.local/bin/compute-handoff" status
     printf '\nMac controller connected to %s.\n' "$TARGET"
 }
