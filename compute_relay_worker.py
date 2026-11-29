@@ -557,6 +557,53 @@ def clone_project(repo_url, branch, target, workspace, limits, job_token=None, e
             shutil.rmtree(temporary_dir)
 
 
+
+def create_worktree(request, workspace, snapshot):
+    reasons = resource_reasons(snapshot, request["limits"])
+    if reasons:
+        return {"ok": False, "error": "Resource gate declined worktree creation: " + "; ".join(reasons), "status": snapshot}
+    task = request.get("task_name")
+    if not isinstance(task, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", task):
+        raise ValueError("task_name must contain 1-64 letters, digits, dots, underscores or hyphens, and start with a letter or digit.")
+    base, project = project_directory(workspace, request.get("project_path"))
+    if not project.is_dir() or not (project / ".git").exists():
+        raise ValueError("project_path must be the root of a Git checkout within the remote workspace.")
+    top = pathlib.Path(git_output(project, "rev-parse", "--show-toplevel")).resolve()
+    if top != project:
+        raise ValueError("project_path must be the root of its Git checkout.")
+    requested_commit = request.get("base_commit")
+    if requested_commit is not None and (not isinstance(requested_commit, str) or not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", requested_commit)):
+        raise ValueError("base_commit must be a full Git commit hash.")
+    revision = requested_commit or "HEAD"
+    commit = git_output(project, "rev-parse", "--verify", "--end-of-options", revision + "^{commit}")
+    if requested_commit and commit.lower() != requested_commit.lower():
+        raise ValueError("base_commit did not resolve to the requested commit.")
+    source_dirty = bool(git_output(project, "status", "--porcelain", "--untracked-files=all"))
+    root = base / ".compute-relay-worktrees"
+    if root.is_symlink():
+        raise ValueError("The managed worktree directory is a symlink; left it untouched.")
+    root.mkdir(exist_ok=True)
+    target = root / (task + "-" + uuid.uuid4().hex[:12])
+    if target.exists() or target.is_symlink():
+        raise RuntimeError("Worktree target already exists; left it untouched.")
+    token = request.get("job_token") or uuid.uuid4().hex
+    try:
+        with job_lock():
+            result = run_process(
+                ["git", "worktree", "add", "--detach", "--", str(target), commit],
+                project, 120, request["limits"], str(base), token,
+            )
+        if not result.get("ok") or result.get("exit_code") != 0:
+            detail = result.get("error") or (result.get("stderr") or "Git worktree creation failed.")[-4000:]
+            return {"ok": False, "error": detail + " Check this path for a partial worktree: " + str(target), "status": snapshot}
+        return {"ok": True, "worktree": {
+            "path": str(target), "project_path": str(project), "base_commit": commit,
+            "source_dirty": source_dirty, "source_changes_copied": False,
+        }}
+    finally:
+        clear_job(token)
+
+
 def run_remote_command(request, workspace, snapshot):
     command = request.get("command")
     if not isinstance(command, str) or not command.strip() or "\x00" in command:
@@ -714,6 +761,8 @@ def main():
             result = write_file(request, workspace)
         elif op == "exec":
             result = run_remote_command(request, workspace, snapshot)
+        elif op == "worktree_create":
+            result = create_worktree(request, workspace, snapshot)
         elif op == "project_setup":
             reasons = resource_reasons(snapshot, request["limits"])
             if reasons:

@@ -26,6 +26,34 @@ LIMITS = {
 
 
 class ComputeRelayTests(unittest.TestCase):
+    def test_browser_mcp_bridges_over_configured_ssh(self):
+        config = compute_handoff.default_config()
+        config["identity_file"] = "/tmp/test-key"
+        with patch.object(compute_handoff.subprocess, "call", return_value=0) as call:
+            self.assertEqual(compute_handoff.cmd_browser_mcp(config), 0)
+        args = call.call_args.args[0]
+        self.assertEqual(args[0:2], ["ssh", "-T"])
+        self.assertIn("/tmp/test-key", args)
+        self.assertIn("IdentitiesOnly=yes", args)
+        self.assertEqual(args[-2], "dell")
+        self.assertEqual(args[-1], "exec python3 ~/.local/share/compute-relay-browser/relay_browser.py serve")
+
+    def test_desktop_mcp_returns_images_and_surfaces_errors(self):
+        config = compute_handoff.default_config()
+        screenshot = {"ok": True, "screenshot": {"mime_type": "image/jpeg", "width": 10, "height": 5, "data": "aGVsbG8="}}
+        response = {"ok": True, "exit_code": 0, "stdout": json.dumps(screenshot), "stderr": "", "output_truncated": False}
+        with patch.object(compute_handoff, "request_worker", return_value=response) as request:
+            result = compute_handoff.mcp_tool_call("remote_desktop", {"op": "screenshot"}, config, job_token="b" * 32)
+        self.assertEqual(result["content"][1], {"type": "image", "mimeType": "image/jpeg", "data": "aGVsbG8="})
+        self.assertIn("/usr/bin/python3 -c", request.call_args.args[1]["command"])
+        self.assertEqual(json.loads(request.call_args.args[1]["stdin"]), {"op": "screenshot"})
+        response["exit_code"] = 1
+        response["stdout"] = json.dumps({"ok": False, "error": "stale target"})
+        with patch.object(compute_handoff, "request_worker", return_value=response):
+            result = compute_handoff.mcp_tool_call("remote_desktop", {"op": "action"}, config)
+        self.assertTrue(result["isError"])
+        self.assertIn("stale target", result["content"][0]["text"])
+
     def test_default_config_includes_disk_reserve(self):
         self.assertEqual(compute_handoff.default_config()["limits"]["min_free_gib"], 2.0)
 
@@ -59,6 +87,7 @@ class ComputeRelayTests(unittest.TestCase):
         responses = [json.loads(line) for line in result.stdout.splitlines()]
         self.assertEqual(responses[0]["result"]["protocolVersion"], "2026-07-28")
         self.assertIn("remote_project_setup", [tool["name"] for tool in responses[1]["result"]["tools"]])
+        self.assertIn("remote_worktree_create", [tool["name"] for tool in responses[1]["result"]["tools"]])
 
     def test_load_config_rejects_negative_reserves(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -172,6 +201,54 @@ class ComputeRelayTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "local changes"):
                 worker.clone_project(str(source), "main", "project", str(workspace), LIMITS, uuid.uuid4().hex)
             self.assertEqual(marker.read_text(encoding="utf-8"), "keep me\n")
+
+    def test_remote_worktree_is_isolated_and_never_copies_dirty_source(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}), patch.object(worker, "live_resource_reasons", return_value=[]):
+            root = Path(directory)
+            workspace = root / "workspace"
+            source = workspace / "project"
+            source.mkdir(parents=True)
+            subprocess.run(["git", "init", "--initial-branch=main", str(source)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(source), "config", "user.name", "Compute Relay Test"], check=True)
+            subprocess.run(["git", "-C", str(source), "config", "user.email", "test@example.invalid"], check=True)
+            (source / "tracked.txt").write_text("committed\\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(source), "add", "tracked.txt"], check=True)
+            subprocess.run(["git", "-C", str(source), "commit", "-m", "initial"], check=True, capture_output=True)
+            commit = subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+            (source / "tracked.txt").write_text("unsaved user change\\n", encoding="utf-8")
+            (source / "new.txt").write_text("unsaved file\\n", encoding="utf-8")
+            request = {"project_path": "project", "task_name": "review", "base_commit": commit, "limits": LIMITS}
+            result = worker.create_worktree(request, str(workspace), worker.sample(str(workspace)))
+            self.assertTrue(result["ok"], result)
+            info = result["worktree"]
+            worktree = Path(info["path"])
+            self.assertEqual(info["base_commit"], commit)
+            self.assertTrue(info["source_dirty"])
+            self.assertFalse(info["source_changes_copied"])
+            self.assertEqual((worktree / "tracked.txt").read_text(encoding="utf-8"), "committed\\n")
+            self.assertFalse((worktree / "new.txt").exists())
+            (worktree / "tracked.txt").write_text("agent change\\n", encoding="utf-8")
+            self.assertEqual((source / "tracked.txt").read_text(encoding="utf-8"), "unsaved user change\\n")
+            another = worker.create_worktree(request, str(workspace), worker.sample(str(workspace)))
+            self.assertNotEqual(another["worktree"]["path"], info["path"])
+            with self.assertRaisesRegex(ValueError, "task_name"):
+                worker.create_worktree({**request, "task_name": "../escape"}, str(workspace), worker.sample(str(workspace)))
+            with self.assertRaisesRegex(ValueError, "full Git commit"):
+                worker.create_worktree({**request, "base_commit": "HEAD"}, str(workspace), worker.sample(str(workspace)))
+            with self.assertRaisesRegex(ValueError, "inside the configured remote workspace"):
+                worker.create_worktree({**request, "project_path": str(root)}, str(workspace), worker.sample(str(workspace)))
+
+    def test_worktree_mcp_call_forwards_request(self):
+        config = compute_handoff.default_config()
+        with patch.object(compute_handoff, "request_worker", return_value={"ok": True, "worktree": {"path": "/tmp/remote"}}) as request:
+            result = compute_handoff.mcp_tool_call("remote_worktree_create", {
+                "project_path": "project", "task_name": "fix", "base_commit": "a" * 40,
+            }, config, job_token="b" * 32)
+        self.assertNotIn("isError", result)
+        payload = request.call_args.args[1]
+        self.assertEqual(payload["op"], "worktree_create")
+        self.assertEqual(payload["base_commit"], "a" * 40)
+        self.assertEqual(payload["job_token"], "b" * 32)
 
     def test_mcp_cancel_notification_suppresses_cancelled_tool_response(self):
         cancelled = threading.Event()

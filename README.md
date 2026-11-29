@@ -2,22 +2,41 @@
 
 **Keep the Codex app on your Mac. Let it work on a Linux laptop over SSH.** Compute Relay gives Codex remote file, Git-project, and command tools for a connected Linux machine, so project inspection, edits, builds, and other command-line work can use that machine's CPU, RAM, storage, environment, and installed software.
 
-The Mac runs the Codex app and tool bridge. Model inference runs wherever the configured provider runs; Compute Relay does not move inference onto the Linux worker or pool memory between devices.
+The Mac runs the Codex app, its subagents, and the tool bridge. Model inference runs wherever the configured provider runs; Compute Relay does not move inference onto the Linux worker or pool memory between devices. Linux does not need a Codex installation or login.
 
 ## How it works
 
 ```mermaid
 flowchart LR
-    A[Codex app and agent tools<br/>Mac] -->|remote MCP tool call| B[Compute Relay MCP bridge<br/>Mac]
-    A -->|model inference<br/>configured provider| E[Model provider]
-    B -->|SSH over Wi-Fi, Ethernet, or VPN| C[Linux Mint laptop<br/>one-shot worker]
-    C --> D[Remote files, Git, shell commands,<br/>build and project tools]
-    D -->|result, output, or file contents| C
+    A[Codex app and main agent<br/>Mac] --> F[Codex subagent<br/>Mac]
+    A -->|model requests| E[Configured model provider]
+    F -->|model requests| E
+    F -->|MCP tool calls| B[Compute Relay bridge<br/>Mac]
+    B -->|SSH over Wi-Fi, Ethernet, or VPN| C[Linux laptop]
+    C --> D[Files, Git worktrees, commands,<br/>builds, apps and browser]
+    D -->|results and changes| C
     C -->|SSH response| B
-    B --> A
+    B --> F
+    F -->|summary| A
 ```
 
 Codex connects to a local stdio MCP server. The bridge sends each request to the Linux worker over SSH and returns its result. There is no persistent Compute Relay daemon on Linux; the regular SSH service starts at boot, and the worker process exits after each request.
+
+
+## Delegating to the Linux worker
+
+When a task has independent work and Codex permits delegation, the main agent can assign it to a Codex subagent. The subagent remains part of the Mac session and uses Compute Relay for Linux file and command operations. The model may run at a remote provider. For project edits, the agent creates a separate Linux Git worktree and reports its path, base commit, changed files and test results. The worktree starts from a committed revision; uncommitted or untracked changes in either checkout are not copied.
+
+For example, ask Codex: “Delegate the tests and implementation to the Linux worker in its own worktree, then report the changes and test results.” To create one manually after cloning a project:
+
+```sh
+compute-handoff project https://github.com/OWNER/PROJECT.git --branch main
+compute-handoff worktree '~/compute-handoff-work/PROJECT' my-task
+```
+
+Optional `--base-commit FULL_COMMIT_HASH` pins a commit already present in the Linux clone. Each invocation creates a new detached worktree under `~/compute-handoff-work/.compute-relay-worktrees/`. Nothing is automatically merged into the Mac checkout; inspect the reported worktree and explicitly choose how to bring the changes back.
+
+Codex subagents share the host's available tools; the relay's instructions guide their tool choices but do not technically prevent use of Mac tools or force delegation. Compute Relay serializes its resource-intensive Linux commands, so simultaneous subagents may need to retry when another job is running. If the worker is unavailable, the skill tells Codex to report the issue rather than silently do project work on the Mac.
 
 ## What Codex can do on Linux
 
@@ -30,6 +49,8 @@ Setup registers these MCP tools in Codex's shared configuration on the Mac:
 | `remote_read_file` | Read a UTF-8 text file from Linux. |
 | `remote_write_file` | Create or replace a UTF-8 text file on Linux. |
 | `remote_project_setup` | Clone a Git repository into the Linux workspace, or verify an existing clean checkout. |
+| `remote_worktree_create` | Create an isolated Linux worktree for a delegated task at a committed revision. |
+| `remote_desktop` | Inspect accessible Linux apps, perform verified actions, and take screenshots. |
 | `remote_exec` | Run a Bash login-shell command on Linux as the configured SSH user. |
 
 `remote_exec` can run normal Linux development tools, such as Git, compilers, test runners, data-processing tools, and software installed for local inference. It is not limited to small helper scripts. MCP clients that provide a progress token receive live output snippets and running updates while a command runs. Codex can use the remote file tools to inspect and edit code between command runs; project files remain on Linux across turns.
@@ -37,6 +58,15 @@ Setup registers these MCP tools in Codex's shared configuration on the Mac:
 The server instructions direct Codex to use these tools for project files and commands. Restart Codex after setup so it loads the MCP server. In a new task, provide the Git URL and branch if needed; Codex can use `remote_project_setup` to clone a missing project, then inspect and work on that returned Linux path. A dirty or mismatched existing checkout is left untouched and reported.
 
 The tool instructions guide Codex but cannot disable its other Mac tools. For Linux-only project work, tell Codex to stop and report if the remote tools are unavailable.
+
+
+## Browser and desktop access
+
+If Firefox is installed, worker setup installs Mozilla's [Firefox MCP](https://github.com/mozilla/firefox-mcp) and a pinned private Node runtime in a user-owned Compute Relay directory. Mac setup registers the browser MCP server when that installation is present. It uses SSH stdio, not an exposed debugging port, and starts a separate Firefox profile on Linux when needed. It does not use your normal browser profile. An active, accessible X11 desktop session on the worker is required. To sign in, enter credentials directly in the dedicated browser window on Linux; do not put passwords in chat. The selected profile preserves its own sessions.
+
+When the tools are loaded, ask Codex to browse on Linux or interact with an accessible Linux app. For apps, `remote_desktop` can list applications, inspect their accessibility trees, invoke a verified action, read or set non-password text, and capture a screenshot. Not all apps expose accessible controls. This bridge is tested with X11; it does not provide general mouse/keyboard control or Wayland screenshots. Screenshots may include unrelated private windows, and page content or screenshots sent to the agent may reach its model provider.
+
+The browser is a separate SSH-managed session, limited to one private-profile session at a time. It checks resource reserves before starting and runs at low priority; it is not serialized with command jobs and does not have the command worker's ongoing RAM/disk watchdog. Sign-in and remote desktop handoff from the Mac are not provided by Compute Relay; sign in at the Linux display.
 
 ## Quick start
 
@@ -54,7 +84,7 @@ cd compute-relay
 ./setup.sh worker
 ```
 
-The worker setup installs Python 3, Git, and OpenSSH server, enables the `ssh` service, creates `~/compute-handoff-work`, and runs the worker doctor. Note the worker address and local SSH fingerprint it prints. Package installation uses `sudo`. No Codex installation is needed on Linux.
+The worker setup installs Python 3, Git, OpenSSH server, and Linux accessibility dependencies, enables the `ssh` service, creates `~/compute-handoff-work`, and runs the worker doctor. If Firefox is available it also installs the browser bridge and npm when required; the private browser runtime uses several hundred MiB of disk. Note the worker address and local SSH fingerprint it prints. Package installation uses `sudo`. No Codex installation is needed on Linux.
 
 If UFW blocks SSH, the Mac doctor below prints a command that permits only the Mac's current IP. You can also rerun worker setup with that address to add the same rule:
 
@@ -79,6 +109,8 @@ Setup first checks reachability and shows the network SSH fingerprint. Compare i
 Setup links `compute-handoff` into `~/.local/bin`, installs or updates the Codex skill, creates or reuses an SSH key, adds its **public** key to the Linux account, creates the remote workspace, writes the worker config, and registers the MCP server in `~/.codex/config.toml`. The private key remains on the Mac. Supplying a new worker address updates the saved target after SSH succeeds while preserving recipes and limits.
 
 Restart Codex after setup. The [Codex desktop app, CLI, and IDE extension share this MCP configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=app). If `~/.local/bin` is not on your shell's `PATH`, use `~/.local/bin/compute-handoff` for the CLI.
+
+For an existing Linux installation, pull the latest repository and run `./setup.sh browser` on Linux to install the browser bridge. Then rerun Mac setup with the worker address so it registers the browser MCP server, and restart Codex. `./doctor.py worker` reports whether browser and accessibility prerequisites are present.
 
 Keep the Mac clone at the same path because `~/.local/bin/compute-handoff` links to it. To upgrade an existing install, pull the latest repo and rerun `./setup.sh mac your-linux-user@DELL-LAN-IP`, then restart Codex. The Linux machine runs the worker code sent through SSH, so it has no Compute Relay daemon to update.
 
@@ -123,7 +155,7 @@ Codex can clone the repository into the configured remote workspace with `remote
 
 ## Resource checks, priorities, and cancellation
 
-Before `remote_project_setup`, `remote_exec`, or a configured recipe runs, the worker checks:
+Before `remote_project_setup`, `remote_worktree_create`, `remote_exec`, or a configured recipe runs, the worker checks:
 
 - At least 1,536 MiB of available memory by default.
 - At least 2 GiB of free disk space near the workspace by default.

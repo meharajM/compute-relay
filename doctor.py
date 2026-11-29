@@ -293,6 +293,16 @@ def worker_doctor():
             report("NOTE", "UFW status needs permission; run sudo ufw status on this worker.")
     else:
         report("NOTE", "UFW is not installed; another firewall may still be active.")
+    accessibility = run(["/usr/bin/python3", "-c", "import pyatspi, gi; gi.require_version('Gdk', '3.0'); from gi.repository import Gdk"])
+    if accessibility.returncode == 0:
+        report("OK", "Linux accessibility libraries are installed; desktop control also needs an active X11 session.")
+    else:
+        report("NOTE", "Linux accessibility libraries are missing; rerun ./setup.sh worker.")
+    browser = pathlib.Path.home() / ".local/share/compute-relay-browser/relay_browser.py"
+    if browser.is_file() and not browser.is_symlink() and shutil.which("firefox"):
+        report("OK", "Dedicated Firefox browser bridge is installed.")
+    else:
+        report("NOTE", "Browser bridge is not installed; install Firefox and run ./setup.sh browser.")
     authorized = pathlib.Path.home() / ".ssh/authorized_keys"
     report("OK" if authorized.is_file() else "NOTE", "Login key file " + ("exists" if authorized.is_file() else "is not present yet; Mac setup can create it") + ": " + str(authorized))
     return 0 if listener_ok else 1

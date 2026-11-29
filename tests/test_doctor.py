@@ -99,6 +99,8 @@ class DoctorTests(unittest.TestCase):
             self.assertEqual(doctor.worker_doctor(), 0)
         self.assertIn("192.168.29.126", out.getvalue())
         self.assertIn("UFW Status: active", out.getvalue())
+        self.assertIn("Linux accessibility libraries are installed", out.getvalue())
+        self.assertIn("Browser bridge is not installed", out.getvalue())
         self.assertIn("Local SSH ED25519 fingerprint: SHA256:example", out.getvalue())
 
     def test_worker_rejects_a_loopback_only_listener(self):

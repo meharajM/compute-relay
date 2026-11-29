@@ -14,6 +14,7 @@ usage() {
 Usage:
   ./setup.sh worker [--allow-from MAC_IP]  Install worker dependencies and enable SSH
   ./setup.sh mac [user@host|alias]       Install the Mac CLI; optionally connect to a worker
+  ./setup.sh browser                     Install the optional Linux browser bridge
 EOF
 }
 
@@ -45,13 +46,19 @@ PY
     esac
     command -v sudo >/dev/null 2>&1 || fail "sudo is required to install system packages."
     sudo apt-get update
-    sudo apt-get install -y openssh-server python3 git bash
+    sudo apt-get install -y openssh-server python3 git bash python3-gi python3-pyatspi gir1.2-atspi-2.0 gir1.2-gtk-3.0
     sudo systemctl enable --now ssh
     mkdir -p "$HOME/compute-handoff-work"
     if [ -n "$ALLOW_FROM" ]; then
         sudo ufw allow proto tcp from "$ALLOW_FROM" to any port 22
     fi
     python3 "$ROOT/doctor.py" worker || fail "worker checks failed; run ./doctor.py worker for details."
+    if command -v firefox >/dev/null 2>&1; then
+        if ! command -v npm >/dev/null 2>&1; then sudo apt-get install -y npm; fi
+        python3 "$ROOT/browser/relay_browser.py" install || fail "browser setup failed; rerun ./setup.sh browser for details."
+    else
+        printf 'Firefox not found; CLI worker is ready. Install Firefox and run ./setup.sh browser for browser control.\n'
+    fi
     printf '\nWorker ready. No Codex process or worker daemon was installed.\n'
     printf 'Use the address and fingerprint above when running Mac setup.\n'
 }
@@ -93,7 +100,8 @@ install_cli() {
 }
 
 install_mcp_config() {
-    python3 - "$HOME/.codex/config.toml" "$COMMAND_PATH" <<'PY'
+    BROWSER_MODE=$1
+    python3 - "$HOME/.codex/config.toml" "$COMMAND_PATH" "$BROWSER_MODE" <<'PY'
 import json
 import os
 import pathlib
@@ -103,32 +111,39 @@ import tempfile
 
 config_path = pathlib.Path(sys.argv[1])
 command = sys.argv[2]
+browser_enabled = sys.argv[3] == "browser"
 if config_path.is_symlink():
     raise SystemExit("Refusing to edit a symlinked Codex config file.")
 text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-section = re.compile(r'^\s*\[mcp_servers\.(?:compute_relay|"compute_relay")\]\s*$', re.MULTILINE)
-if section.search(text):
-    print("Existing compute_relay MCP entry left unchanged in " + str(config_path))
-else:
-    entry = (
-        "\n[mcp_servers.compute_relay]\n"
+servers = [("compute_relay", "mcp", 10, 87000)]
+if browser_enabled:
+    servers.append(("compute_relay_browser", "browser-mcp", 30, 300))
+missing = []
+for name, argument, startup, timeout in servers:
+    section = re.compile(r'^\s*\[mcp_servers\.(?:' + re.escape(name) + r'|"' + re.escape(name) + r'")\]\s*$', re.MULTILINE)
+    if section.search(text):
+        print("Existing " + name + " MCP entry left unchanged in " + str(config_path))
+        continue
+    missing.append(
+        "\n[mcp_servers." + name + "]\n"
         "command = " + json.dumps(command) + "\n"
-        "args = [\"mcp\"]\n"
+        "args = [" + json.dumps(argument) + "]\n"
         "enabled = true\n"
-        "startup_timeout_sec = 10\n"
-        "tool_timeout_sec = 87000\n"
+        "startup_timeout_sec = " + str(startup) + "\n"
+        "tool_timeout_sec = " + str(timeout) + "\n"
     )
+if missing:
     config_path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix="config.", dir=str(config_path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(text.rstrip() + "\n" + entry)
+            stream.write(text.rstrip() + "\n" + "".join(missing))
         os.chmod(temp_name, 0o600)
         os.replace(temp_name, config_path)
     finally:
         if os.path.exists(temp_name):
             os.unlink(temp_name)
-    print("Added compute_relay MCP server to " + str(config_path))
+    print("Added " + str(len(missing)) + " Compute Relay MCP server(s) to " + str(config_path))
 print("Restart Codex to load or reload the Linux workstation tools.")
 PY
 }
@@ -222,7 +237,13 @@ setup_mac() {
 
     ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=7 "$TARGET" 'command -v python3 >/dev/null && command -v git >/dev/null && command -v bash >/dev/null && mkdir -p "$HOME/compute-handoff-work"' || fail "worker setup is incomplete; run ./setup.sh worker on Mint, then rerun this command."
     write_config "$TARGET" "$KEY"
-    install_mcp_config
+    BROWSER_MODE=
+    if ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=7 "$TARGET" 'test -f "$HOME/.local/share/compute-relay-browser/relay_browser.py"'; then
+        BROWSER_MODE=browser
+    else
+        printf 'Linux browser bridge is not installed. Run ./setup.sh browser on Linux to enable it.\n'
+    fi
+    install_mcp_config "$BROWSER_MODE"
     "$HOME/.local/bin/compute-handoff" status
     printf '\nMac controller connected to %s.\n' "$TARGET"
 }
@@ -230,6 +251,11 @@ setup_mac() {
 case "$MODE" in
     worker) setup_worker "$@" ;;
     mac) setup_mac "$@" ;;
+    browser)
+        [ "$#" -eq 1 ] || fail "browser setup takes no extra arguments."
+        [ "$(uname -s)" = "Linux" ] || fail "browser setup must run on Linux."
+        python3 "$ROOT/browser/relay_browser.py" install
+        ;;
     -h|--help|help) usage ;;
     *) usage >&2; exit 2 ;;
 esac

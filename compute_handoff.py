@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 
 CONFIG_PATH = Path.home() / ".config" / "compute-handoff" / "config.json"
 REMOTE_WORKER = Path(__file__).resolve().with_name("compute_relay_worker.py").read_text(encoding="utf-8")
+DESKTOP_ACCESSIBILITY = (Path(__file__).resolve().parent / "desktop" / "accessibility.py").read_text(encoding="utf-8")
 
 
 def default_config() -> dict[str, Any]:
@@ -114,6 +115,8 @@ def request_worker(
         timeout = int(payload.get("timeout_seconds", 3600)) + 60
     elif payload.get("op") == "project_setup":
         timeout = 360
+    elif payload.get("op") == "worktree_create":
+        timeout = 180
     else:
         timeout = 60
     try:
@@ -225,13 +228,19 @@ def request_worker(
 
 
 MCP_INSTRUCTIONS = (
-    "The Codex app/controller is on the Mac; model inference runs wherever the configured provider runs. "
+    "The Codex app and its subagents run on the Mac; model inference runs wherever the configured provider runs. "
+    "When suitable and delegation is allowed, delegate independent tasks to a Codex subagent and explicitly "
+    "instruct it to use these Linux tools for project files and commands. No Codex process is needed on Linux. "
     "Use the Linux worker as the project machine by default. Unless the user requests another machine, "
     "run remote_status before substantial work and use remote_project_setup when a Git repository must "
-    "be cloned, then use remote_list_directory, remote_read_file, remote_write_file, and remote_exec "
-    "for project files and commands. If the worker tools are unavailable, report that instead of doing "
-    "project work on the Mac. These instructions guide tool choice but cannot technically disable other "
-    "Codex tools. Commands run as the configured SSH user; remote_exec has that account's permissions. "
+    "be cloned. For delegated project edits, create a separate remote_worktree_create worktree at the "
+    "intended commit, then use remote_list_directory, remote_read_file, remote_write_file, and remote_exec "
+    "there. Report the Linux path, base commit, changes, tests and remaining work. Never assume uncommitted "
+    "Mac changes were copied. Use remote_desktop for accessible Linux GUI controls and the separate "
+    "Linux browser MCP for web interaction when available. The user enters passwords directly; do not "
+    "inspect unrelated apps or signed-in pages. If worker tools are unavailable, report that instead of doing project work "
+    "on the Mac. These instructions guide tool choice but cannot technically disable other Codex tools. "
+    "Commands run as the configured SSH user; remote_exec has that account's permissions. "
     "Each worker job is serialized, low priority, time-limited, output-bounded, and stopped if its RAM or "
     "disk reserve is crossed. Project clones use the Linux machine's Git credentials, PATH, and login "
     "environment; Mac files, uncommitted changes, and environment variables are not copied. Ask before "
@@ -297,6 +306,43 @@ MCP_TOOLS = [
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": True},
     },
     {
+        "name": "remote_worktree_create",
+        "description": "Create a new isolated, detached Git worktree on Linux for one delegated task. Starts at a committed revision, never copies uncommitted changes, and leaves the source checkout untouched.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "Root of a Git checkout inside the Linux workspace."},
+                "task_name": {"type": "string", "description": "Short task name using letters, digits, dots, underscores or hyphens."},
+                "base_commit": {"type": "string", "description": "Optional full commit hash already present on Linux; defaults to checkout HEAD."},
+            },
+            "required": ["project_path", "task_name"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "remote_desktop",
+        "description": "Inspect or control the Linux desktop using AT-SPI accessibility. List applications, inspect a bounded tree, perform a verified named action, read or set non-password text, or take a screenshot. Password entry is left to the user. Actions affect the Linux SSH user's GUI session.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["applications", "tree", "action", "read_text", "set_text", "screenshot"]},
+                "pid": {"type": "integer", "description": "Application PID from applications."},
+                "path": {"type": "array", "items": {"type": "integer"}, "description": "Accessibility path from tree."},
+                "expected_name": {"type": "string", "description": "Exact current node name from tree."},
+                "expected_role": {"type": "string", "description": "Exact current node role from tree."},
+                "action": {"type": "string", "description": "Exact action name from tree."},
+                "text": {"type": "string", "description": "Replacement non-password text for set_text."},
+                "max_depth": {"type": "integer", "minimum": 0, "maximum": 10},
+                "max_nodes": {"type": "integer", "minimum": 1, "maximum": 500},
+                "max_width": {"type": "integer", "minimum": 256, "maximum": 1600}
+            },
+            "required": ["op"],
+            "additionalProperties": False
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False}
+    },
+    {
         "name": "remote_exec",
         "description": "Run an arbitrary Bash login-shell command on Linux as the configured SSH user. Defaults to the remote workspace, checks and monitors RAM and disk reserves, applies nice +10 and ionice idle priority when available, stops the command process group on timeout or cancellation, and returns at most the last 1 MiB of each output stream. It can read or change anything that SSH user can access.",
         "inputSchema": {
@@ -341,6 +387,25 @@ def mcp_tool_call(
             "limits": config["limits"],
             "job_token": job_token,
         }
+    elif name == "remote_worktree_create":
+        payload = {
+            "op": "worktree_create",
+            "project_path": arguments.get("project_path"),
+            "task_name": arguments.get("task_name"),
+            "base_commit": arguments.get("base_commit"),
+            "limits": config["limits"],
+            "job_token": job_token,
+        }
+    elif name == "remote_desktop":
+        payload = {
+            "op": "exec",
+            "command": "/usr/bin/python3 -c " + shlex.quote(DESKTOP_ACCESSIBILITY),
+            "cwd": config["remote_workdir"],
+            "stdin": json.dumps(arguments, ensure_ascii=False),
+            "timeout_seconds": 30,
+            "limits": config["limits"],
+            "job_token": job_token,
+        }
     elif name == "remote_exec":
         timeout = arguments.get("timeout_seconds", 3600)
         if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 86400:
@@ -366,6 +431,27 @@ def mcp_tool_call(
         if snapshot:
             detail += "\n" + format_status(snapshot)
         return {"content": [{"type": "text", "text": detail}], "isError": True}
+    if name == "remote_desktop":
+        if result.get("timed_out") or result.get("cancelled") or result.get("resource_stopped") or result.get("connection_lost"):
+            return {"content": [{"type": "text", "text": result.get("error", "Linux desktop operation was stopped.")}], "isError": True}
+        if result.get("output_truncated"):
+            return {"content": [{"type": "text", "text": "Linux desktop output exceeded its limit."}], "isError": True}
+        try:
+            desktop_result = json.loads(result.get("stdout", ""))
+        except (TypeError, json.JSONDecodeError):
+            return {"content": [{"type": "text", "text": "Linux desktop control returned invalid output: " + result.get("stderr", "")[-1000:]}], "isError": True}
+        if not isinstance(desktop_result, dict) or not desktop_result.get("ok") or result.get("exit_code") != 0:
+            detail = desktop_result.get("error", "Linux desktop operation failed.") if isinstance(desktop_result, dict) else "Invalid Linux desktop result."
+            return {"content": [{"type": "text", "text": detail}], "isError": True}
+        screenshot = desktop_result.get("screenshot")
+        if screenshot:
+            if not isinstance(screenshot, dict) or screenshot.get("mime_type") != "image/jpeg" or not isinstance(screenshot.get("data"), str) or len(screenshot["data"]) > 900000:
+                return {"content": [{"type": "text", "text": "Invalid Linux screenshot."}], "isError": True}
+            return {"content": [
+                {"type": "text", "text": f"Linux desktop screenshot: {screenshot.get('width')} x {screenshot.get('height')}"},
+                {"type": "image", "mimeType": "image/jpeg", "data": screenshot["data"]},
+            ]}
+        return {"content": [{"type": "text", "text": json.dumps(desktop_result, ensure_ascii=False, indent=2)}]}
     if name == "remote_status":
         text = format_status(result["status"])
     elif name == "remote_read_file":
@@ -484,7 +570,7 @@ def mcp_server(config: dict[str, Any]) -> int:
                 result = {
                     "protocolVersion": requested_version if requested_version in supported_versions else "2026-07-28",
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "compute-relay", "version": "0.3.0"},
+                    "serverInfo": {"name": "compute-relay", "version": "0.4.0"},
                     "instructions": MCP_INSTRUCTIONS,
                 }
             elif method == "ping":
@@ -504,7 +590,7 @@ def mcp_server(config: dict[str, Any]) -> int:
                 if not isinstance(name, str) or not isinstance(arguments, dict):
                     send({"jsonrpc": "2.0", "id": request_id, "result": {"content": [{"type": "text", "text": "tools/call requires a tool name and object arguments"}], "isError": True}})
                     continue
-                token = uuid.uuid4().hex if name in ("remote_exec", "remote_project_setup") else None
+                token = uuid.uuid4().hex if name in ("remote_exec", "remote_project_setup", "remote_worktree_create", "remote_desktop") else None
                 metadata = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
                 progress_token = metadata.get("progressToken")
                 if isinstance(progress_token, bool) or not isinstance(progress_token, (str, int)):
@@ -568,6 +654,25 @@ def cmd_init(args: argparse.Namespace) -> int:
     os.chmod(path, 0o600)
     print(f"Created {path}. Edit ssh_host and remote_workdir before connecting.")
     return 0
+
+
+
+def cmd_browser_mcp(config: dict[str, Any]) -> int:
+    ssh_cmd = [
+        "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=7",
+        "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
+    ]
+    if config.get("identity_file"):
+        ssh_cmd.extend(["-i", os.path.expanduser(config["identity_file"]), "-o", "IdentitiesOnly=yes"])
+    ssh_cmd.extend([
+        config["ssh_host"],
+        "exec python3 ~/.local/share/compute-relay-browser/relay_browser.py serve",
+    ])
+    try:
+        return subprocess.call(ssh_cmd)
+    except FileNotFoundError:
+        print("OpenSSH client not found.", file=sys.stderr)
+        return 1
 
 
 def cmd_status(config: dict[str, Any]) -> int:
@@ -635,6 +740,21 @@ def cmd_project(config: dict[str, Any], repo_url: str, branch: str | None, path:
     project = response["project"]
     action = "cloned" if project["cloned"] else "verified"
     print(f"Project {action}: {project['path']} ({project['branch']} @ {project['commit'][:12]})")
+    return 0
+
+
+
+def cmd_worktree(config: dict[str, Any], project_path: str, task_name: str, base_commit: str | None) -> int:
+    response = request_worker(config, {
+        "op": "worktree_create", "project_path": project_path, "task_name": task_name,
+        "base_commit": base_commit, "limits": config["limits"], "job_token": uuid.uuid4().hex,
+    })
+    if not response.get("ok"):
+        print(response.get("error", "Remote worktree creation failed."), file=sys.stderr)
+        if response.get("status"):
+            print(format_status(response["status"]), file=sys.stderr)
+        return 1
+    print(json.dumps(response["worktree"], ensure_ascii=False, indent=2))
     return 0
 
 
@@ -761,6 +881,7 @@ def main() -> int:
     doctor = sub.add_parser("doctor", help="diagnose Mac setup and the SSH connection")
     doctor.add_argument("target", nargs="?", help="optional worker SSH alias or user@host")
     sub.add_parser("mcp", help="serve remote Linux file and command tools to Codex over stdio")
+    sub.add_parser("browser-mcp", help="bridge the Linux Firefox MCP server over SSH")
     remote_exec = sub.add_parser("exec", help="run an arbitrary resource-gated Bash command on Linux")
     remote_exec.add_argument("--cwd", help="Linux working directory (default: configured remote workspace)")
     remote_exec.add_argument("--timeout-seconds", type=int, default=3600, help="command timeout from 1 to 86400 seconds")
@@ -770,6 +891,10 @@ def main() -> int:
     project.add_argument("repo_url", help="credential-free Git URL reachable from Linux")
     project.add_argument("--branch", help="optional branch to clone or verify")
     project.add_argument("--path", help="optional project directory under the remote workspace")
+    worktree = sub.add_parser("worktree", help="create an isolated Git worktree on the Linux worker")
+    worktree.add_argument("project_path", help="root of a Git checkout inside the remote workspace")
+    worktree.add_argument("task_name", help="short name for the delegated task")
+    worktree.add_argument("--base-commit", help="optional full commit hash present on Linux")
     run = sub.add_parser("run", help="run a named configured recipe on the remote worker")
     run.add_argument("recipe")
     run.add_argument("--project", metavar="PATH", help="clone/use this local Git project at the same commit on the Dell")
@@ -788,10 +913,14 @@ def main() -> int:
         return cmd_status(config)
     if args.command == "mcp":
         return mcp_server(config)
+    if args.command == "browser-mcp":
+        return cmd_browser_mcp(config)
     if args.command == "exec":
         return cmd_exec(config, args.remote_command, args.cwd, args.timeout_seconds, args.stdin)
     if args.command == "project":
         return cmd_project(config, args.repo_url, args.branch, args.path)
+    if args.command == "worktree":
+        return cmd_worktree(config, args.project_path, args.task_name, args.base_commit)
     return cmd_run(config, args.recipe, args.yes, args.project)
 
 
