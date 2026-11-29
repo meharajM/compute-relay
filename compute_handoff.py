@@ -758,6 +758,8 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="create an example config without overwriting an existing one")
     sub.add_parser("status", help="inspect remote resources and largest processes")
+    doctor = sub.add_parser("doctor", help="diagnose Mac setup and the SSH connection")
+    doctor.add_argument("target", nargs="?", help="optional worker SSH alias or user@host")
     sub.add_parser("mcp", help="serve remote Linux file and command tools to Codex over stdio")
     remote_exec = sub.add_parser("exec", help="run an arbitrary resource-gated Bash command on Linux")
     remote_exec.add_argument("--cwd", help="Linux working directory (default: configured remote workspace)")
@@ -775,6 +777,12 @@ def main() -> int:
     args = parser.parse_args()
     if args.command == "init":
         return cmd_init(args)
+    if args.command == "doctor":
+        command = [sys.executable, str(Path(__file__).resolve().with_name("doctor.py")), "mac"]
+        if args.target:
+            command.append(args.target)
+        command.extend(["--config", args.config])
+        return subprocess.call(command)
     config = load_config(Path(args.config).expanduser())
     if args.command == "status":
         return cmd_status(config)

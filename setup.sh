@@ -12,12 +12,30 @@ fail() {
 usage() {
     cat <<'EOF'
 Usage:
-  ./setup.sh worker                 Install Mint worker dependencies and enable SSH
-  ./setup.sh mac [user@host|alias]  Install the Mac CLI; optionally connect to a worker
+  ./setup.sh worker [--allow-from MAC_IP]  Install worker dependencies and enable SSH
+  ./setup.sh mac [user@host|alias]       Install the Mac CLI; optionally connect to a worker
 EOF
 }
 
 setup_worker() {
+    ALLOW_FROM=
+    if [ "$#" -eq 3 ] && [ "$2" = "--allow-from" ]; then
+        ALLOW_FROM=$3
+        command -v python3 >/dev/null 2>&1 || fail "Python 3 is required to validate the Mac address."
+        python3 - "$ALLOW_FROM" <<'PY' || fail "--allow-from must be a unicast IPv4 address."
+import ipaddress, sys
+try:
+    ip = ipaddress.ip_address(sys.argv[1])
+    if ip.version != 4 or ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_reserved:
+        raise ValueError("not a unicast IPv4 address")
+except ValueError:
+    sys.exit(1)
+PY
+        command -v ufw >/dev/null 2>&1 || fail "UFW is not installed; configure the worker firewall manually."
+    elif [ "$#" -ne 1 ]; then
+        usage >&2
+        exit 2
+    fi
     [ "$(uname -s)" = "Linux" ] || fail "worker setup must run on Linux Mint."
     [ -r /etc/os-release ] || fail "cannot identify this Linux distribution."
     . /etc/os-release
@@ -30,15 +48,20 @@ setup_worker() {
     sudo apt-get install -y openssh-server python3 git bash
     sudo systemctl enable --now ssh
     mkdir -p "$HOME/compute-handoff-work"
+    if [ -n "$ALLOW_FROM" ]; then
+        sudo ufw allow proto tcp from "$ALLOW_FROM" to any port 22
+    fi
+    python3 "$ROOT/doctor.py" worker || fail "worker checks failed; run ./doctor.py worker for details."
     printf '\nWorker ready. No Codex process or worker daemon was installed.\n'
-    printf 'SSH service is enabled. LAN address: %s\n' "$(hostname -I 2>/dev/null | awk '{print $1}')"
-    printf 'Next, run ./setup.sh mac user@<LAN-address> on the Mac.\n'
+    printf 'Use the address and fingerprint above when running Mac setup.\n'
 }
 
 install_cli() {
     [ "$(uname -s)" = "Darwin" ] || fail "Mac setup must run on macOS."
     command -v python3 >/dev/null 2>&1 || fail "Python 3 is required. Install it first, then rerun setup."
     command -v ssh >/dev/null 2>&1 || fail "OpenSSH client is required."
+    command -v ssh-keygen >/dev/null 2>&1 || fail "OpenSSH ssh-keygen is required."
+    command -v git >/dev/null 2>&1 || fail "Git is required. Install it first, then rerun setup."
     python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' || fail "Python 3.10 or newer is required."
 
     BIN_DIR="$HOME/.local/bin"
@@ -133,7 +156,7 @@ else:
     data = json.loads(example_path.read_text(encoding="utf-8"))
 existing_host = data.get("ssh_host")
 if existing_host not in (None, "dell", target):
-    raise SystemExit(f"Config already points to {existing_host!r}; edit it manually instead of replacing that worker.")
+    print(f"Updating configured worker from {existing_host!r} to {target!r}.")
 data["ssh_host"] = target
 data["identity_file"] = identity_file
 if data.get("remote_workdir") in (None, "/home/your-user/compute-handoff-work"):
@@ -154,6 +177,7 @@ PY
 }
 
 setup_mac() {
+    [ "$#" -le 2 ] || fail "provide at most one worker address."
     TARGET=${2:-}
     install_cli
     if [ -z "$TARGET" ]; then
@@ -171,6 +195,8 @@ setup_mac() {
         -*|*[!A-Za-z0-9_.@-]*) fail "worker must be an SSH alias or user@host without spaces." ;;
     esac
 
+    python3 "$ROOT/doctor.py" mac "$TARGET" --preflight || fail "worker preflight failed; run ./doctor.py mac $TARGET for details."
+
     mkdir -p "$HOME/.ssh"
     chmod 700 "$HOME/.ssh"
     KEY="$HOME/.ssh/id_ed25519"
@@ -186,23 +212,23 @@ setup_mac() {
         ssh-add --apple-use-keychain "$KEY" >/dev/null 2>&1 || ssh-add "$KEY" >/dev/null 2>&1 || true
     fi
 
-    if ! ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5 "$TARGET" true >/dev/null 2>&1; then
+    if ! ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 "$TARGET" true >/dev/null 2>&1; then
         if command -v ssh-copy-id >/dev/null 2>&1; then
-            ssh-copy-id -i "$KEY.pub" "$TARGET"
+            ssh-copy-id -o StrictHostKeyChecking=ask -o ConnectTimeout=7 -o ConnectionAttempts=1 -i "$KEY.pub" "$TARGET" || fail "SSH key installation failed; run ./doctor.py mac $TARGET for details."
         else
-            cat "$KEY.pub" | ssh -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive -o ConnectTimeout=7 "$TARGET" 'umask 077; mkdir -p "$HOME/.ssh"; touch "$HOME/.ssh/authorized_keys"; key=$(cat); grep -qxF "$key" "$HOME/.ssh/authorized_keys" || printf "%s\n" "$key" >> "$HOME/.ssh/authorized_keys"; chmod 700 "$HOME/.ssh"; chmod 600 "$HOME/.ssh/authorized_keys"'
+            cat "$KEY.pub" | ssh -o StrictHostKeyChecking=ask -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive -o ConnectTimeout=7 "$TARGET" 'umask 077; mkdir -p "$HOME/.ssh"; touch "$HOME/.ssh/authorized_keys"; key=$(cat); grep -qxF "$key" "$HOME/.ssh/authorized_keys" || printf "%s\n" "$key" >> "$HOME/.ssh/authorized_keys"; chmod 700 "$HOME/.ssh"; chmod 600 "$HOME/.ssh/authorized_keys"'
         fi
     fi
 
+    ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=7 "$TARGET" 'command -v python3 >/dev/null && command -v git >/dev/null && command -v bash >/dev/null && mkdir -p "$HOME/compute-handoff-work"' || fail "worker setup is incomplete; run ./setup.sh worker on Mint, then rerun this command."
     write_config "$TARGET" "$KEY"
-    ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=7 "$TARGET" 'command -v python3 >/dev/null && command -v git >/dev/null && command -v bash >/dev/null && mkdir -p "$HOME/compute-handoff-work"' || fail "worker setup is incomplete; run ./setup.sh worker on Mint, then rerun this command."
     install_mcp_config
     "$HOME/.local/bin/compute-handoff" status
     printf '\nMac controller connected to %s.\n' "$TARGET"
 }
 
 case "$MODE" in
-    worker) setup_worker ;;
+    worker) setup_worker "$@" ;;
     mac) setup_mac "$@" ;;
     -h|--help|help) usage ;;
     *) usage >&2; exit 2 ;;

@@ -46,13 +46,23 @@ The public repository is [github.com/meharajM/compute-relay](https://github.com/
 
 On Linux Mint or another Debian/Ubuntu-based distribution:
 
+If Git is not installed yet, install it first with `sudo apt-get update && sudo apt-get install -y git`.
+
 ```sh
 git clone https://github.com/meharajM/compute-relay.git
 cd compute-relay
 ./setup.sh worker
 ```
 
-The worker setup installs Python 3, Git, and OpenSSH server, enables the `ssh` service, creates `~/compute-handoff-work`, and prints the laptop's LAN address. Package installation uses `sudo`. The script does not change firewall rules. No Codex installation is needed on Linux.
+The worker setup installs Python 3, Git, and OpenSSH server, enables the `ssh` service, creates `~/compute-handoff-work`, and runs the worker doctor. Note the worker address and local SSH fingerprint it prints. Package installation uses `sudo`. No Codex installation is needed on Linux.
+
+If UFW blocks SSH, the Mac doctor below prints a command that permits only the Mac's current IP. You can also rerun worker setup with that address to add the same rule:
+
+```sh
+./setup.sh worker --allow-from MAC_IP
+```
+
+Replace `MAC_IP` with the Mac's actual address. Setup does not enable or disable UFW and changes no firewall rules unless `--allow-from` is supplied. A rule tied to an address must be updated if the Mac receives a different IP.
 
 ### 2. Connect Codex on the Mac
 
@@ -64,13 +74,34 @@ cd compute-relay
 ./setup.sh mac your-linux-user@DELL-LAN-IP
 ```
 
-The setup links `compute-handoff` into `~/.local/bin`, installs or updates the Codex skill, creates or reuses an SSH key, adds its **public** key to the Linux account, creates the remote workspace, writes the worker config, and registers the MCP server in `~/.codex/config.toml`. The initial SSH connection may ask you to trust the host key and enter the Linux account password once. The private key remains on the Mac.
+Setup first checks reachability and shows the network SSH fingerprint. Compare it with the local fingerprint printed on Linux. If the SSH prompt shows the same fingerprint, confirm it; do not accept a different fingerprint. The first login may also ask for the Linux account password in the Mac terminal.
+
+Setup links `compute-handoff` into `~/.local/bin`, installs or updates the Codex skill, creates or reuses an SSH key, adds its **public** key to the Linux account, creates the remote workspace, writes the worker config, and registers the MCP server in `~/.codex/config.toml`. The private key remains on the Mac. Supplying a new worker address updates the saved target after SSH succeeds while preserving recipes and limits.
 
 Restart Codex after setup. The [Codex desktop app, CLI, and IDE extension share this MCP configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=app). If `~/.local/bin` is not on your shell's `PATH`, use `~/.local/bin/compute-handoff` for the CLI.
 
 Keep the Mac clone at the same path because `~/.local/bin/compute-handoff` links to it. To upgrade an existing install, pull the latest repo and rerun `./setup.sh mac your-linux-user@DELL-LAN-IP`, then restart Codex. The Linux machine runs the worker code sent through SSH, so it has no Compute Relay daemon to update.
 
 The Mac needs Python 3.10+, Git, and the OpenSSH client. The worker needs Python 3, Git, Bash, and OpenSSH server. The tools use the worker's Bash login environment, environment variables, Git credentials, and `PATH`.
+
+### Check or troubleshoot setup
+
+Run the doctor from the repository on Linux:
+
+```sh
+./doctor.py worker
+```
+
+It reports SSH service and listener status, network addresses, a local host fingerprint, and UFW status when available. It does not change keys or firewall rules. If UFW status requires a password, run `sudo ufw status` separately.
+
+On the Mac, use the saved target or provide one explicitly:
+
+```sh
+compute-handoff doctor
+compute-handoff doctor your-linux-user@DELL-LAN-IP
+```
+
+The Mac doctor checks the SSH route and port, displays an **unverified** network fingerprint to compare with the Linux doctor, and checks key-based login. After login, it checks the Codex MCP entry and worker resources. It never accepts a host key or installs credentials. A nonzero exit means setup needs attention; an absent or disabled MCP entry also requires attention. A restart may still be needed to load an existing entry into Codex.
 
 ### 3. Start remote work
 
@@ -141,7 +172,7 @@ Project-aware recipe runs (`--project PATH`) remain available for clean, pushed 
 ## Network and security
 
 - Wi-Fi works when both devices can reach each other on the LAN. Guest networks may isolate devices; a trusted VPN can connect devices across networks.
-- SSH stays private to the LAN or VPN. Setup does not open firewall ports or expose a public service.
+- SSH uses the configured network. Setup changes UFW rules only when `worker --allow-from MAC_IP` is explicitly supplied; keep SSH restricted to trusted networks.
 - The MCP bridge runs on the Mac and uses the configured SSH key. Git operations execute on Linux and use that machine's Git credentials.
 - Remote commands run as the Linux SSH account. Treat `remote_exec` as remote shell access with the same privileges as that account.
 - MCP cancellation, timeout, resource guard, and disconnect cleanup stop only the Compute Relay command process group. They do not sandbox the SSH account or constrain shell commands to the workspace.
@@ -163,6 +194,8 @@ Compute Relay focuses on giving the Mac-hosted agent remote files and command ex
 
 | Symptom | Check |
 | --- | --- |
+| Setup times out at `ssh-copy-id` | Run `compute-handoff doctor user@WORKER_IP` on the Mac and `./doctor.py worker` on Linux. Check the reported address and UFW rule; do not disable the firewall. |
+| SSH host key is unknown or changed | Compare the Mac's fingerprint with the worker doctor's local fingerprint. Investigate a changed key before accepting it. |
 | MCP tools do not appear | Restart Codex. Check `~/.codex/config.toml` for the `mcp_servers.compute_relay` entry and confirm its command points to `~/.local/bin/compute-handoff`. |
 | `Connection refused` | On Mint, run `sudo systemctl status ssh`; confirm the Mac has the current LAN address and the Wi-Fi does not isolate clients. |
 | `Permission denied` | Confirm the Linux username, SSH key, and Linux account's `~/.ssh/authorized_keys`. |
@@ -172,7 +205,7 @@ Compute Relay focuses on giving the Mac-hosted agent remote files and command ex
 
 ## Development
 
-The controller and MCP bridge use Python's standard library and have no third-party Python dependencies. Run local tests with `python3 -m unittest discover -s tests`. Setup help is available with `./setup.sh --help`.
+The controller, doctor, and MCP bridge use Python's standard library and have no third-party Python dependencies. Run local tests with `python3 -m unittest discover -s tests`. Setup help is available with `./setup.sh --help`.
 
 ## License
 
