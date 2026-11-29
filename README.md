@@ -1,78 +1,159 @@
 # Compute Relay
 
-Compute Relay is a small Mac-side CLI for handing configured commands to a Linux laptop over SSH. Codex stays on the Mac; the Dell runs the selected command with its own CPU, RAM, exported environment, PATH, Git, and project tools. The project name follows the relay/worker naming used by other open-source compute and agent tools while describing this narrower SSH-based handoff.
+**Hand a configured command from your Mac to a Linux laptop over SSH.** Keep Codex on the Mac; use the Linux machine's CPU, RAM, project checkout, environment, and installed tools for the selected command.
 
-Each machine keeps its own memory. This runs a command remotely; it does not make the Dell's RAM addressable by Mac applications. No Codex process, model server, or persistent Compute Relay daemon is installed on the Dell. SSH is enabled at boot so the Mac can reach it.
+Compute Relay is a small, single-worker CLI for developers with a spare Linux laptop. It is designed for builds, batch jobs, indexing, and other commands that can run independently on that laptop.
 
-## One-time setup
+> Compute Relay runs work on a second computer. It does not combine the two machines' RAM into one shared memory pool or move Codex model inference to the worker.
 
-The repository is public. Run one setup command from the repo on each computer.
+## What it does
 
-### On the Dell (Mint)
+- Connects from macOS to a Linux laptop using SSH. Wi-Fi works when both devices can reach each other on the LAN; a trusted VPN can connect devices on separate networks.
+- Inspects the worker's available RAM, CPU load, free disk, battery, and largest processes before dispatch.
+- Runs only named recipes from the Mac's local configuration. Recipes are argument arrays, with an interactive confirmation by default.
+- Gives accepted jobs lower CPU priority (`nice +10`) and Linux I/O idle priority (`ionice`) when available.
+- Can clone a clean, pushed Git project on the worker when a project-aware run finds no checkout there.
+- Uses the worker's Bash login environment and installed CLI tools. The Mac's environment variables and credentials are not copied to it.
+- Reports process sizes for context. It never kills, pauses, resumes, or reprioritizes unrelated applications.
 
-```sh
-git clone https://github.com/meharajM/compute-relay.git && cd compute-relay && ./setup.sh worker
+## How it works
+
+```mermaid
+flowchart LR
+    M[Codex agent and CLI<br/>Mac] -->|SSH request over Wi-Fi, LAN, or VPN| W[Mint laptop<br/>SSH server + one-shot worker]
+    W -->|if project is missing:<br/>clone pushed branch with Dell Git access| G[Git origin]
+    W -->|resource check, prepare command,<br/>configured recipe| P[Project tools on Linux]
+    W -->|exit status and output over SSH| M
 ```
 
-The worker setup uses `sudo` to install Python 3, Git, and OpenSSH server, enables SSH at boot, and creates `~/compute-handoff-work`. It prints the Dell's LAN address. It does not enable or change firewall rules.
+The Mac CLI sends a small request through SSH. The worker code runs for that request and exits when the job finishes; there is no always-on Compute Relay service on Linux. The Mint SSH service is enabled at boot so the Mac can connect after the laptop starts.
 
-### On the Mac
+## Quick start
+
+The public repository is [github.com/meharajM/compute-relay](https://github.com/meharajM/compute-relay). Run one setup command from the repository on each machine.
+
+### 1. Set up the Linux worker
+
+On Linux Mint or another Debian/Ubuntu-based distribution:
 
 ```sh
-git clone https://github.com/meharajM/compute-relay.git && cd compute-relay && ./setup.sh mac your-linux-user@DELL-LAN-IP
+git clone https://github.com/meharajM/compute-relay.git
+cd compute-relay
+./setup.sh worker
 ```
 
-Replace the username and address with the Mint account and LAN address printed on the Dell. The setup installs a `compute-handoff` symlink under `~/.local/bin`, installs the Codex skill if one is not already present, creates or reuses an SSH key, adds its public key to the Dell account, writes `~/.config/compute-handoff/config.json`, creates the remote workspace, and checks worker status. SSH may ask to trust the Dell's host key and for the Linux account password once. If the Mac already has a matching key-based connection, it reuses it.
+The worker setup installs Python 3, Git, and OpenSSH server, enables the `ssh` service, creates `~/compute-handoff-work`, and prints the laptop's LAN address. Package installation uses `sudo`. The script does not change firewall rules.
 
-The SSH link works over Wi-Fi when both devices can reach each other on the LAN. Guest Wi-Fi may block device-to-device traffic. For another network, connect both machines through a trusted VPN or mesh network. Do not expose SSH to the public internet.
+### 2. Connect the Mac controller
 
-The default config keeps recipes explicit. Start with:
+On the Mac, use the Linux username and LAN address from the previous step:
+
+```sh
+git clone https://github.com/meharajM/compute-relay.git
+cd compute-relay
+./setup.sh mac your-linux-user@DELL-LAN-IP
+```
+
+The setup links `compute-handoff` into `~/.local/bin`, creates the local config, creates or reuses an SSH key, adds its **public** key to the Linux account, creates the remote workspace, and checks worker status. The initial connection may ask you to trust the host key and enter the Linux account password once. The private key remains on the Mac.
+
+The Mac needs Python 3.10+, Git, and the OpenSSH client. The worker needs Python 3, Git, Bash, and OpenSSH server. No Codex installation is needed on Linux.
+
+### 3. Check the worker and run the example
 
 ```sh
 compute-handoff status
 compute-handoff run example
 ```
 
-`status` reports remote RAM, CPU load, disk, battery, and largest processes. `example` checks Python on the Dell. The CLI asks before running a recipe unless `--yes` is passed.
+`status` reports the worker's resources and largest processes. The example recipe runs `python3 --version` on Linux. If `~/.local/bin` is not on your shell's `PATH`, use `~/.local/bin/compute-handoff`.
 
-## Hand off a project
+## Run a project command
 
-Add a named recipe in `~/.config/compute-handoff/config.json`:
+Add a recipe under the `recipes` object in `~/.config/compute-handoff/config.json`. Keep the connection settings written by setup and add a recipe like this:
 
 ```json
-"unity-build": {
-  "description": "Build this project on the Dell",
-  "prepare_argv": ["uv", "sync", "--locked"],
-  "argv": ["./ci/build-linux.sh"],
-  "timeout_seconds": 7200
+"recipes": {
+  "build": {
+    "description": "Build this project on Linux",
+    "prepare_argv": ["uv", "sync", "--locked"],
+    "argv": ["./ci/build-linux.sh"],
+    "timeout_seconds": 7200
+  }
 }
 ```
 
 From the Mac project directory, run:
 
 ```sh
-compute-handoff run unity-build --project .
+compute-handoff run build --project .
 ```
 
-For project-aware runs, the Mac checks the Git checkout is clean and records its origin, branch, and commit. The Dell clones that branch into `~/compute-handoff-work/<project>` if the directory is missing. It verifies the origin, branch, and commit before running. A matching existing checkout is reused; a mismatch stops safely without pulling, switching branches, or overwriting it. The branch and commit must be pushed before the run, and Git authentication for private repositories must be configured on the Dell.
+The CLI checks that the local Git checkout is clean, then records its `origin`, branch, and commit. The worker clones that branch into `~/compute-handoff-work/<project>` if it is missing. It checks that the remote origin, branch, and commit match before running the recipe from the remote project directory.
 
-The project command and optional `prepare_argv` run on the Dell through a Bash login shell. This loads the Dell user's exported environment and `PATH`, so installed tools such as `uv`, `python3`, `make`, or a project build CLI are found there. `prepare_argv` runs on every invocation; make it idempotent. The Mac's environment variables, credentials, `.env` files, uncommitted changes, and untracked files are not copied.
+The branch and commit must already be pushed. For private repositories, configure Git access on the Linux laptop itself. Compute Relay does not send uncommitted or untracked files, `.env` files, credentials, or local environment variables. If a checkout already exists but does not match, the worker stops without pulling, switching branches, or overwriting it.
 
-Before each job, the worker checks available RAM, CPU load per core, and battery reserve. Defaults keep 1.5 GiB RAM available, require load below one per logical CPU, and avoid running below 30% battery while unplugged. Accepted jobs get CPU niceness `+10` and Linux `ionice` idle priority when available. Process listings are observational; unrelated processes are never stopped. Job timeouts apply to the job started by the CLI.
+`prepare_argv` is optional and runs before the recipe on **every invocation**. Use an idempotent command that prepares the Linux environment, such as `uv sync --locked`. Both `prepare_argv` and `argv` run with the Linux login environment and `PATH`; they do not inherit the Mac's shell variables.
 
-## CLI
+## Resource checks and priorities
+
+Before dispatch, the worker checks:
+
+- Available memory is at least 1,536 MiB by default.
+- One-minute CPU load divided by logical CPU count is at most `1.0` by default.
+- If the laptop is unplugged, battery is at least 30% by default.
+
+Edit `limits` in the config to tune these admission thresholds. The worker doesn't try to free RAM by stopping processes. Accepted commands run at `nice +10`, with `ionice` idle class when installed. Recipe timeouts default to one hour and may be configured up to 24 hours. The worker returns the last 1 MiB of each output stream.
+
+## CLI reference
 
 ```text
+compute-handoff init
 compute-handoff status
 compute-handoff run <recipe> [--project PATH] [--yes]
 ```
 
-Without `--project`, the recipe runs in the configured remote workspace. With it, the recipe runs from the matching remote Git checkout. Recipes are explicit argv arrays in the Mac config; they are executed on the Dell without shell interpolation. Treat configured recipes as trusted code running as the remote Linux user.
+- `init` creates an example config and does not overwrite an existing one.
+- `status` shows resource and process information for the configured worker.
+- `run <recipe>` runs the configured recipe in `remote_workdir`.
+- `--project PATH` requires a clean local Git checkout; it clones the project if needed and runs from the matching remote branch and commit.
+- `--yes` skips the run confirmation. Use it only for a trusted recipe when unattended execution is intended.
+
+Commands are configured as argv arrays and launched without shell interpolation. Treat each recipe as trusted code: it runs with the privileges of the Linux SSH account. Optional preparation commands should also be reviewed and safe to repeat.
+
+## Network and security
+
+- The SSH connection can use Wi-Fi, Ethernet, or a trusted VPN. Both devices need network reachability; some guest Wi-Fi networks isolate clients.
+- Keep SSH private to your LAN or VPN. The setup script does not open firewall ports or expose a service to the public internet.
+- SSH sends the worker request over the authenticated connection. Git clone runs on Linux and uses that machine's Git credential configuration.
+- The Mac's private SSH key stays on the Mac. The setup only installs its public key in the Linux account's `authorized_keys`.
+- Project-aware runs require a clean local worktree and an already-pushed branch. Local changes are not silently copied.
+
+## Scope
+
+Compute Relay is a single-worker synchronous command runner. It does not schedule multiple workers, transfer arbitrary project files, expose shared memory, or run Codex on the laptop. Phone workers are not implemented.
+
+Related projects cover adjacent problems:
+
+- [Ray](https://github.com/ray-project/ray) provides a distributed runtime and AI/ML libraries for scaling Python workloads across machines.
+- [EXO](https://github.com/exo-explore/exo) clusters devices for local model inference and can use specialized low-latency links on supported Macs.
+- [llama.cpp RPC](https://github.com/ggml-org/llama.cpp/tree/master/tools/rpc) distributes LLM inference across remote `ggml` devices; its RPC backend is marked proof-of-concept by that project.
+
+Compute Relay is narrower: it hands one explicitly configured command to one SSH-connected Linux laptop. It does not implement a general distributed scheduler or model-sharding runtime.
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| `Connection refused` | On Mint, run `sudo systemctl status ssh`; confirm the Mac has the current LAN address and the Wi-Fi doesn't isolate clients. |
+| `Permission denied` | Confirm the Linux username and rerun `./setup.sh mac user@host` from the repo. Check the Mac's configured key and the Linux account's `~/.ssh/authorized_keys`. |
+| Clone fails | Check the branch is pushed and the Linux account can access the Git origin. Private-repo credentials must be configured on Linux. |
+| Resource gate declines a job | Run `compute-handoff status` and wait for RAM, load, or battery to recover. |
+| `compute-handoff: command not found` | Add `~/.local/bin` to `PATH` or run `~/.local/bin/compute-handoff`. |
 
 ## Development
 
-No third-party Python packages are required. The Mac controller uses Python 3.10+, Git, and OpenSSH. The Dell needs Python 3, Git, Bash, and OpenSSH server. `./setup.sh --help` lists the two setup modes.
+The controller uses Python's standard library and has no third-party Python dependencies. Setup command help is available with `./setup.sh --help`.
 
 ## License
 
-MIT; see [LICENSE](LICENSE).
+[MIT](LICENSE).
