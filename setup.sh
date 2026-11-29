@@ -93,7 +93,7 @@ else:
         "args = [\"mcp\"]\n"
         "enabled = true\n"
         "startup_timeout_sec = 10\n"
-        "tool_timeout_sec = 86400\n"
+        "tool_timeout_sec = 87000\n"
     )
     config_path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix="config.", dir=str(config_path.parent))

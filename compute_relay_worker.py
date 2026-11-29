@@ -1,0 +1,753 @@
+#!/usr/bin/env python3
+"""One-shot Linux worker sent over SSH by the Compute Relay controller."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import pathlib
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from urllib.parse import urlsplit
+
+
+MAX_OUTPUT_BYTES = 1024 * 1024
+HEARTBEAT = "__COMPUTE_RELAY_HEARTBEAT__"
+EVENT_PREFIX = "__COMPUTE_RELAY_EVENT__"
+HEARTBEAT_SECONDS = 5
+RESOURCE_POLL_SECONDS = 2
+PROCESS_TERM_SECONDS = 3
+JOB_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
+STDERR_WRITE_LOCK = threading.Lock()
+
+
+def memory_info():
+    values = {}
+    with open("/proc/meminfo", encoding="utf-8") as stream:
+        for line in stream:
+            key, rest = line.split(":", 1)
+            parts = rest.split()
+            if parts and parts[0].isdigit():
+                values[key] = int(parts[0]) * 1024
+    return values
+
+
+def battery_info():
+    root = pathlib.Path("/sys/class/power_supply")
+    if not root.exists():
+        return None
+    for item in root.glob("BAT*"):
+        try:
+            capacity = int((item / "capacity").read_text().strip())
+            state = (item / "status").read_text().strip()
+            return {"percent": capacity, "state": state}
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def sample(workspace):
+    mem = memory_info()
+    cpu_count = os.cpu_count() or 1
+    try:
+        load1, load5, load15 = os.getloadavg()
+    except OSError:
+        load1 = load5 = load15 = None
+    base = pathlib.Path(workspace).expanduser()
+    disk_path = base if base.exists() else pathlib.Path.home()
+    disk = shutil.disk_usage(disk_path)
+    processes = []
+    try:
+        result = subprocess.run(
+            ["ps", "-eo", "pid,comm,rss,%cpu", "--sort=-rss", "--no-headers"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        for line in result.stdout.splitlines()[:5]:
+            parts = line.split(None, 3)
+            if len(parts) == 4:
+                processes.append({
+                    "pid": int(parts[0]),
+                    "name": parts[1],
+                    "rss_mib": round(int(parts[2]) / 1024, 1),
+                    "cpu_percent": float(parts[3]),
+                })
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return {
+        "hostname": os.uname().nodename,
+        "cpu_count": cpu_count,
+        "load": [round(value, 2) for value in (load1, load5, load15)] if load1 is not None else None,
+        "memory_total_mib": round(mem.get("MemTotal", 0) / 1048576),
+        "memory_available_mib": round(mem.get("MemAvailable", 0) / 1048576),
+        "swap_free_mib": round(mem.get("SwapFree", 0) / 1048576),
+        "disk_free_gib": round(disk.free / (1024 ** 3), 2),
+        "battery": battery_info(),
+        "top_processes": processes,
+        "sampled_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
+
+def remote_path(value, workspace):
+    if not isinstance(value, str) or not value or "\x00" in value:
+        raise ValueError("path must be a non-empty string")
+    path = pathlib.Path(value).expanduser()
+    return path if path.is_absolute() else pathlib.Path(workspace).expanduser() / path
+
+
+def resource_reasons(snapshot, limits):
+    reasons = []
+    if snapshot["memory_available_mib"] < limits["min_available_mib"]:
+        reasons.append("available RAM is below the configured reserve")
+    if snapshot["disk_free_gib"] < limits.get("min_free_gib", 2.0):
+        reasons.append("free disk space is below the configured reserve")
+    if snapshot["load"] and snapshot["load"][0] / max(snapshot["cpu_count"], 1) > limits["max_load_per_cpu"]:
+        reasons.append("CPU load is above the configured limit")
+    battery = snapshot["battery"]
+    if battery and battery["state"].lower() not in ("charging", "full") and battery["percent"] < limits["min_battery_percent"]:
+        reasons.append("battery is below the configured minimum")
+    return reasons
+
+
+def live_resource_reasons(workspace, limits):
+    mem = memory_info()
+    base = pathlib.Path(workspace).expanduser()
+    disk_path = base if base.exists() else pathlib.Path.home()
+    available_mib = round(mem.get("MemAvailable", 0) / 1048576)
+    free_gib = shutil.disk_usage(disk_path).free / (1024 ** 3)
+    reasons = []
+    if available_mib < limits["min_available_mib"]:
+        reasons.append("available RAM fell below the configured reserve")
+    if free_gib < limits.get("min_free_gib", 2.0):
+        reasons.append("free disk space fell below the configured reserve")
+    return reasons
+
+
+def job_directory():
+    path = pathlib.Path.home() / ".cache" / "compute-relay"
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.is_symlink() or not path.is_dir():
+        raise ValueError("Compute Relay job state path is not a real directory")
+    os.chmod(path, 0o700)
+    now = time.time()
+    for marker in path.glob("*.cancel"):
+        try:
+            if now - marker.stat().st_mtime > 86400:
+                marker.unlink()
+        except (OSError, ValueError):
+            pass
+    return path
+
+
+def validate_job_token(token):
+    if not isinstance(token, str) or not JOB_TOKEN_RE.fullmatch(token):
+        raise ValueError("invalid Compute Relay job token")
+    return token
+
+
+def job_paths(token):
+    validate_job_token(token)
+    directory = job_directory()
+    return directory / (token + ".json"), directory / (token + ".cancel")
+
+
+def process_start_ticks(pid):
+    try:
+        value = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        fields = value[value.rfind(")") + 2:].split()
+        return int(fields[19])  # stat field 22, after fields 1 and 2
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def record_job(token, pid):
+    job_file, _ = job_paths(token)
+    state = {"pid": pid, "start_ticks": process_start_ticks(pid)}
+    fd, temporary = tempfile.mkstemp(prefix=token + ".", dir=str(job_file.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(state, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, job_file)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def clear_job(token):
+    job_file, marker = job_paths(token)
+    for path in (job_file, marker):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def group_exists(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def terminate_group(pgid, process=None):
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + PROCESS_TERM_SECONDS
+    while time.monotonic() < deadline and group_exists(pgid):
+        if process is not None and process.poll() is None:
+            try:
+                process.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                pass
+        time.sleep(0.05)
+    if group_exists(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    if process is not None and process.poll() is None:
+        process.wait()
+
+
+def cancel_job(token):
+    job_file, marker = job_paths(token)
+    try:
+        marker.touch(mode=0o600, exist_ok=True)
+    except OSError as error:
+        return {"ok": False, "error": "Could not record cancellation request: " + str(error)}
+    try:
+        state = json.loads(job_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"ok": True, "cancel_requested": True, "running_process_found": False}
+    pid = state.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or state.get("start_ticks") is None:
+        return {"ok": True, "cancel_requested": True, "running_process_found": False}
+    if process_start_ticks(pid) != state["start_ticks"]:
+        return {"ok": True, "cancel_requested": True, "running_process_found": False}
+    try:
+        if os.getpgid(pid) != pid:
+            return {"ok": False, "error": "Refusing cancellation because the job is not its own process group."}
+    except ProcessLookupError:
+        return {"ok": True, "cancel_requested": True, "running_process_found": False}
+    terminate_group(pid)
+    return {"ok": True, "cancel_requested": True, "running_process_found": True}
+
+
+@contextmanager
+def job_lock():
+    lock_path = job_directory() / "job.lock"
+    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("another Compute Relay job is already running")
+        yield
+    finally:
+        os.close(descriptor)
+
+
+class TailCapture:
+    def __init__(self):
+        self.data = bytearray()
+        self.total_bytes = 0
+
+    def drain(self, stream, channel=None):
+        last_event = time.monotonic()
+        try:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    return
+                self.total_bytes += len(chunk)
+                self.data.extend(chunk)
+                if len(self.data) > MAX_OUTPUT_BYTES:
+                    del self.data[:-MAX_OUTPUT_BYTES]
+                now = time.monotonic()
+                if channel and now - last_event >= 1:
+                    emit_event({
+                        "type": "output",
+                        "stream": channel,
+                        "bytes": self.total_bytes,
+                        "text": chunk[-512:].decode("utf-8", errors="replace"),
+                    })
+                    last_event = now
+        except (OSError, ValueError):
+            return
+
+    def text(self):
+        return bytes(self.data).decode("utf-8", errors="replace")
+
+    @property
+    def truncated(self):
+        return self.total_bytes > MAX_OUTPUT_BYTES
+
+
+def priority_command(command_argv):
+    argv = list(command_argv)
+    ionice = shutil.which("ionice")
+    nice = shutil.which("nice")
+    if ionice:
+        argv = [ionice, "-c", "3", "--", *argv]
+    if nice:
+        argv = [nice, "-n", "10", "--", *argv]
+    label = ("nice +10" if nice else "normal CPU priority")
+    if ionice:
+        label += ", ionice idle class"
+    return argv, label
+
+
+def send_heartbeat():
+    try:
+        with STDERR_WRITE_LOCK:
+            data = (HEARTBEAT + "\n").encode("ascii")
+            while data:
+                data = data[os.write(sys.stderr.fileno(), data):]
+        return True
+    except OSError:
+        return False
+
+
+def emit_event(event):
+    try:
+        line = EVENT_PREFIX + json.dumps(event, ensure_ascii=False) + "\n"
+        data = line.encode("utf-8", errors="replace")
+        with STDERR_WRITE_LOCK:
+            while data:
+                data = data[os.write(sys.stderr.fileno(), data):]
+    except OSError:
+        return False
+    return True
+
+
+def run_process(command_argv, cwd, timeout, limits, workspace, job_token, stdin_text=None):
+    token = validate_job_token(job_token)
+    _, cancel_marker = job_paths(token)
+    if cancel_marker.exists():
+        return {"ok": False, "error": "Job was cancelled before it started.", "cancelled": True}
+    if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 86400:
+        raise ValueError("timeout_seconds must be an integer from 1 to 86400")
+    if stdin_text is not None and (not isinstance(stdin_text, str) or len(stdin_text.encode("utf-8")) > 1048576):
+        raise ValueError("stdin must be text no larger than 1 MiB")
+    argv, priority = priority_command(command_argv)
+    stdout_capture = TailCapture()
+    stderr_capture = TailCapture()
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=str(cwd),
+            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+            start_new_session=True,
+            bufsize=0,
+        )
+    except OSError as error:
+        return {"ok": False, "error": "Could not start remote command: " + str(error)}
+    record_job(token, proc.pid)
+    if cancel_marker.exists():
+        terminate_group(proc.pid, proc)
+        proc.stdout.close()
+        proc.stderr.close()
+        return {"ok": False, "error": "Job was cancelled before it started.", "cancelled": True}
+
+    stdout_thread = threading.Thread(target=stdout_capture.drain, args=(proc.stdout, "stdout"), daemon=True)
+    stderr_thread = threading.Thread(target=stderr_capture.drain, args=(proc.stderr, "stderr"), daemon=True)
+    stdout_thread.start()
+    stderr_thread.start()
+    if stdin_text is not None:
+        def send_stdin():
+            try:
+                proc.stdin.write(stdin_text.encode("utf-8"))
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                pass
+            finally:
+                proc.stdin.close()
+        threading.Thread(target=send_stdin, daemon=True).start()
+
+    started = time.monotonic()
+    next_resource_check = started + RESOURCE_POLL_SECONDS
+    next_heartbeat = started + HEARTBEAT_SECONDS
+    stop_reason = None
+    try:
+        while proc.poll() is None:
+            now = time.monotonic()
+            if cancel_marker.exists():
+                stop_reason = "cancelled"
+                terminate_group(proc.pid, proc)
+                break
+            if now - started >= timeout:
+                stop_reason = "timeout"
+                terminate_group(proc.pid, proc)
+                break
+            if now >= next_resource_check:
+                reasons = live_resource_reasons(workspace, limits)
+                if reasons:
+                    stop_reason = "resource"
+                    terminate_group(proc.pid, proc)
+                    break
+                next_resource_check = now + RESOURCE_POLL_SECONDS
+            if now >= next_heartbeat:
+                if not send_heartbeat():
+                    stop_reason = "connection_lost"
+                    terminate_group(proc.pid, proc)
+                    break
+                next_heartbeat = now + HEARTBEAT_SECONDS
+            time.sleep(0.1)
+    except BaseException:
+        terminate_group(proc.pid, proc)
+        raise
+
+    exit_code = proc.wait()
+    if stop_reason is None and cancel_marker.exists():
+        stop_reason = "cancelled"
+    # A command may return while leaving background children in its process group.
+    if group_exists(proc.pid):
+        terminate_group(proc.pid)
+    stdout_thread.join(timeout=2)
+    stderr_thread.join(timeout=2)
+    try:
+        proc.stdout.close()
+        proc.stderr.close()
+    except OSError:
+        pass
+    if proc.stdin is not None:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+
+    result = {
+        "ok": True,
+        "exit_code": 124 if stop_reason == "timeout" else 125 if stop_reason in ("cancelled", "resource", "connection_lost") else exit_code,
+        "timed_out": stop_reason == "timeout",
+        "cancelled": stop_reason == "cancelled",
+        "resource_stopped": stop_reason == "resource",
+        "connection_lost": stop_reason == "connection_lost",
+        "priority": priority,
+        "stdout": stdout_capture.text(),
+        "stderr": stderr_capture.text(),
+        "output_truncated": stdout_capture.truncated or stderr_capture.truncated,
+    }
+    if stop_reason == "resource":
+        result["error"] = "Resource guard stopped the command because the RAM or disk reserve was crossed."
+    elif stop_reason == "cancelled":
+        result["error"] = "Command was cancelled; its process group was stopped."
+    elif stop_reason == "connection_lost":
+        result["error"] = "SSH connection was lost; the command process group was stopped."
+    return result
+
+
+def checked_repo_url(repo_url):
+    if not isinstance(repo_url, str) or not repo_url or repo_url.startswith("-") or "\x00" in repo_url:
+        raise ValueError("Invalid Git origin URL.")
+    if "://" in repo_url:
+        parsed = urlsplit(repo_url)
+        if parsed.scheme not in ("https", "ssh") or parsed.password or (parsed.scheme == "https" and parsed.username) or parsed.query or parsed.fragment:
+            raise ValueError("Use a credential-free Git origin URL; configure repository access on Linux.")
+    elif not re.fullmatch(r"(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9_.-]+:.+", repo_url) and not pathlib.Path(repo_url).is_absolute():
+        raise ValueError("Origin must be an SSH, HTTPS, or local Git URL reachable from Linux.")
+    return repo_url
+
+
+def checked_branch(branch):
+    if branch is None:
+        return None
+    if not isinstance(branch, str) or not branch or branch.startswith("-") or "\x00" in branch:
+        raise ValueError("Invalid Git branch name.")
+    result = subprocess.run(["git", "check-ref-format", "--branch", branch], capture_output=True, text=True, check=False)
+    if result.returncode:
+        raise ValueError("Invalid Git branch name.")
+    return branch
+
+
+def git_output(cwd, *args):
+    result = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False)
+    if result.returncode:
+        raise RuntimeError((result.stderr or result.stdout).strip() or "Git command failed.")
+    return result.stdout.strip()
+
+
+def checkout_state(project_dir):
+    if project_dir.is_symlink() or not (project_dir / ".git").exists():
+        raise RuntimeError("Target exists but is not a safe Git checkout; left it untouched.")
+    origin = git_output(project_dir, "remote", "get-url", "origin")
+    branch = git_output(project_dir, "branch", "--show-current")
+    commit = git_output(project_dir, "rev-parse", "HEAD")
+    dirty = git_output(project_dir, "status", "--porcelain", "--untracked-files=all")
+    return origin, branch, commit, dirty
+
+
+def project_directory(workspace, target):
+    base = pathlib.Path(workspace).expanduser().resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    unresolved_path = remote_path(target, str(base))
+    if unresolved_path.is_symlink():
+        raise ValueError("Project target is a symlink; left it untouched.")
+    path = unresolved_path.resolve()
+    try:
+        relative = path.relative_to(base)
+    except ValueError:
+        raise ValueError("Project target must stay inside the configured remote workspace.")
+    if not relative.parts or path == base:
+        raise ValueError("Project target must be a child of the configured remote workspace.")
+    return base, path
+
+
+def clone_project(repo_url, branch, target, workspace, limits, job_token=None, expected_commit=None, timeout_seconds=300):
+    repo_url = checked_repo_url(repo_url)
+    branch = checked_branch(branch)
+    base, project_dir = project_directory(workspace, target)
+    if project_dir.is_symlink():
+        raise RuntimeError("Project target is a symlink; left it untouched.")
+    if project_dir.exists():
+        origin, current_branch, commit, dirty = checkout_state(project_dir)
+        if origin != repo_url:
+            raise RuntimeError("Project origin does not match the requested URL; left it untouched.")
+        if branch and current_branch != branch:
+            raise RuntimeError("Project checkout is on another branch; left it untouched.")
+        if dirty:
+            raise RuntimeError("Project checkout has local changes; left it untouched.")
+        if expected_commit and commit.lower() != expected_commit.lower():
+            raise RuntimeError("Remote checkout is at a different commit. Update it deliberately, then retry.")
+        return {"path": str(project_dir), "origin": origin, "branch": current_branch, "commit": commit, "cloned": False}
+
+    project_dir.parent.mkdir(parents=True, exist_ok=True)
+    temporary_dir = pathlib.Path(tempfile.mkdtemp(prefix=".compute-relay-clone-", dir=str(project_dir.parent)))
+    try:
+        # Remove the empty mkdtemp directory so git clone can create the destination itself.
+        temporary_dir.rmdir()
+        argv = ["git", "clone"]
+        if branch:
+            argv.extend(["--branch", branch, "--single-branch"])
+        argv.extend(["--", repo_url, str(temporary_dir)])
+        token = job_token or uuid.uuid4().hex
+        result = run_process(argv, base, max(1, min(300, timeout_seconds)), limits, str(base), token)
+        if not result.get("ok") or result.get("exit_code") != 0:
+            raise RuntimeError(result.get("error") or (result.get("stderr") or "Git clone failed.")[-4000:])
+        origin, current_branch, commit, dirty = checkout_state(temporary_dir)
+        if origin != repo_url or (branch and current_branch != branch) or dirty:
+            raise RuntimeError("Cloned checkout did not match the requested repository and branch.")
+        if expected_commit and commit.lower() != expected_commit.lower():
+            raise RuntimeError("Remote branch does not contain the requested commit; the temporary clone was removed.")
+        if project_dir.exists() or project_dir.is_symlink():
+            raise RuntimeError("Project target appeared during clone; left it untouched.")
+        os.replace(temporary_dir, project_dir)
+        return {"path": str(project_dir), "origin": origin, "branch": current_branch, "commit": commit, "cloned": True}
+    finally:
+        if temporary_dir.exists():
+            shutil.rmtree(temporary_dir)
+
+
+def run_remote_command(request, workspace, snapshot):
+    command = request.get("command")
+    if not isinstance(command, str) or not command.strip() or "\x00" in command:
+        raise ValueError("command must be a non-empty shell command string")
+    timeout = request.get("timeout_seconds", 3600)
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 86400:
+        raise ValueError("timeout_seconds must be an integer from 1 to 86400")
+    input_text = request.get("stdin")
+    if input_text is not None and (not isinstance(input_text, str) or len(input_text.encode("utf-8")) > 1048576):
+        raise ValueError("stdin must be text no larger than 1 MiB")
+    cwd = remote_path(request.get("cwd", str(workspace)), workspace).resolve()
+    if not cwd.is_dir():
+        raise ValueError("working directory does not exist or is not a directory: " + str(cwd))
+    limits = request["limits"]
+    reasons = resource_reasons(snapshot, limits)
+    if reasons:
+        return {"ok": False, "error": "Resource gate declined the command: " + "; ".join(reasons), "status_before": snapshot}
+    token = request.get("job_token") or uuid.uuid4().hex
+    try:
+        with job_lock():
+            result = run_process(["bash", "-lc", command], cwd, timeout, limits, workspace, token, input_text)
+    except RuntimeError as error:
+        return {"ok": False, "error": str(error), "status_before": snapshot}
+    finally:
+        clear_job(token)
+    result.update({"cwd": str(cwd), "status_before": snapshot, "status_after": sample(workspace)})
+    return result
+
+
+def run_recipe(request, workspace, snapshot):
+    limits = request["limits"]
+    reasons = resource_reasons(snapshot, limits)
+    if reasons:
+        return {"ok": False, "error": "Resource gate declined the job: " + "; ".join(reasons), "status": snapshot}
+    base = pathlib.Path(workspace).expanduser().resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    project = request.get("project")
+    run_dir = base
+    project_info = None
+    start = time.monotonic()
+    token = request.get("job_token") or uuid.uuid4().hex
+    try:
+        with job_lock():
+            if project:
+                name = project.get("name", "")
+                if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name in (".", ".."):
+                    return {"ok": False, "error": "Unsafe project directory name.", "status": snapshot}
+                remaining = int(request["timeout_seconds"]) - int(time.monotonic() - start)
+                if remaining < 1:
+                    return {"ok": False, "error": "Recipe deadline expired before project setup.", "status": snapshot}
+                result = clone_project(
+                    project.get("repo_url"), project.get("branch"), name, workspace, limits,
+                    token, expected_commit=str(project.get("commit", "")), timeout_seconds=remaining,
+                )
+                run_dir = pathlib.Path(result["path"])
+                project_info = {**result, "commit": project["commit"]}
+
+            steps = []
+            for label, argv in (("prepare", request.get("prepare_argv")), ("recipe", request.get("argv"))):
+                if argv is None and label == "prepare":
+                    continue
+                if not isinstance(argv, list) or not argv or any(not isinstance(value, str) or "\x00" in value for value in argv):
+                    return {"ok": False, "error": label + " argv must be a non-empty list of strings", "status": snapshot}
+                remaining = int(request["timeout_seconds"]) - int(time.monotonic() - start)
+                if remaining < 1:
+                    result = {"ok": True, "exit_code": 124, "timed_out": True, "stdout": "", "stderr": "Recipe deadline expired before this step.", "output_truncated": False}
+                else:
+                    result = run_process(argv, run_dir, remaining, limits, workspace, token)
+                steps.append({"step": label, **result})
+                if not result.get("ok") or result.get("exit_code") != 0:
+                    return {"ok": False, "error": label + " step failed.", "failed_step": label, "steps": steps, "project": project_info, "status": snapshot}
+            return {
+                "ok": True,
+                "exit_code": steps[-1]["exit_code"],
+                "timed_out": any(item.get("timed_out", False) for item in steps),
+                "duration_seconds": round(time.monotonic() - start, 1),
+                "steps": steps,
+                "project": project_info,
+                "priority": steps[-1].get("priority", "normal CPU priority"),
+                "status_after": sample(workspace),
+            }
+    except (OSError, RuntimeError, ValueError) as error:
+        return {"ok": False, "error": str(error), "project": project_info, "status": snapshot}
+    finally:
+        clear_job(token)
+
+
+def list_directory(request, workspace):
+    path = remote_path(request.get("path", "."), workspace).resolve()
+    if not path.is_dir():
+        return {"ok": False, "error": "Not a directory: " + str(path)}
+    entries = []
+    for item in sorted(path.iterdir(), key=lambda entry: entry.name.casefold())[:500]:
+        try:
+            kind = "symlink" if item.is_symlink() else "directory" if item.is_dir() else "file" if item.is_file() else "other"
+            entries.append({"name": item.name, "type": kind, "size_bytes": item.stat().st_size if kind == "file" else None})
+        except OSError:
+            entries.append({"name": item.name, "type": "unavailable", "size_bytes": None})
+    return {"ok": True, "path": str(path), "entries": entries, "truncated": len(entries) == 500}
+
+
+def read_file(request, workspace):
+    path = remote_path(request.get("path"), workspace).resolve()
+    if not path.is_file():
+        return {"ok": False, "error": "Not a regular file: " + str(path)}
+    with path.open("rb") as stream:
+        content = stream.read(MAX_OUTPUT_BYTES + 1)
+    if len(content) > MAX_OUTPUT_BYTES:
+        return {"ok": False, "error": "File exceeds the 1 MiB read limit; use remote_exec to inspect a smaller range."}
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        return {"ok": False, "error": "File is not UTF-8 text; use remote_exec for binary-safe operations."}
+    return {"ok": True, "path": str(path), "content": text}
+
+
+def write_file(request, workspace):
+    path = remote_path(request.get("path"), workspace).resolve()
+    content = request.get("content")
+    if not isinstance(content, str) or len(content.encode("utf-8")) > 2097152:
+        return {"ok": False, "error": "content must be text no larger than 2 MiB"}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and not path.is_file():
+        return {"ok": False, "error": "Destination is not a regular file: " + str(path)}
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+    fd, temp_name = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temp_name, mode)
+        os.replace(temp_name, path)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+    return {"ok": True, "path": str(path.resolve()), "bytes_written": len(content.encode("utf-8"))}
+
+
+def main():
+    request = json.load(sys.stdin)
+    workspace = request["workspace"]
+    op = request["op"]
+    if op == "cancel":
+        result = cancel_job(request.get("job_token"))
+    else:
+        snapshot = sample(workspace)
+        if op == "status":
+            result = {"ok": True, "status": snapshot}
+        elif op == "list_directory":
+            result = list_directory(request, workspace)
+        elif op == "read_file":
+            result = read_file(request, workspace)
+        elif op == "write_file":
+            result = write_file(request, workspace)
+        elif op == "exec":
+            result = run_remote_command(request, workspace, snapshot)
+        elif op == "project_setup":
+            reasons = resource_reasons(snapshot, request["limits"])
+            if reasons:
+                result = {"ok": False, "error": "Resource gate declined project setup: " + "; ".join(reasons), "status": snapshot}
+            else:
+                target = request.get("path")
+                if target is None:
+                    repo_url = checked_repo_url(request.get("repo_url"))
+                    parsed = urlsplit(repo_url)
+                    tail = parsed.path.rsplit("/", 1)[-1] if parsed.scheme else repo_url.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+                    target = tail[:-4] if tail.endswith(".git") else tail
+                try:
+                    token = request.get("job_token") or uuid.uuid4().hex
+                    _, cancel_marker = job_paths(token)
+                    if cancel_marker.exists():
+                        result = {"ok": False, "cancelled": True, "error": "Project setup was cancelled before it started.", "status": snapshot}
+                    else:
+                        try:
+                            with job_lock():
+                                project = clone_project(request.get("repo_url"), request.get("branch"), target, workspace, request["limits"], token)
+                            result = {"ok": True, "project": project}
+                        finally:
+                            clear_job(token)
+                except (OSError, RuntimeError, ValueError) as error:
+                    result = {"ok": False, "error": str(error), "status": snapshot}
+        elif op == "run":
+            result = run_recipe(request, workspace, snapshot)
+        else:
+            raise ValueError("unsupported operation")
+    print(json.dumps(result, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as error:
+        print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False))

@@ -1,14 +1,15 @@
 # Compute Relay
 
-**Keep Codex on your Mac. Let it work on a Linux laptop over SSH.** Compute Relay gives Codex remote file and command tools for a connected Linux machine, so project inspection, edits, builds, and other command-line work can use that machine's CPU, RAM, storage, environment, and installed software.
+**Keep the Codex app on your Mac. Let it work on a Linux laptop over SSH.** Compute Relay gives Codex remote file, Git-project, and command tools for a connected Linux machine, so project inspection, edits, builds, and other command-line work can use that machine's CPU, RAM, storage, environment, and installed software.
 
-The Mac remains the agent host. The Linux laptop is its remote workstation. Compute Relay does not pool memory or move Codex model inference onto the worker.
+The Mac runs the Codex app and tool bridge. Model inference runs wherever the configured provider runs; Compute Relay does not move inference onto the Linux worker or pool memory between devices.
 
 ## How it works
 
 ```mermaid
 flowchart LR
-    A[Codex model and conversation<br/>Mac] -->|remote MCP tool call| B[Compute Relay MCP bridge<br/>Mac]
+    A[Codex app and agent tools<br/>Mac] -->|remote MCP tool call| B[Compute Relay MCP bridge<br/>Mac]
+    A -->|model inference<br/>configured provider| E[Model provider]
     B -->|SSH over Wi-Fi, Ethernet, or VPN| C[Linux Mint laptop<br/>one-shot worker]
     C --> D[Remote files, Git, shell commands,<br/>build and project tools]
     D -->|result, output, or file contents| C
@@ -28,11 +29,14 @@ Setup registers these MCP tools in Codex's shared configuration on the Mac:
 | `remote_list_directory` | List a Linux directory. |
 | `remote_read_file` | Read a UTF-8 text file from Linux. |
 | `remote_write_file` | Create or replace a UTF-8 text file on Linux. |
+| `remote_project_setup` | Clone a Git repository into the Linux workspace, or verify an existing clean checkout. |
 | `remote_exec` | Run a Bash login-shell command on Linux as the configured SSH user. |
 
-`remote_exec` can run normal Linux development tools, such as Git, compilers, test runners, data-processing tools, and software installed for local inference. It is not limited to small helper scripts. Codex can use the remote file tools to inspect and edit code between command runs; project files remain on Linux across turns.
+`remote_exec` can run normal Linux development tools, such as Git, compilers, test runners, data-processing tools, and software installed for local inference. It is not limited to small helper scripts. MCP clients that provide a progress token receive live output snippets and running updates while a command runs. Codex can use the remote file tools to inspect and edit code between command runs; project files remain on Linux across turns.
 
-The server instructions direct Codex to use these tools for project files and commands. Restart Codex after setup so it loads the MCP server. In a new task, ask Codex to use the connected Linux workstation and identify or clone the project there.
+The server instructions direct Codex to use these tools for project files and commands. Restart Codex after setup so it loads the MCP server. In a new task, provide the Git URL and branch if needed; Codex can use `remote_project_setup` to clone a missing project, then inspect and work on that returned Linux path. A dirty or mismatched existing checkout is left untouched and reported.
+
+The tool instructions guide Codex but cannot disable its other Mac tools. For Linux-only project work, tell Codex to stop and report if the remote tools are unavailable.
 
 ## Quick start
 
@@ -66,15 +70,15 @@ Restart Codex after setup. The [Codex desktop app, CLI, and IDE extension share 
 
 Keep the Mac clone at the same path because `~/.local/bin/compute-handoff` links to it. To upgrade an existing install, pull the latest repo and rerun `./setup.sh mac your-linux-user@DELL-LAN-IP`, then restart Codex. The Linux machine runs the worker code sent through SSH, so it has no Compute Relay daemon to update.
 
-The Mac needs Python 3.10+, Git, and the OpenSSH client. The worker needs Python 3, Git, Bash, and OpenSSH server. The tools use the worker's Bash login environment and `PATH`.
+The Mac needs Python 3.10+, Git, and the OpenSSH client. The worker needs Python 3, Git, Bash, and OpenSSH server. The tools use the worker's Bash login environment, environment variables, Git credentials, and `PATH`.
 
 ### 3. Start remote work
 
 In a new Codex task, ask it to work on the Linux laptop, for example:
 
-> Clone `https://github.com/OWNER/PROJECT.git` on the connected Linux laptop and implement the requested change there. Keep all project file operations and commands on Linux.
+> Use the Linux worker for this task. Clone `https://github.com/OWNER/PROJECT.git` on Linux if it is not there, then implement the requested change there. Keep project files and commands on Linux; if the remote tools are unavailable, stop and tell me.
 
-Codex can clone the repository into the configured remote workspace with `remote_exec`, then inspect, edit, build, and run commands using the remote tools. For a private repository, configure Git credentials on Linux. The Mac's checkout is not synchronized automatically.
+Codex can clone the repository into the configured remote workspace with `remote_project_setup`, then inspect, edit, build, and run commands using the remote tools. For a private repository, configure Git credentials on Linux. The Mac's checkout is not synchronized automatically.
 
 ## Remote workspace and file limits
 
@@ -86,17 +90,20 @@ Codex can clone the repository into the configured remote workspace with `remote
 - A command can access anything allowed to the Linux SSH account. `sudo` may require an interactive password and may not work through a non-interactive request.
 - Files, Git credentials, environment variables, and installed packages belong to the Linux machine. Compute Relay does not copy Mac files, secrets, or environment variables automatically.
 
-## Resource checks and priorities
+## Resource checks, priorities, and cancellation
 
-Before `remote_exec` or a configured recipe runs, the worker checks:
+Before `remote_project_setup`, `remote_exec`, or a configured recipe runs, the worker checks:
 
 - At least 1,536 MiB of available memory by default.
+- At least 2 GiB of free disk space near the workspace by default.
 - One-minute CPU load divided by logical CPU count is at most `1.0` by default.
 - If unplugged, battery is at least 30% by default.
 
-Edit `limits` in `~/.config/compute-handoff/config.json` to tune these thresholds. Accepted commands run at `nice +10`, with Linux `ionice` idle class when installed. Commands have a timeout of up to 24 hours, and the worker returns the last 1 MiB of each output stream. Resource checks are an admission snapshot; they do not cap a process's peak memory use.
+Edit `limits` in `~/.config/compute-handoff/config.json` to tune these thresholds. During a command, the worker rechecks available RAM and free disk about every two seconds and stops that command's process group if either reserve is crossed. It serializes Compute Relay jobs so simultaneous tool calls cannot all pass the same admission snapshot. Accepted commands use `nice +10` and Linux `ionice` idle class when available. Each command or recipe has a timeout of up to 24 hours; a recipe timeout covers its prepare and run steps together. The worker retains only the last 1 MiB per output stream in memory.
 
-Compute Relay reports unrelated process sizes for context. It never kills, pauses, resumes, or reprioritizes other applications.
+Timeouts, MCP cancellation, and SSH disconnect cleanup target only the command's process group; unrelated processes are never selected. Background children in that group are stopped when their command exits. Detached descendants that deliberately leave their process group cannot be managed this way. The RAM/disk watchdog is best-effort and checks every two seconds; it is not a hard memory cap, so a sudden allocation spike can still trigger Linux OOM handling. Compute Relay does not kill, pause, resume, or reprioritize unrelated applications.
+
+Each remote command is a one-shot non-interactive process. It has no PTY, persistent shell, or pause/resume handle; start long work with a suitable timeout and let it finish or cancel it.
 
 ## CLI recipes
 
@@ -104,16 +111,17 @@ The original named-recipe CLI remains available for explicit, repeatable jobs:
 
 ```sh
 compute-handoff status
+compute-handoff project https://github.com/OWNER/PROJECT.git --branch main
 compute-handoff run example
 ```
 
 For direct terminal access, `exec` runs an arbitrary Bash login-shell command on Linux:
 
 ```sh
-compute-handoff exec --cwd ~/compute-handoff-work/my-project --timeout-seconds 7200 "make test"
+compute-handoff exec --cwd '~/compute-handoff-work/my-project' --timeout-seconds 7200 "make test"
 ```
 
-Use `--stdin` to send up to 1 MiB of text to the remote command. Codex can use this CLI as a bridge before the MCP tools are loaded; its shell invocation still executes the command on Linux.
+Quote Linux `~` paths so the Mac shell does not expand them locally. Use `--stdin` to send up to 1 MiB of text to the remote command. Codex can use this CLI as a bridge before the MCP tools are loaded; its shell invocation still executes the command on Linux.
 
 Recipes live under the `recipes` object in `~/.config/compute-handoff/config.json`. For example:
 
@@ -128,7 +136,7 @@ Recipes live under the `recipes` object in `~/.config/compute-handoff/config.jso
 
 Add that object under a name such as `build`. `prepare_argv` runs before the recipe on every invocation, so use an idempotent preparation command. `compute-handoff run <recipe>` asks for confirmation by default; `--yes` skips the prompt for trusted unattended runs.
 
-Project-aware recipe runs (`--project PATH`) remain available for clean, pushed Git checkouts. The MCP workspace flow is intended for iterative work where the agent reads and changes files directly on Linux.
+Project-aware recipe runs (`--project PATH`) remain available for clean, pushed Git checkouts. The worker verifies a reused recipe checkout's origin, branch, commit, and tracked/untracked cleanliness. The MCP workspace flow is intended for iterative work where the agent reads and changes files directly on Linux.
 
 ## Network and security
 
@@ -136,6 +144,7 @@ Project-aware recipe runs (`--project PATH`) remain available for clean, pushed 
 - SSH stays private to the LAN or VPN. Setup does not open firewall ports or expose a public service.
 - The MCP bridge runs on the Mac and uses the configured SSH key. Git operations execute on Linux and use that machine's Git credentials.
 - Remote commands run as the Linux SSH account. Treat `remote_exec` as remote shell access with the same privileges as that account.
+- MCP cancellation, timeout, resource guard, and disconnect cleanup stop only the Compute Relay command process group. They do not sandbox the SSH account or constrain shell commands to the workspace.
 - Codex's configured MCP approval behavior remains in effect; Compute Relay does not disable it.
 
 ## Scope
@@ -163,7 +172,7 @@ Compute Relay focuses on giving the Mac-hosted agent remote files and command ex
 
 ## Development
 
-The controller and MCP bridge use Python's standard library and have no third-party Python dependencies. Setup help is available with `./setup.sh --help`.
+The controller and MCP bridge use Python's standard library and have no third-party Python dependencies. Run local tests with `python3 -m unittest discover -s tests`. Setup help is available with `./setup.sh --help`.
 
 ## License
 

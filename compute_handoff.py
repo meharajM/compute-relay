@@ -5,356 +5,23 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 
 CONFIG_PATH = Path.home() / ".config" / "compute-handoff" / "config.json"
-REMOTE_WORKER = r'''import json, os, pathlib, shutil, signal, subprocess, sys, tempfile, time
-
-def memory_info():
-    values = {}
-    with open("/proc/meminfo", encoding="utf-8") as f:
-        for line in f:
-            key, rest = line.split(":", 1)
-            parts = rest.split()
-            if parts and parts[0].isdigit():
-                values[key] = int(parts[0]) * 1024
-    return values
-
-def battery_info():
-    root = pathlib.Path("/sys/class/power_supply")
-    if not root.exists():
-        return None
-    for item in root.glob("BAT*"):
-        try:
-            capacity = int((item / "capacity").read_text().strip())
-            state = (item / "status").read_text().strip()
-            return {"percent": capacity, "state": state}
-        except (OSError, ValueError):
-            continue
-    return None
-
-def sample(workspace):
-    mem = memory_info()
-    cpu_count = os.cpu_count() or 1
-    try:
-        load1, load5, load15 = os.getloadavg()
-    except OSError:
-        load1 = load5 = load15 = None
-    base = pathlib.Path(workspace).expanduser()
-    disk_path = base if base.exists() else pathlib.Path.home()
-    disk = shutil.disk_usage(disk_path)
-    processes = []
-    try:
-        result = subprocess.run(["ps", "-eo", "pid,comm,rss,%cpu", "--sort=-rss", "--no-headers"], capture_output=True, text=True, timeout=3, check=False)
-        for line in result.stdout.splitlines()[:5]:
-            parts = line.split(None, 3)
-            if len(parts) == 4:
-                processes.append({"pid": int(parts[0]), "name": parts[1], "rss_mib": round(int(parts[2]) / 1024, 1), "cpu_percent": float(parts[3])})
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        pass
-    return {
-        "hostname": os.uname().nodename,
-        "cpu_count": cpu_count,
-        "load": [round(x, 2) for x in (load1, load5, load15)] if load1 is not None else None,
-        "memory_total_mib": round(mem.get("MemTotal", 0) / 1048576),
-        "memory_available_mib": round(mem.get("MemAvailable", 0) / 1048576),
-        "swap_free_mib": round(mem.get("SwapFree", 0) / 1048576),
-        "disk_free_gib": round(disk.free / (1024 ** 3), 2),
-        "battery": battery_info(),
-        "top_processes": processes,
-        "sampled_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    }
-
-def remote_path(value, workspace):
-    if not isinstance(value, str) or not value or "\x00" in value:
-        raise ValueError("path must be a non-empty string")
-    path = pathlib.Path(value).expanduser()
-    return path if path.is_absolute() else pathlib.Path(workspace).expanduser() / path
-
-def resource_reasons(snapshot, limits):
-    reasons = []
-    if snapshot["memory_available_mib"] < limits["min_available_mib"]:
-        reasons.append("available RAM is below the configured reserve")
-    if snapshot["load"] and snapshot["load"][0] / max(snapshot["cpu_count"], 1) > limits["max_load_per_cpu"]:
-        reasons.append("CPU load is above the configured limit")
-    battery = snapshot["battery"]
-    if battery and battery["state"].lower() not in ("charging", "full") and battery["percent"] < limits["min_battery_percent"]:
-        reasons.append("battery is below the configured minimum")
-    return reasons
-
-def read_tail(file):
-    file.seek(0, os.SEEK_END)
-    size = file.tell()
-    file.seek(max(0, size - 1048576))
-    return file.read().decode("utf-8", errors="replace"), size > 1048576
-
-def run_remote_command(request, workspace, snapshot):
-    command = request.get("command")
-    if not isinstance(command, str) or not command.strip() or "\x00" in command:
-        raise ValueError("command must be a non-empty shell command string")
-    timeout = int(request.get("timeout_seconds", 3600))
-    if not 1 <= timeout <= 86400:
-        raise ValueError("timeout_seconds must be between 1 and 86400")
-    input_text = request.get("stdin")
-    if input_text is not None and (not isinstance(input_text, str) or len(input_text.encode("utf-8")) > 1048576):
-        raise ValueError("stdin must be text no larger than 1 MiB")
-    cwd = remote_path(request.get("cwd", str(workspace)), workspace).resolve()
-    if not cwd.is_dir():
-        raise ValueError("working directory does not exist or is not a directory: " + str(cwd))
-    limits = request["limits"]
-    reasons = resource_reasons(snapshot, limits)
-    if reasons:
-        return {"ok": False, "error": "Resource gate declined the command: " + "; ".join(reasons), "status_before": snapshot}
-    command_argv = ["bash", "-lc", command]
-    ionice = shutil.which("ionice")
-    if ionice:
-        command_argv = [ionice, "-c", "3", "--"] + command_argv
-    input_bytes = input_text.encode("utf-8") if input_text is not None else None
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        try:
-            proc = subprocess.Popen(
-                command_argv,
-                cwd=str(cwd),
-                stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
-                stdout=out,
-                stderr=err,
-                shell=False,
-                start_new_session=True,
-                preexec_fn=lambda: os.nice(10),
-            )
-            try:
-                proc.communicate(input=input_bytes, timeout=timeout)
-                timed_out = False
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                proc.wait()
-        except OSError as error:
-            return {"ok": False, "error": "Could not start remote command: " + str(error)}
-        stdout, stdout_truncated = read_tail(out)
-        stderr, stderr_truncated = read_tail(err)
-    return {
-        "ok": True,
-        "exit_code": 124 if timed_out else proc.returncode,
-        "timed_out": timed_out,
-        "cwd": str(cwd),
-        "priority": "nice +10" + (", ionice idle class" if ionice else ""),
-        "stdout": stdout,
-        "stderr": stderr,
-        "output_truncated": stdout_truncated or stderr_truncated,
-        "status_before": snapshot,
-        "status_after": sample(workspace),
-    }
-
-def main():
-    request = json.load(sys.stdin)
-    workspace = request["workspace"]
-    snapshot = sample(workspace)
-    op = request["op"]
-    if op == "status":
-        print(json.dumps({"ok": True, "status": snapshot}))
-        return
-    if op == "list_directory":
-        path = remote_path(request.get("path", "."), workspace).resolve()
-        if not path.is_dir():
-            print(json.dumps({"ok": False, "error": "Not a directory: " + str(path)}))
-            return
-        entries = []
-        for item in sorted(path.iterdir(), key=lambda entry: entry.name.casefold())[:500]:
-            try:
-                kind = "symlink" if item.is_symlink() else "directory" if item.is_dir() else "file" if item.is_file() else "other"
-                entries.append({"name": item.name, "type": kind, "size_bytes": item.stat().st_size if kind == "file" else None})
-            except OSError:
-                entries.append({"name": item.name, "type": "unavailable", "size_bytes": None})
-        print(json.dumps({"ok": True, "path": str(path), "entries": entries, "truncated": len(entries) == 500}))
-        return
-    if op == "read_file":
-        path = remote_path(request.get("path"), workspace).resolve()
-        if not path.is_file():
-            print(json.dumps({"ok": False, "error": "Not a regular file: " + str(path)}))
-            return
-        with path.open("rb") as stream:
-            content = stream.read(1048577)
-        if len(content) > 1048576:
-            print(json.dumps({"ok": False, "error": "File exceeds the 1 MiB read limit; use remote_exec to inspect a smaller range."}))
-            return
-        try:
-            text = content.decode("utf-8")
-        except UnicodeDecodeError:
-            print(json.dumps({"ok": False, "error": "File is not UTF-8 text; use remote_exec for binary-safe operations."}))
-            return
-        print(json.dumps({"ok": True, "path": str(path), "content": text}))
-        return
-    if op == "write_file":
-        path = remote_path(request.get("path"), workspace).resolve()
-        content = request.get("content")
-        if not isinstance(content, str) or len(content.encode("utf-8")) > 2097152:
-            print(json.dumps({"ok": False, "error": "content must be text no larger than 2 MiB"}))
-            return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists() and not path.is_file():
-            print(json.dumps({"ok": False, "error": "Destination is not a regular file: " + str(path)}))
-            return
-        mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
-        fd, temp_name = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(path.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
-                stream.write(content)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.chmod(temp_name, mode)
-            os.replace(temp_name, path)
-        finally:
-            if os.path.exists(temp_name):
-                os.unlink(temp_name)
-        print(json.dumps({"ok": True, "path": str(path.resolve()), "bytes_written": len(content.encode("utf-8"))}))
-        return
-    if op == "exec":
-        print(json.dumps(run_remote_command(request, workspace, snapshot)))
-        return
-    if op != "run":
-        raise ValueError("unsupported operation")
-    base = pathlib.Path(workspace).expanduser().resolve()
-    limits = request["limits"]
-    reasons = resource_reasons(snapshot, limits)
-    if reasons:
-        print(json.dumps({"ok": False, "error": "Resource gate declined the job: " + "; ".join(reasons), "status": snapshot}))
-        return
-    if not base.exists():
-        base.mkdir(parents=True, exist_ok=True)
-    project = request.get("project")
-    run_dir = base.resolve()
-    project_info = None
-    if project:
-        name = project.get("name", "")
-        branch = project.get("branch", "")
-        commit = project.get("commit", "")
-        repo_url = project.get("repo_url", "")
-        if not name or name in (".", "..") or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" for c in name):
-            print(json.dumps({"ok": False, "error": "Unsafe project directory name."}))
-            return
-        if not branch or branch.startswith("-") or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._/-" for c in branch) or ".." in branch.split("/"):
-            print(json.dumps({"ok": False, "error": "Unsafe or unsupported branch name."}))
-            return
-        if not commit or any(c not in "0123456789abcdef" for c in commit.lower()):
-            print(json.dumps({"ok": False, "error": "Invalid project commit identifier."}))
-            return
-        if not repo_url or repo_url.startswith("-") or "\x00" in repo_url:
-            print(json.dumps({"ok": False, "error": "Invalid Git origin URL."}))
-            return
-        project_dir = (run_dir / name).resolve()
-        if project_dir.parent != run_dir:
-            print(json.dumps({"ok": False, "error": "Project path escaped the configured remote workspace."}))
-            return
-        created = False
-        if not project_dir.exists():
-            clone = subprocess.run(["git", "clone", "--branch", branch, "--single-branch", "--", repo_url, str(project_dir)], cwd=str(run_dir), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300, check=False)
-            if clone.returncode:
-                detail = (clone.stderr or clone.stdout).strip()[-4000:]
-                print(json.dumps({"ok": False, "error": "Remote clone failed. Configure Git access on the Dell and ensure the branch is pushed. " + detail}))
-                return
-            created = True
-        if not (project_dir / ".git").exists():
-            print(json.dumps({"ok": False, "error": "A non-Git directory already occupies the remote project path; left it untouched."}))
-            return
-        origin = subprocess.run(["git", "-C", str(project_dir), "remote", "get-url", "origin"], capture_output=True, text=True, check=False)
-        current_branch = subprocess.run(["git", "-C", str(project_dir), "branch", "--show-current"], capture_output=True, text=True, check=False)
-        current_commit = subprocess.run(["git", "-C", str(project_dir), "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
-        if origin.returncode or origin.stdout.strip() != repo_url:
-            print(json.dumps({"ok": False, "error": "Remote project path exists but its origin does not match; left it untouched."}))
-            return
-        if current_branch.returncode or current_branch.stdout.strip() != branch:
-            print(json.dumps({"ok": False, "error": "Remote checkout is on a different branch; left it untouched."}))
-            return
-        if current_commit.returncode or current_commit.stdout.strip().lower() != commit.lower():
-            print(json.dumps({"ok": False, "error": "Remote checkout is at a different commit. Update it deliberately, then retry."}))
-            return
-        run_dir = project_dir
-        project_info = {"path": str(project_dir), "branch": branch, "commit": commit, "cloned": created}
-    argv = request["argv"]
-    prepare_argv = request.get("prepare_argv")
-    for label, command_argv in (("prepare", prepare_argv), ("recipe", argv)):
-        if command_argv is None and label == "prepare":
-            continue
-        if not isinstance(command_argv, list) or not command_argv or any(not isinstance(x, str) or "\x00" in x for x in command_argv):
-            raise ValueError(label + " argv must be a non-empty list of strings")
-    timeout = int(request["timeout_seconds"])
-    ionice = shutil.which("ionice")
-    start = time.monotonic()
-    outputs = []
-    def run_one(label, command_argv):
-        command = command_argv
-        if ionice:
-            command = [ionice, "-c", "3", "--"] + command
-        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-            try:
-                proc = subprocess.Popen(command, cwd=str(run_dir), stdin=subprocess.DEVNULL, stdout=out, stderr=err, shell=False, preexec_fn=lambda: os.nice(10))
-                try:
-                    exit_code = proc.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait()
-                    exit_code = 124
-                    timed_out = True
-                else:
-                    timed_out = False
-            except OSError as e:
-                return {"ok": False, "error": "Could not start " + label + " command: " + str(e)}
-            def tail(file):
-                file.seek(0, os.SEEK_END)
-                size = file.tell()
-                file.seek(max(0, size - 1048576))
-                value = file.read().decode("utf-8", errors="replace")
-                return value, size > 1048576
-            stdout, stdout_truncated = tail(out)
-            stderr, stderr_truncated = tail(err)
-            return {"ok": True, "exit_code": exit_code, "timed_out": timed_out, "stdout": stdout, "stderr": stderr, "output_truncated": stdout_truncated or stderr_truncated}
-    for label, command_argv in (("prepare", prepare_argv), ("recipe", argv)):
-        if command_argv is None:
-            continue
-        result = run_one(label, command_argv)
-        outputs.append({"step": label, **result})
-        if not result.get("ok") or result.get("exit_code") != 0:
-            print(json.dumps({"ok": False, "error": label + " step failed.", "failed_step": label, "steps": outputs, "project": project_info, "status": snapshot}))
-            return
-    response = {
-        "ok": True,
-        "exit_code": outputs[-1]["exit_code"],
-        "timed_out": any(item.get("timed_out", False) for item in outputs),
-        "duration_seconds": round(time.monotonic() - start, 1),
-        "steps": outputs,
-        "project": project_info,
-        "priority": "nice +10" + (", ionice idle class" if ionice else ""),
-        "status_after": sample(workspace),
-    }
-    print(json.dumps(response))
-
-main()
-'''
+REMOTE_WORKER = Path(__file__).resolve().with_name("compute_relay_worker.py").read_text(encoding="utf-8")
 
 
 def default_config() -> dict[str, Any]:
@@ -363,6 +30,7 @@ def default_config() -> dict[str, Any]:
         "remote_workdir": "~/compute-handoff-work",
         "limits": {
             "min_available_mib": 1536,
+            "min_free_gib": 2.0,
             "max_load_per_cpu": 1.0,
             "min_battery_percent": 30,
         },
@@ -383,6 +51,8 @@ def load_config(path: Path) -> dict[str, Any]:
         raise SystemExit(f"No config found. Run: compute-handoff init (expected {path})")
     except (OSError, json.JSONDecodeError) as exc:
         raise SystemExit(f"Cannot read config {path}: {exc}")
+    if not isinstance(data, dict):
+        raise SystemExit("Config root must be a JSON object.")
     host = data.get("ssh_host")
     workdir = data.get("remote_workdir")
     if not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9_.@-]+", host) or host.startswith("-"):
@@ -395,11 +65,27 @@ def load_config(path: Path) -> dict[str, Any]:
     limits = data.get("limits", {})
     if not isinstance(limits, dict):
         raise SystemExit("limits must be an object")
-    data["limits"] = {
-        "min_available_mib": int(limits.get("min_available_mib", 1536)),
-        "max_load_per_cpu": float(limits.get("max_load_per_cpu", 1.0)),
-        "min_battery_percent": int(limits.get("min_battery_percent", 30)),
-    }
+    if any(isinstance(limits.get(key), bool) for key in ("min_available_mib", "min_free_gib", "max_load_per_cpu", "min_battery_percent")):
+        raise SystemExit("Resource limits must be numeric values, not booleans.")
+    try:
+        normalized_limits = {
+            "min_available_mib": int(limits.get("min_available_mib", 1536)),
+            "min_free_gib": float(limits.get("min_free_gib", 2.0)),
+            "max_load_per_cpu": float(limits.get("max_load_per_cpu", 1.0)),
+            "min_battery_percent": int(limits.get("min_battery_percent", 30)),
+        }
+    except (TypeError, ValueError, OverflowError):
+        raise SystemExit("Resource limits must be numeric values.")
+    if not math.isfinite(normalized_limits["min_free_gib"]) or not math.isfinite(normalized_limits["max_load_per_cpu"]):
+        raise SystemExit("min_free_gib and max_load_per_cpu must be finite numbers.")
+    if (
+        normalized_limits["min_available_mib"] < 0
+        or normalized_limits["min_free_gib"] < 0
+        or normalized_limits["max_load_per_cpu"] < 0
+        or not 0 <= normalized_limits["min_battery_percent"] <= 100
+    ):
+        raise SystemExit("Resource limits must be non-negative; min_battery_percent must be 0–100.")
+    data["limits"] = normalized_limits
     recipes = data.get("recipes", {})
     if not isinstance(recipes, dict):
         raise SystemExit("recipes must be an object")
@@ -407,47 +93,149 @@ def load_config(path: Path) -> dict[str, Any]:
     return data
 
 
-def request_worker(config: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+def request_worker(
+    config: dict[str, Any],
+    payload: dict[str, Any],
+    progress_callback: Any | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
     request = {"workspace": config["remote_workdir"], **payload}
     login_command = "exec python3 -c " + shlex.quote(REMOTE_WORKER)
     remote_cmd = "bash -lc " + shlex.quote(login_command)
-    ssh_cmd = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=7"]
+    ssh_cmd = [
+        "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=7",
+        "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
+    ]
     identity_file = config.get("identity_file")
     if identity_file:
         ssh_cmd.extend(["-i", os.path.expanduser(identity_file), "-o", "IdentitiesOnly=yes"])
     ssh_cmd.extend([config["ssh_host"], remote_cmd])
+    if payload.get("op") in ("run", "exec"):
+        timeout = int(payload.get("timeout_seconds", 3600)) + 60
+    elif payload.get("op") == "project_setup":
+        timeout = 360
+    else:
+        timeout = 60
     try:
-        if payload.get("op") == "run":
-            timeout = int(payload.get("timeout_seconds", 3600)) * 2 + 330
-        elif payload.get("op") == "exec":
-            timeout = int(payload.get("timeout_seconds", 3600)) + 60
-        else:
-            timeout = 60
-        result = subprocess.run(ssh_cmd, input=json.dumps(request), text=True, capture_output=True, timeout=timeout)
+        process = subprocess.Popen(
+            ssh_cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
     except FileNotFoundError:
         raise SystemExit("OpenSSH client not found. Install or enable ssh on this Mac.")
-    except subprocess.TimeoutExpired:
-        raise SystemExit("SSH request timed out.")
-    if result.returncode:
-        detail = result.stderr.strip() or f"ssh exited {result.returncode}"
-        raise SystemExit(f"Remote request failed: {detail}")
+
+    worker_responses: list[dict[str, Any]] = []
+    stdout_noise = [""]
+    stderr_noise = [""]
+
+    def remember_tail(target: list[str], value: str) -> None:
+        target[0] = (target[0] + value)[-65536:]
+
+    def read_stdout() -> None:
+        for line in process.stdout:
+            try:
+                value = json.loads(line)
+            except json.JSONDecodeError:
+                remember_tail(stdout_noise, line)
+                continue
+            if isinstance(value, dict):
+                worker_responses.append(value)
+            else:
+                remember_tail(stdout_noise, line)
+
+    def read_stderr() -> None:
+        for line in process.stderr:
+            stripped = line.rstrip("\r\n")
+            if stripped == "__COMPUTE_RELAY_HEARTBEAT__":
+                if progress_callback:
+                    try:
+                        progress_callback({"type": "status", "message": "Remote command is running on Linux"})
+                    except Exception:
+                        pass
+                continue
+            if stripped.startswith("__COMPUTE_RELAY_EVENT__"):
+                try:
+                    event = json.loads(stripped[len("__COMPUTE_RELAY_EVENT__"):])
+                except json.JSONDecodeError:
+                    continue
+                if progress_callback and isinstance(event, dict) and event.get("type") == "output":
+                    try:
+                        progress_callback(event)
+                    except Exception:
+                        pass
+                continue
+            remember_tail(stderr_noise, line)
+
+    stdout_thread = threading.Thread(target=read_stdout, daemon=True)
+    stderr_thread = threading.Thread(target=read_stderr, daemon=True)
+    stdout_thread.start()
+    stderr_thread.start()
     try:
-        lines = result.stdout.splitlines()
-        if not lines:
-            raise json.JSONDecodeError("empty worker response", "", 0)
-        return json.loads(lines[-1])
-    except json.JSONDecodeError:
-        raise SystemExit("Worker returned invalid data. Check remote Python 3 and SSH connectivity.")
+        process.stdin.write(json.dumps(request) + "\n")
+        process.stdin.close()
+        deadline = time.monotonic() + timeout
+        while True:
+            if cancel_event and cancel_event.is_set():
+                process.kill()
+                process.wait()
+                raise SystemExit("MCP request was cancelled; the Linux worker will stop its process group after SSH closes.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                process.kill()
+                process.wait()
+                raise SystemExit("SSH request timed out; the Linux worker will stop its process group after it detects the disconnected session.")
+            try:
+                return_code = process.wait(timeout=min(0.25, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    except (BrokenPipeError, OSError) as error:
+        process.kill()
+        process.wait()
+        raise SystemExit(f"SSH request could not send or receive worker data: {error}")
+    except KeyboardInterrupt:
+        process.kill()
+        process.wait()
+        raise
+    finally:
+        if process.stdin and not process.stdin.closed:
+            process.stdin.close()
+        stdout_thread.join(timeout=2)
+        stderr_thread.join(timeout=2)
+        if process.stdout:
+            process.stdout.close()
+        if process.stderr:
+            process.stderr.close()
+    if return_code:
+        detail = stderr_noise[0].strip() or stdout_noise[0].strip() or f"ssh exited {return_code}"
+        raise SystemExit(f"Remote request failed: {detail}")
+    if worker_responses:
+        return worker_responses[-1]
+    detail = stderr_noise[0].strip() or stdout_noise[0].strip()
+    message = "Worker returned invalid data. Check remote Python 3 and SSH connectivity."
+    if detail:
+        message += " " + detail[-2000:]
+    raise SystemExit(message)
 
 
 MCP_INSTRUCTIONS = (
-    "Keep Codex reasoning on the Mac; use the Linux worker as the project machine by default. Unless "
-    "the user requests another machine, run remote_status before substantial work and use "
-    "remote_list_directory, remote_read_file, remote_write_file, and remote_exec for project files and "
-    "commands. Do not use the Mac shell or filesystem for project work. Commands run as the configured "
-    "SSH user; remote_exec has that account's permissions. It is resource-gated and low priority. Clone "
-    "projects on Linux; Mac files and environment variables are not copied. Ask before destructive or "
-    "privileged actions unless the user already authorized them."
+    "The Codex app/controller is on the Mac; model inference runs wherever the configured provider runs. "
+    "Use the Linux worker as the project machine by default. Unless the user requests another machine, "
+    "run remote_status before substantial work and use remote_project_setup when a Git repository must "
+    "be cloned, then use remote_list_directory, remote_read_file, remote_write_file, and remote_exec "
+    "for project files and commands. If the worker tools are unavailable, report that instead of doing "
+    "project work on the Mac. These instructions guide tool choice but cannot technically disable other "
+    "Codex tools. Commands run as the configured SSH user; remote_exec has that account's permissions. "
+    "Each worker job is serialized, low priority, time-limited, output-bounded, and stopped if its RAM or "
+    "disk reserve is crossed. Project clones use the Linux machine's Git credentials, PATH, and login "
+    "environment; Mac files, uncommitted changes, and environment variables are not copied. Ask before "
+    "destructive or privileged actions unless the user already authorized them."
 )
 
 
@@ -494,8 +282,23 @@ MCP_TOOLS = [
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
     },
     {
+        "name": "remote_project_setup",
+        "description": "Clone a Git repository into the configured Linux workspace if missing, or verify the existing checkout. Existing checkouts with a mismatched origin, branch, or local changes are left untouched. Uses Git credentials configured on Linux.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo_url": {"type": "string", "description": "Credential-free HTTPS or SSH Git URL reachable from Linux."},
+                "branch": {"type": "string", "description": "Optional branch to clone or verify."},
+                "path": {"type": "string", "description": "Optional project directory under the configured Linux workspace. Defaults to repository name."},
+            },
+            "required": ["repo_url"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": True},
+    },
+    {
         "name": "remote_exec",
-        "description": "Run an arbitrary Bash login-shell command on Linux as the configured SSH user. Defaults to the remote workspace, checks resource thresholds, applies nice +10 and ionice idle priority when available, and returns output and exit status. It can read or change anything that SSH user can access.",
+        "description": "Run an arbitrary Bash login-shell command on Linux as the configured SSH user. Defaults to the remote workspace, checks and monitors RAM and disk reserves, applies nice +10 and ionice idle priority when available, stops the command process group on timeout or cancellation, and returns at most the last 1 MiB of each output stream. It can read or change anything that SSH user can access.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -512,7 +315,14 @@ MCP_TOOLS = [
 ]
 
 
-def mcp_tool_call(name: str, arguments: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+def mcp_tool_call(
+    name: str,
+    arguments: dict[str, Any],
+    config: dict[str, Any],
+    job_token: str | None = None,
+    progress_callback: Any | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
     payload: dict[str, Any]
     if name == "remote_status":
         payload = {"op": "status"}
@@ -522,6 +332,15 @@ def mcp_tool_call(name: str, arguments: dict[str, Any], config: dict[str, Any]) 
         payload = {"op": "read_file", "path": arguments.get("path")}
     elif name == "remote_write_file":
         payload = {"op": "write_file", "path": arguments.get("path"), "content": arguments.get("content")}
+    elif name == "remote_project_setup":
+        payload = {
+            "op": "project_setup",
+            "repo_url": arguments.get("repo_url"),
+            "branch": arguments.get("branch"),
+            "path": arguments.get("path"),
+            "limits": config["limits"],
+            "job_token": job_token,
+        }
     elif name == "remote_exec":
         timeout = arguments.get("timeout_seconds", 3600)
         if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 86400:
@@ -533,11 +352,12 @@ def mcp_tool_call(name: str, arguments: dict[str, Any], config: dict[str, Any]) 
             "stdin": arguments.get("stdin"),
             "timeout_seconds": timeout,
             "limits": config["limits"],
+            "job_token": job_token,
         }
     else:
         raise ValueError("unknown remote tool: " + name)
     try:
-        result = request_worker(config, payload)
+        result = request_worker(config, payload, progress_callback=progress_callback, cancel_event=cancel_event)
     except SystemExit as error:
         return {"content": [{"type": "text", "text": str(error)}], "isError": True}
     if not result.get("ok"):
@@ -550,7 +370,7 @@ def mcp_tool_call(name: str, arguments: dict[str, Any], config: dict[str, Any]) 
         text = format_status(result["status"])
     elif name == "remote_read_file":
         text = result["content"]
-    elif name == "remote_exec":
+    elif name in ("remote_exec", "remote_project_setup"):
         text = json.dumps(result, ensure_ascii=False, indent=2)
     else:
         text = json.dumps(result, ensure_ascii=False, indent=2)
@@ -558,54 +378,165 @@ def mcp_tool_call(name: str, arguments: dict[str, Any], config: dict[str, Any]) 
 
 
 def mcp_server(config: dict[str, Any]) -> int:
-    supported_versions = {"2025-11-25", "2025-06-18", "2024-11-05"}
-    for line in sys.stdin:
+    supported_versions = {"2026-07-28", "2025-11-25", "2025-06-18", "2024-11-05"}
+    write_lock = threading.Lock()
+    state_lock = threading.Lock()
+    active: dict[str, dict[str, Any]] = {}
+    cancelled: set[str] = set()
+    calls = ThreadPoolExecutor(max_workers=8, thread_name_prefix="compute-relay-call")
+    cancellations = ThreadPoolExecutor(max_workers=8, thread_name_prefix="compute-relay-cancel")
+
+    def send(message: dict[str, Any]) -> None:
+        with write_lock:
+            sys.stdout.write(json.dumps(message, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+    def request_key(value: Any) -> str | None:
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            return None
+        return json.dumps(value, ensure_ascii=False)
+
+    def cancel_remote(token: str) -> None:
         try:
-            message = json.loads(line)
-        except json.JSONDecodeError as error:
-            response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error: " + str(error)}}
-            print(json.dumps(response, ensure_ascii=False), flush=True)
-            continue
-        if not isinstance(message, dict):
-            continue
-        method = message.get("method")
-        request_id = message.get("id")
-        if method in ("notifications/initialized", "notifications/cancelled", "notifications/progress"):
-            continue
-        if method == "exit":
-            break
-        if method == "initialize":
-            params = message.get("params") if isinstance(message.get("params"), dict) else {}
-            requested_version = params.get("protocolVersion")
-            result = {
-                "protocolVersion": requested_version if requested_version in supported_versions else "2025-11-25",
-                "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "compute-relay", "version": "0.2.0"},
-                "instructions": MCP_INSTRUCTIONS,
-            }
-        elif method == "ping":
-            result = {}
-        elif method == "tools/list":
-            result = {"tools": MCP_TOOLS}
-        elif method == "tools/call":
-            params = message.get("params") if isinstance(message.get("params"), dict) else {}
-            name = params.get("name")
-            arguments = params.get("arguments", {})
+            request_worker(config, {"op": "cancel", "job_token": token})
+        except SystemExit:
+            # The original SSH worker also watches for a disconnected controller.
+            return
+
+    def finish_tool(key: str, request_id: Any, result: dict[str, Any]) -> None:
+        with state_lock:
+            state = active.pop(key, None)
+            suppress_response = key in cancelled or bool(state and state.get("cancelled"))
+            cancelled.discard(key)
+            if not suppress_response:
+                send({"jsonrpc": "2.0", "id": request_id, "result": result})
+
+    def dispatch_tool(
+        key: str,
+        request_id: Any,
+        name: str,
+        arguments: dict[str, Any],
+        token: str | None,
+        progress_token: str | int | None,
+        cancel_event: threading.Event,
+    ) -> None:
+        progress_count = 0
+
+        def report_progress(event: dict[str, Any]) -> None:
+            nonlocal progress_count
+            if progress_token is None:
+                return
+            with state_lock:
+                state = active.get(key)
+                if state is None or state.get("cancelled"):
+                    return
+                progress_count += 1
+                progress = progress_count
+                if event.get("type") == "output":
+                    text = event.get("text", "")
+                    message = f"Linux {event.get('stream', 'command')} output ({event.get('bytes', 0)} bytes): {text}"
+                else:
+                    message = str(event.get("message", "Remote command is running on Linux"))
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": {"progressToken": progress_token, "progress": progress, "message": message[:2048]},
+                })
+
+        try:
+            result = mcp_tool_call(name, arguments, config, job_token=token, progress_callback=report_progress, cancel_event=cancel_event)
+        except Exception as error:
+            result = {"content": [{"type": "text", "text": str(error)}], "isError": True}
+        finish_tool(key, request_id, result)
+
+    try:
+        for line in sys.stdin:
             try:
+                message = json.loads(line)
+            except json.JSONDecodeError as error:
+                send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error: " + str(error)}})
+                continue
+            if not isinstance(message, dict):
+                send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}})
+                continue
+            method = message.get("method")
+            request_id = message.get("id")
+            if method == "notifications/cancelled":
+                params = message.get("params") if isinstance(message.get("params"), dict) else {}
+                key = request_key(params.get("requestId"))
+                if key is not None:
+                    with state_lock:
+                        state = active.get(key)
+                        if state is not None:
+                            state["cancelled"] = True
+                            state["cancel_event"].set()
+                            token = state.get("token")
+                            if token:
+                                cancellations.submit(cancel_remote, token)
+                continue
+            if method in ("notifications/initialized", "notifications/progress"):
+                continue
+            if method == "exit":
+                break
+            if method == "initialize":
+                params = message.get("params") if isinstance(message.get("params"), dict) else {}
+                requested_version = params.get("protocolVersion")
+                result = {
+                    "protocolVersion": requested_version if requested_version in supported_versions else "2026-07-28",
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "compute-relay", "version": "0.3.0"},
+                    "instructions": MCP_INSTRUCTIONS,
+                }
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                result = {"tools": MCP_TOOLS}
+            elif method == "tools/call":
+                if request_id is None:
+                    continue
+                key = request_key(request_id)
+                if key is None:
+                    send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request id"}})
+                    continue
+                params = message.get("params") if isinstance(message.get("params"), dict) else {}
+                name = params.get("name")
+                arguments = params.get("arguments", {})
                 if not isinstance(name, str) or not isinstance(arguments, dict):
-                    raise ValueError("tools/call requires a tool name and object arguments")
-                result = mcp_tool_call(name, arguments, config)
-            except Exception as error:
-                result = {"content": [{"type": "text", "text": str(error)}], "isError": True}
-        elif request_id is not None:
-            response = {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "Method not found"}}
-            print(json.dumps(response, ensure_ascii=False), flush=True)
-            continue
-        else:
-            continue
-        if request_id is not None:
-            response = {"jsonrpc": "2.0", "id": request_id, "result": result}
-            print(json.dumps(response, ensure_ascii=False), flush=True)
+                    send({"jsonrpc": "2.0", "id": request_id, "result": {"content": [{"type": "text", "text": "tools/call requires a tool name and object arguments"}], "isError": True}})
+                    continue
+                token = uuid.uuid4().hex if name in ("remote_exec", "remote_project_setup") else None
+                metadata = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+                progress_token = metadata.get("progressToken")
+                if isinstance(progress_token, bool) or not isinstance(progress_token, (str, int)):
+                    progress_token = None
+                cancel_event = threading.Event()
+                with state_lock:
+                    if key in active:
+                        send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32600, "message": "Duplicate in-flight request id"}})
+                        continue
+                    active[key] = {"token": token, "cancelled": False, "cancel_event": cancel_event}
+                calls.submit(dispatch_tool, key, request_id, name, arguments, token, progress_token, cancel_event)
+                continue
+            elif request_id is not None:
+                send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "Method not found"}})
+                continue
+            else:
+                continue
+            if request_id is not None:
+                send({"jsonrpc": "2.0", "id": request_id, "result": result})
+    finally:
+        with state_lock:
+            tokens = []
+            for key, state in active.items():
+                state["cancelled"] = True
+                state["cancel_event"].set()
+                cancelled.add(key)
+                if state.get("token"):
+                    tokens.append(state["token"])
+        for token in tokens:
+            cancellations.submit(cancel_remote, token)
+        calls.shutdown(wait=True)
+        cancellations.shutdown(wait=True)
     return 0
 
 
@@ -665,6 +596,7 @@ def cmd_exec(config: dict[str, Any], command: str, cwd: str | None, timeout: int
         "stdin": input_text,
         "timeout_seconds": timeout,
         "limits": config["limits"],
+        "job_token": uuid.uuid4().hex,
     })
     if not response.get("ok"):
         print(response.get("error", "Remote command failed."), file=sys.stderr)
@@ -680,7 +612,30 @@ def cmd_exec(config: dict[str, Any], command: str, cwd: str | None, timeout: int
         print("Remote output was truncated to its last 1 MiB per stream.", file=sys.stderr)
     if response.get("timed_out"):
         print("Remote command exceeded its timeout and its process group was stopped.", file=sys.stderr)
+    elif response.get("resource_stopped") or response.get("cancelled") or response.get("connection_lost"):
+        print(response.get("error", "Remote command was stopped."), file=sys.stderr)
     return int(response["exit_code"])
+
+
+def cmd_project(config: dict[str, Any], repo_url: str, branch: str | None, path: str | None) -> int:
+    response = request_worker(config, {
+        "op": "project_setup",
+        "repo_url": repo_url,
+        "branch": branch,
+        "path": path,
+        "limits": config["limits"],
+        "job_token": uuid.uuid4().hex,
+    })
+    if not response.get("ok"):
+        print(response.get("error", "Remote project setup failed."), file=sys.stderr)
+        snapshot = response.get("status")
+        if snapshot:
+            print(format_status(snapshot), file=sys.stderr)
+        return 1
+    project = response["project"]
+    action = "cloned" if project["cloned"] else "verified"
+    print(f"Project {action}: {project['path']} ({project['branch']} @ {project['commit'][:12]})")
+    return 0
 
 
 def git_value(root: Path, *args: str) -> str:
@@ -762,6 +717,7 @@ def cmd_run(config: dict[str, Any], name: str, yes: bool, project_path: str | No
         "prepare_argv": prepare_argv,
         "timeout_seconds": timeout,
         "limits": config["limits"],
+        "job_token": uuid.uuid4().hex,
     }
     if project:
         request["project"] = project
@@ -786,6 +742,8 @@ def cmd_run(config: dict[str, Any], name: str, yes: bool, project_path: str | No
 
 
 def print_step_output(step: dict[str, Any]) -> None:
+    if step.get("error"):
+        print(step["error"], file=sys.stderr)
     if step.get("output_truncated"):
         print(f"Only the last 1 MiB of {step.get('step', 'command')} output is shown.")
     if step.get("stdout"):
@@ -806,6 +764,10 @@ def main() -> int:
     remote_exec.add_argument("--timeout-seconds", type=int, default=3600, help="command timeout from 1 to 86400 seconds")
     remote_exec.add_argument("--stdin", action="store_true", help="send up to 1 MiB from local stdin to the remote command")
     remote_exec.add_argument("remote_command", help="Bash login-shell command to run on Linux")
+    project = sub.add_parser("project", help="clone or verify a Git project in the remote workspace")
+    project.add_argument("repo_url", help="credential-free Git URL reachable from Linux")
+    project.add_argument("--branch", help="optional branch to clone or verify")
+    project.add_argument("--path", help="optional project directory under the remote workspace")
     run = sub.add_parser("run", help="run a named configured recipe on the remote worker")
     run.add_argument("recipe")
     run.add_argument("--project", metavar="PATH", help="clone/use this local Git project at the same commit on the Dell")
@@ -820,6 +782,8 @@ def main() -> int:
         return mcp_server(config)
     if args.command == "exec":
         return cmd_exec(config, args.remote_command, args.cwd, args.timeout_seconds, args.stdin)
+    if args.command == "project":
+        return cmd_project(config, args.repo_url, args.branch, args.path)
     return cmd_run(config, args.recipe, args.yes, args.project)
 
 
