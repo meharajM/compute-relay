@@ -899,9 +899,15 @@ def main() -> int:
     run.add_argument("recipe")
     run.add_argument("--project", metavar="PATH", help="clone/use this local Git project at the same commit on the Dell")
     run.add_argument("--yes", action="store_true", help="skip the interactive confirmation")
+    ui_cmd = sub.add_parser("ui", help="start the minimal web UI to configure, set up, and monitor")
+    ui_cmd.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
+    ui_cmd.add_argument("--port", type=int, default=8765, help="port to listen on (default: 8765)")
     args = parser.parse_args()
     if args.command == "init":
         return cmd_init(args)
+    if args.command == "ui":
+        ui_script = str(Path(__file__).resolve().with_name("ui") / "server.py")
+        return subprocess.call([sys.executable, ui_script, "--host", args.host, "--port", str(args.port)])
     if args.command == "doctor":
         command = [sys.executable, str(Path(__file__).resolve().with_name("doctor.py")), "mac"]
         if args.target:
