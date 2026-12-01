@@ -143,6 +143,22 @@ In a new Codex task, ask it to work on the Linux laptop, for example:
 
 Codex can clone the repository into the configured remote workspace with `remote_project_setup`, then inspect, edit, build, and run commands using the remote tools. For a private repository, configure Git credentials on Linux. The Mac's checkout is not synchronized automatically.
 
+### 4. Host / Worker App (LAN Discovery & Monitor)
+
+You can also run the built-in web app on both machines to discover workers on the same network, configure the connection, and monitor active processes:
+
+1. **On the Linux Worker**, start the app in Worker mode:
+   ```sh
+   python3 app/relay_app.py --mode worker
+   ```
+   This broadcasts the worker's IP, SSH user, and ED25519 fingerprint on the local network (UDP port `45454`).
+
+2. **On the Mac Host**, start the app in Host mode:
+   ```sh
+   compute-handoff app
+   ```
+   Open `http://127.0.0.1:8766` (it opens automatically), select the discovered worker under **Discovered Workers on LAN**, and click **Connect & Setup** to save the target and register the MCP server.
+
 ## Remote workspace and file limits
 
 - Relative file paths and command working directories start at `remote_workdir`, which defaults to `~/compute-handoff-work`.

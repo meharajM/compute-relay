@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+"""Cross-platform Compute Relay App (Host & Worker modes with LAN discovery)."""
+
+from __future__ import annotations
+
+import argparse
+import http.server
+import json
+import pathlib
+import platform
+import socket
+import subprocess
+import sys
+import urllib.parse
+import webbrowser
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from app.discovery import HostScanner, WorkerBeacon, get_local_ip, get_ssh_fingerprint
+
+CONFIG_PATH = pathlib.Path.home() / ".config" / "compute-handoff" / "config.json"
+AGY_MCP_PATH = pathlib.Path.home() / ".gemini" / "antigravity" / "mcp_config.json"
+
+STATE = {
+    "mode": "host" if platform.system() == "Darwin" else "worker",
+}
+BEACON = WorkerBeacon()
+SCANNER = HostScanner()
+
+HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Compute Relay App</title>
+<style>
+  :root {
+    --bg: #0b0e14; --card: #131822; --border: #232b3a;
+    --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff;
+    --ok: #3fb950; --err: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg); color: var(--text); padding: 20px; line-height: 1.45;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; }
+  header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; flex-wrap: wrap; gap: 10px; }
+  h1 { margin: 0; font-size: 20px; font-weight: 600; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .tabs { display: flex; gap: 8px; }
+  button {
+    background: #21262d; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 7px 12px; font-size: 12px; font-weight: 500; cursor: pointer;
+  }
+  button.primary { background: #1f6feb; border-color: #388bfd; }
+  button.active { background: #238636; border-color: #2ea043; }
+  button:hover { filter: brightness(1.15); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 14px; }
+  .card h2 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+  pre {
+    background: #090c10; border: 1px solid var(--border); border-radius: 6px;
+    padding: 10px; overflow-x: auto; font-size: 12px; margin: 0; white-space: pre-wrap; word-break: break-word;
+  }
+  .worker-item {
+    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: #090c10; margin-bottom: 8px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Compute Relay</h1>
+      <div class="muted" id="meta">Loading...</div>
+    </div>
+    <div class="tabs">
+      <button id="btnHost" onclick="setMode('host')">Host Mode</button>
+      <button id="btnWorker" onclick="setMode('worker')">Worker Mode</button>
+    </div>
+  </header>
+
+  <div id="hostView" style="display:none;">
+    <div class="card">
+      <h2>Discovered Workers on LAN</h2>
+      <div id="workersList" class="muted">Scanning local network...</div>
+    </div>
+    <div class="grid">
+      <div class="card">
+        <h2>Host &amp; Worker Status</h2>
+        <pre id="hostStatus">Loading...</pre>
+      </div>
+      <div class="card">
+        <h2>Active Worker Processes</h2>
+        <pre id="procOut">Loading...</pre>
+      </div>
+    </div>
+  </div>
+
+  <div id="workerView" style="display:none;">
+    <div class="card">
+      <h2>Worker Broadcast &amp; Setup</h2>
+      <pre id="workerInfo">Loading...</pre>
+      <div style="margin-top:10px;">
+        <button class="primary" onclick="runDoctor()">Run Worker Doctor</button>
+      </div>
+      <pre id="workerDoctor" style="margin-top:10px;">Click "Run Worker Doctor" to verify SSH and dependencies.</pre>
+    </div>
+  </div>
+</div>
+
+<script>
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  return r.json();
+}
+async function setMode(mode) {
+  await api('/api/mode', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode })
+  });
+  refresh();
+}
+async function connectWorker(target) {
+  const d = await api('/api/connect', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target })
+  });
+  alert(d.ok ? ('Connected to ' + target) : ('Error: ' + d.error));
+  refresh();
+}
+async function runDoctor() {
+  document.getElementById('workerDoctor').textContent = 'Running doctor...';
+  const d = await api('/api/doctor', { method: 'POST' });
+  document.getElementById('workerDoctor').textContent = d.output || d.error || 'Done';
+}
+async function refresh() {
+  const s = await api('/api/state');
+  document.getElementById('meta').textContent = `${s.hostname} • ${s.os} • IP ${s.ip}`;
+  document.getElementById('btnHost').className = s.mode === 'host' ? 'active' : '';
+  document.getElementById('btnWorker').className = s.mode === 'worker' ? 'active' : '';
+  document.getElementById('hostView').style.display = s.mode === 'host' ? 'block' : 'none';
+  document.getElementById('workerView').style.display = s.mode === 'worker' ? 'block' : 'none';
+
+  if (s.mode === 'host') {
+    const w = await api('/api/workers');
+    const el = document.getElementById('workersList');
+    if (!w.workers.length) {
+      el.innerHTML = '<div class="muted">No workers broadcasting on LAN yet. Start Compute Relay in Worker Mode on your Linux machine.</div>';
+    } else {
+      el.innerHTML = w.workers.map(x => `
+        <div class="worker-item">
+          <div>
+            <strong>${x.hostname}</strong> <span class="muted">(${x.target})</span><br/>
+            <span class="muted">SSH Fingerprint: ${x.fingerprint}</span>
+          </div>
+          <button class="primary" onclick="connectWorker('${x.target}')">Connect &amp; Setup</button>
+        </div>
+      `).join('');
+    }
+    const st = await api('/api/status');
+    document.getElementById('hostStatus').textContent = st.output || 'Not connected';
+    const pr = await api('/api/processes');
+    document.getElementById('procOut').textContent = pr.output || 'No active processes';
+  } else {
+    document.getElementById('workerInfo').textContent =
+      `Beacon: ${s.beacon_running ? 'Broadcasting on LAN (UDP 45454)' : 'Stopped'}\n` +
+      `Target: ${s.user}@${s.ip}\n` +
+      `SSH Fingerprint: ${s.fingerprint}`;
+  }
+}
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>
+"""
+
+
+def run_cmd(cmd: list[str], timeout: int = 15) -> tuple[bool, str]:
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        out = (proc.stdout or "") + (proc.stderr or "")
+        return proc.returncode == 0, out.strip() or f"(exit {proc.returncode})"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def apply_mode(mode: str) -> None:
+    STATE["mode"] = mode
+    if mode == "worker":
+        SCANNER.stop()
+        BEACON.start()
+    else:
+        BEACON.stop()
+        SCANNER.start()
+
+
+def connect_to_worker(target: str) -> tuple[bool, str]:
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    cfg = {}
+    if CONFIG_PATH.exists():
+        try:
+            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            cfg = {}
+    cfg["target"] = target
+    cfg.setdefault("remote_workdir", "~/compute-handoff-work")
+    CONFIG_PATH.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+    # Ensure Antigravity MCP config has compute_relay
+    if AGY_MCP_PATH.parent.exists():
+        mcp = {}
+        if AGY_MCP_PATH.exists():
+            try:
+                mcp = json.loads(AGY_MCP_PATH.read_text(encoding="utf-8"))
+            except Exception:
+                mcp = {}
+        servers = mcp.setdefault("mcpServers", {})
+        if "compute_relay" not in servers:
+            servers["compute_relay"] = {
+                "command": str(pathlib.Path.home() / ".local" / "bin" / "compute-handoff"),
+                "args": ["mcp"],
+                "disabled": False,
+            }
+            AGY_MCP_PATH.write_text(json.dumps(mcp, indent=2) + "\n", encoding="utf-8")
+    return True, f"Configured target {target}"
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+    def _send_json(self, data: dict, status: int = 200) -> None:
+        body = json.dumps(data).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/":
+            body = HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if path == "/api/state":
+            import getpass
+            self._send_json({
+                "mode": STATE["mode"],
+                "hostname": socket.gethostname(),
+                "os": f"{platform.system()} {platform.release()}",
+                "ip": get_local_ip(),
+                "user": getpass.getuser(),
+                "fingerprint": get_ssh_fingerprint(),
+                "beacon_running": BEACON.is_running(),
+            })
+            return
+
+        if path == "/api/workers":
+            self._send_json({"workers": SCANNER.list_workers()})
+            return
+
+        if path == "/api/status":
+            ok, out = run_cmd([sys.executable, str(ROOT / "compute_handoff.py"), "status"], timeout=10)
+            self._send_json({"ok": ok, "output": out})
+            return
+
+        if path == "/api/processes":
+            ps_cmd = "ps -eo pid,pcpu,pmem,etime,args --sort=-pcpu | head -n 15"
+            ok, out = run_cmd([sys.executable, str(ROOT / "compute_handoff.py"), "exec", ps_cmd], timeout=10)
+            self._send_json({"ok": ok, "output": out})
+            return
+
+        self._send_json({"error": "Not found"}, status=404)
+
+    def do_POST(self) -> None:
+        path = urllib.parse.urlparse(self.path).path
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else "{}"
+        payload = json.loads(raw or "{}")
+
+        if path == "/api/mode":
+            mode = payload.get("mode", "host")
+            if mode not in ("host", "worker"):
+                self._send_json({"ok": False, "error": "Invalid mode"}, status=400)
+                return
+            apply_mode(mode)
+            self._send_json({"ok": True, "mode": mode})
+            return
+
+        if path == "/api/connect":
+            target = payload.get("target", "").strip()
+            if not target:
+                self._send_json({"ok": False, "error": "Missing target"}, status=400)
+                return
+            ok, msg = connect_to_worker(target)
+            self._send_json({"ok": ok, "message": msg})
+            return
+
+        if path == "/api/doctor":
+            ok, out = run_cmd([sys.executable, str(ROOT / "doctor.py"), "worker"], timeout=15)
+            self._send_json({"ok": ok, "output": out})
+            return
+
+        self._send_json({"error": "Not found"}, status=404)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Compute Relay Host/Worker App")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--mode", choices=["host", "worker"], default=STATE["mode"])
+    parser.add_argument("--no-browser", action="store_true")
+    args = parser.parse_args()
+
+    apply_mode(args.mode)
+    server = http.server.ThreadingHTTPServer((args.host, args.port), Handler)
+    url = f"http://{args.host}:{args.port}"
+    print(f"Compute Relay App ({args.mode} mode) running at {url}")
+    if not args.no_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopping Compute Relay App.")
+    finally:
+        BEACON.stop()
+        SCANNER.stop()
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

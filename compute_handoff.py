@@ -902,12 +902,25 @@ def main() -> int:
     ui_cmd = sub.add_parser("ui", help="start the minimal web UI to configure, set up, and monitor")
     ui_cmd.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
     ui_cmd.add_argument("--port", type=int, default=8765, help="port to listen on (default: 8765)")
+    app_cmd = sub.add_parser("app", help="start the Host/Worker app with LAN discovery")
+    app_cmd.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
+    app_cmd.add_argument("--port", type=int, default=8766, help="port to listen on (default: 8766)")
+    app_cmd.add_argument("--mode", choices=["host", "worker"], help="initial mode (host or worker)")
+    app_cmd.add_argument("--no-browser", action="store_true", help="do not auto-open the browser")
     args = parser.parse_args()
     if args.command == "init":
         return cmd_init(args)
     if args.command == "ui":
         ui_script = str(Path(__file__).resolve().with_name("ui") / "server.py")
         return subprocess.call([sys.executable, ui_script, "--host", args.host, "--port", str(args.port)])
+    if args.command == "app":
+        app_script = str(Path(__file__).resolve().with_name("app") / "relay_app.py")
+        cmd = [sys.executable, app_script, "--host", args.host, "--port", str(args.port)]
+        if args.mode:
+            cmd.extend(["--mode", args.mode])
+        if args.no_browser:
+            cmd.append("--no-browser")
+        return subprocess.call(cmd)
     if args.command == "doctor":
         command = [sys.executable, str(Path(__file__).resolve().with_name("doctor.py")), "mac"]
         if args.target:
