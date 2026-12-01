@@ -25,6 +25,18 @@
         "to": "relay/app"
       },
       {
+        "from": "../desktop",
+        "to": "relay/desktop"
+      },
+      {
+        "from": "../browser",
+        "to": "relay/browser"
+      },
+      {
+        "from": "../skills",
+        "to": "relay/skills"
+      },
+      {
         "from": "../compute_handoff.py",
         "to": "relay/compute_handoff.py"
       },
