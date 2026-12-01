@@ -93,6 +93,11 @@ HTML = """<!doctype html>
     </div>
   </div>
 
+  <div class="card" style="margin-top:14px;">
+    <h2>Active Worker Processes</h2>
+    <pre id="procOut">Loading...</pre>
+  </div>
+
   <div class="card" style="margin-top:14px;" id="configCard">
     <h2>Configuration</h2>
     <div class="muted" id="configPath"></div>
@@ -137,9 +142,13 @@ async function saveConfig() {
   });
   msg.textContent = d.ok ? 'Saved!' : ('Error: ' + d.error);
 }
-function refreshAll() { refreshStatus(); loadConfig(); }
+async function refreshProcesses() {
+  const d = await api('/api/processes');
+  document.getElementById('procOut').textContent = d.output || d.error || 'No active processes';
+}
+function refreshAll() { refreshStatus(); refreshProcesses(); loadConfig(); }
 refreshAll();
-setInterval(refreshStatus, 4000);
+setInterval(() => { refreshStatus(); refreshProcesses(); }, 4000);
 </script>
 </body>
 </html>
@@ -194,6 +203,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             })
             return
 
+        if parsed.path == "/api/processes":
+            ps_cmd = "ps -eo pid,pcpu,pmem,etime,args --sort=-pcpu | head -n 20"
+            if IS_MAC:
+                ok, out = run_cmd([sys.executable, str(ROOT / "compute_handoff.py"), "exec", ps_cmd], timeout=12)
+            else:
+                ok, out = run_cmd(["bash", "-lc", ps_cmd], timeout=12)
+            self._send_json({"ok": ok, "output": out})
+            return
+
         if parsed.path == "/api/config":
             exists = CONFIG_PATH.exists()
             content = CONFIG_PATH.read_text(encoding="utf-8") if exists else "{}"
@@ -209,6 +227,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 ok, out = run_cmd([sys.executable, str(ROOT / "compute_handoff.py"), "doctor"], timeout=20)
             else:
                 ok, out = run_cmd([sys.executable, str(ROOT / "doctor.py"), "worker"], timeout=20)
+            self._send_json({"ok": ok, "output": out})
+            return
+
+        if parsed.path == "/api/processes":
+            ps_cmd = "ps -eo pid,pcpu,pmem,etime,args --sort=-pcpu | head -n 20"
+            if IS_MAC:
+                ok, out = run_cmd([sys.executable, str(ROOT / "compute_handoff.py"), "exec", ps_cmd], timeout=12)
+            else:
+                ok, out = run_cmd(["bash", "-lc", ps_cmd], timeout=12)
             self._send_json({"ok": ok, "output": out})
             return
 
