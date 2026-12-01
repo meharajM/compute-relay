@@ -8,6 +8,7 @@ import http.server
 import json
 import pathlib
 import platform
+import shutil
 import socket
 import subprocess
 import sys
@@ -98,6 +99,18 @@ HTML = """<!doctype html>
         <pre id="procOut">Loading...</pre>
       </div>
     </div>
+    <div class="card">
+      <h2>AI Agent Integrations</h2>
+      <div class="muted" style="margin-bottom:10px;">One-click install for the <code>compute-handoff</code> skill and <code>compute_relay</code> MCP server:</div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;">
+        <button class="primary" onclick="integrateAgent('antigravity')">Antigravity</button>
+        <button class="primary" onclick="integrateAgent('codex')">Codex</button>
+        <button class="primary" onclick="integrateAgent('claude')">Claude</button>
+        <button class="primary" onclick="integrateAgent('vscode')">VS Code Copilot</button>
+        <button class="primary" onclick="integrateAgent('opencode')">OpenCode</button>
+      </div>
+      <pre id="integrateStatus" style="margin-top:10px;">Click an agent above to configure it.</pre>
+    </div>
   </div>
 
   <div id="workerView" style="display:none;">
@@ -138,6 +151,16 @@ async function runDoctor() {
   document.getElementById('workerDoctor').textContent = 'Running doctor...';
   const d = await api('/api/doctor', { method: 'POST' });
   document.getElementById('workerDoctor').textContent = d.output || d.error || 'Done';
+}
+async function integrateAgent(agent) {
+  const el = document.getElementById('integrateStatus');
+  el.textContent = 'Configuring ' + agent + '...';
+  const d = await api('/api/integrate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ agent })
+  });
+  el.textContent = d.ok ? d.message : ('Error: ' + (d.error || d.message || 'Failed'));
 }
 async function refresh() {
   const s = await api('/api/state');
@@ -314,7 +337,95 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_json({"ok": ok, "output": out})
             return
 
+        if path == "/api/integrate":
+            agent = str(payload.get("agent", "")).strip().lower()
+            ok, msg = integrate_agent(agent)
+            self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
+            return
+
         self._send_json({"error": "Not found"}, status=404)
+
+
+def integrate_agent(agent: str) -> tuple[bool, str]:
+    """Install compute-handoff skill (when applicable) and register compute_relay MCP server."""
+    handoff_script = str(ROOT / "compute_handoff.py")
+    skill_src = ROOT / "skills" / "compute-handoff" / "SKILL.md"
+    home = pathlib.Path.home()
+
+    def _copy_skill(dest_dir: pathlib.Path) -> str:
+        if not skill_src.exists():
+            return f"skill source missing at {skill_src}"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(skill_src, dest_dir / "SKILL.md")
+        return f"skill -> {dest_dir / 'SKILL.md'}"
+
+    def _update_json(cfg_path: pathlib.Path, key: str, entry: dict) -> str:
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        data = {}
+        if cfg_path.exists():
+            try:
+                data = json.loads(cfg_path.read_text(encoding="utf-8") or "{}")
+            except Exception:
+                data = {}
+        section = data.setdefault(key, {})
+        section["compute_relay"] = entry
+        cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        return f"mcp -> {cfg_path}"
+
+    if agent == "antigravity":
+        s_msg = _copy_skill(home / ".agents" / "skills" / "compute-handoff")
+        m_msg = _update_json(
+            AGY_MCP_PATH,
+            "mcpServers",
+            {"command": sys.executable, "args": [handoff_script]},
+        )
+        return True, f"Antigravity configured ({s_msg}; {m_msg})"
+
+    if agent == "codex":
+        s_msg = _copy_skill(home / ".codex" / "skills" / "compute-handoff")
+        codex_cfg = home / ".codex" / "config.toml"
+        codex_cfg.parent.mkdir(parents=True, exist_ok=True)
+        existing = codex_cfg.read_text(encoding="utf-8") if codex_cfg.exists() else ""
+        if "[mcp_servers.compute_relay]" not in existing:
+            block = (
+                f'\n[mcp_servers.compute_relay]\n'
+                f'command = "{sys.executable}"\n'
+                f'args = ["{handoff_script}"]\n'
+            )
+            codex_cfg.write_text(existing.rstrip() + "\n" + block, encoding="utf-8")
+        return True, f"Codex configured ({s_msg}; mcp -> {codex_cfg})"
+
+    if agent == "claude":
+        s_msg = _copy_skill(home / ".claude" / "skills" / "compute-handoff")
+        m_msg = _update_json(
+            home / ".claude.json",
+            "mcpServers",
+            {"command": sys.executable, "args": [handoff_script]},
+        )
+        return True, f"Claude configured ({s_msg}; {m_msg})"
+
+    if agent == "vscode":
+        if platform.system() == "Darwin":
+            vscode_mcp = home / "Library" / "Application Support" / "Code" / "User" / "mcp.json"
+        else:
+            vscode_mcp = home / ".config" / "Code" / "User" / "mcp.json"
+        m_msg = _update_json(
+            vscode_mcp,
+            "servers",
+            {"type": "stdio", "command": sys.executable, "args": [handoff_script]},
+        )
+        return True, f"VS Code Copilot configured ({m_msg})"
+
+    if agent == "opencode":
+        s_msg = _copy_skill(home / ".config" / "opencode" / "skills" / "compute-handoff")
+        m_msg = _update_json(
+            home / ".config" / "opencode" / "opencode.json",
+            "mcp",
+            {"type": "local", "command": [sys.executable, handoff_script], "enabled": True},
+        )
+        return True, f"OpenCode configured ({s_msg}; {m_msg})"
+
+    return False, f"Unknown agent: {agent}"
 
 
 def main() -> int:
