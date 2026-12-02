@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import hmac
 import os
@@ -10,9 +9,12 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import tempfile
+import threading
+import time
 import uuid
 
 
@@ -85,20 +87,30 @@ def _target_parts(target: str) -> tuple[str, str]:
     return match.group("user"), host
 
 
-def _askpass_environment(temporary: str, read_fd: int) -> dict[str, str]:
+def _askpass_environment(temporary: str, socket_path: str) -> dict[str, str]:
     askpass = Path(temporary) / "askpass"
-    python = shlex.quote(os.path.realpath(os.sys.executable))
-    script = (
-        "#!/bin/sh\n"
-        f"exec {python} -c 'import os,sys; sys.stdout.buffer.write(os.read({read_fd},4096)+b\"\\n\")'\n"
-    )
+    helper = "import os,socket,sys;s=socket.socket(socket.AF_UNIX);s.connect(os.environ['COMPUTE_RELAY_ASKPASS_SOCKET']);sys.stdout.buffer.write(s.recv(4096));s.close()"
+    script = "#!/bin/sh\nexec " + shlex.join([os.path.realpath(os.sys.executable), "-c", helper]) + "\n"
     askpass.write_text(script, encoding="utf-8")
     os.chmod(askpass, 0o700)
     return {
         "SSH_ASKPASS": str(askpass),
         "SSH_ASKPASS_REQUIRE": "force",
         "DISPLAY": "compute-relay:0",
+        "COMPUTE_RELAY_ASKPASS_SOCKET": socket_path,
     }
+
+
+def _serve_askpass(listener: socket.socket, password: str, finished: threading.Event) -> None:
+    listener.settimeout(0.25)
+    while not finished.is_set():
+        try:
+            connection, _ = listener.accept()
+        except TimeoutError:
+            continue
+        with connection:
+            connection.sendall(password.encode("utf-8") + b"\n")
+        return
 
 
 def _ssh_options(port: int, known_hosts: Path, identity: Path | None = None) -> list[str]:
@@ -142,14 +154,21 @@ cleanup() { [ -z "$temporary" ] || rm -f "$temporary"; rmdir "$lock" 2>/dev/null
 trap cleanup EXIT HUP INT TERM
 temporary=$(mktemp "$ssh_dir/.authorized_keys.compute-relay.XXXXXX")
 if [ -f "$authorized" ]; then cat "$authorized" > "$temporary"; fi
-if ! grep -F -q "$relay_key" "$temporary"; then printf '%s\n' "$relay_key" >> "$temporary"; fi
+added=0
+if ! grep -F -x -q "$relay_key" "$temporary"; then
+  if [ -s "$temporary" ] && [ "$(tail -c 1 "$temporary" | od -An -t u1 | tr -d ' ')" != 10 ]; then printf '\n' >> "$temporary"; fi
+  printf '%s\n' "$relay_key" >> "$temporary"
+  added=1
+fi
 chmod 600 "$temporary"
 mv -f "$temporary" "$authorized"
 temporary=""
+printf 'COMPUTE_RELAY_ADDED=%s\n' "$added"
 '''
 
 _REMOVE_SCRIPT = r'''set -eu
 marker="$1"
+key_blob="$2"
 ssh_dir="$HOME/.ssh"
 authorized="$ssh_dir/authorized_keys"
 [ ! -L "$ssh_dir" ] && [ ! -L "$authorized" ] || exit 3
@@ -170,7 +189,7 @@ temporary=""
 cleanup() { [ -z "$temporary" ] || rm -f "$temporary"; rmdir "$lock" 2>/dev/null || true; }
 trap cleanup EXIT HUP INT TERM
 temporary=$(mktemp "$ssh_dir/.authorized_keys.compute-relay.XXXXXX")
-awk -v marker="$marker" '$NF != marker { print }' "$authorized" > "$temporary"
+awk -v marker="$marker" -v key_blob="$key_blob" 'NF == 4 && $1 == "restrict" && $2 == "ssh-ed25519" && $3 == key_blob && $4 == marker { next } { print }' "$authorized" > "$temporary"
 chmod 600 "$temporary"
 mv -f "$temporary" "$authorized"
 temporary=""
@@ -188,23 +207,30 @@ def _run_ssh(target: str, port: int, known_hosts: Path, remote_command: str, pub
                            capture_output=True, text=True, timeout=20, check=False)
     if first.returncode == 0 or not password or "Permission denied" not in first.stderr:
         return first
-    with tempfile.TemporaryDirectory(prefix="relay-askpass-") as directory:
-        read_fd, write_fd = os.pipe()
-        try:
-            os.write(write_fd, password.encode("utf-8"))
-        finally:
-            os.close(write_fd)
-        try:
-            askpass = _askpass_environment(directory, read_fd)
-            environment = {**os.environ, **askpass}
-            return subprocess.run(
-                [*base, "-o", "BatchMode=no", "-o", "PubkeyAuthentication=no",
-                 "-o", "PreferredAuthentications=password", target, remote_command],
-                input=public_key, capture_output=True, text=True, timeout=30, check=False,
-                env=environment, pass_fds=(read_fd,),
-            )
-        finally:
-            os.close(read_fd)
+    with tempfile.TemporaryDirectory(prefix="relay-a-", dir=tempfile.gettempdir()) as directory:
+        socket_path = f"/tmp/cr-{uuid.uuid4().hex}"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            finished = threading.Event()
+            server = None
+            try:
+                listener.bind(socket_path)
+                os.chmod(socket_path, 0o600)
+                listener.listen(1)
+                askpass = _askpass_environment(directory, socket_path)
+                environment = {**os.environ, **askpass}
+                server = threading.Thread(target=_serve_askpass, args=(listener, password, finished), daemon=True)
+                server.start()
+                return subprocess.run(
+                    [*base, "-o", "BatchMode=no", "-o", "PubkeyAuthentication=no",
+                     "-o", "PreferredAuthentications=password", target, remote_command],
+                    input=public_key, capture_output=True, text=True, timeout=30, check=False,
+                    env=environment,
+                )
+            finally:
+                finished.set()
+                if server is not None:
+                    server.join(timeout=1)
+                Path(socket_path).unlink(missing_ok=True)
 
 
 def pair_worker(target: str, port: int, expected_fingerprint: str, confirmed: bool, password: str = "",
@@ -223,6 +249,7 @@ def pair_worker(target: str, port: int, expected_fingerprint: str, confirmed: bo
     created_identity = False
     created_known_path = False
     key_id = ""
+    key_blob = ""
     known_path: Path | None = None
     identity: Path | None = None
     existing_config: dict = {}
@@ -256,6 +283,7 @@ def pair_worker(target: str, port: int, expected_fingerprint: str, confirmed: bo
         if not _KEY_ID.fullmatch(key_id):
             raise ValueError("The saved Relay SSH key is missing its Relay identity label.")
         managed_line = f"restrict {public_fields[0]} {public_fields[1]} {MANAGED_MARKER}{key_id}"
+        key_blob = public_fields[1]
         known_digest = hashlib.sha256(key_line.encode("utf-8")).hexdigest()[:12]
         known_path = directory / f"known-host-{peer}-{known_digest}"
         _private_file(known_path)
@@ -274,7 +302,7 @@ def pair_worker(target: str, port: int, expected_fingerprint: str, confirmed: bo
             if "Permission denied" in detail:
                 detail = "Worker account authentication failed. Check the account name and password, or confirm SSH key access."
             raise ValueError(detail or "The Worker did not accept the Relay key.")
-        installed = True
+        installed = "COMPUTE_RELAY_ADDED=1" in bootstrap.stdout.splitlines()
         verify = _run_ssh(target, port, known_path, "true", identity=identity)
         if verify.returncode:
             raise ValueError((verify.stderr or "The Relay key was installed but could not be verified.").strip())
@@ -289,7 +317,10 @@ def pair_worker(target: str, port: int, expected_fingerprint: str, confirmed: bo
             "managed_pairing": True,
         }
         from compute_handoff import request_worker
-        response = request_worker(config, {"op": "status"})
+        try:
+            response = request_worker(config, {"op": "status"})
+        except SystemExit as error:
+            raise ValueError(f"Worker status check failed: {error}") from error
         if response.get("ok") is not True:
             raise ValueError("Relay access is paired, but the Worker service could not report status: " + str(response.get("error") or "check Worker setup"))
         if config_path is not None:
@@ -307,11 +338,11 @@ def pair_worker(target: str, port: int, expected_fingerprint: str, confirmed: bo
         return True, f"Paired with {target}. The Worker fingerprint and Relay status were verified."
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         cleanup_note = ""
-        if installed and known_path is not None and identity is not None and key_id:
+        if installed and known_path is not None and identity is not None and key_id and key_blob:
             try:
                 removed = _run_ssh(
                     target, port, known_path,
-                    "sh -c " + shlex.quote(_REMOVE_SCRIPT) + " sh " + shlex.quote(MANAGED_MARKER + key_id),
+                    "sh -c " + shlex.quote(_REMOVE_SCRIPT) + " sh " + shlex.quote(MANAGED_MARKER + key_id) + " " + shlex.quote(key_blob),
                     identity=identity,
                 )
                 if removed.returncode:
@@ -346,19 +377,29 @@ def remove_managed_authorized_keys(home: Path, uid: int, gid: int) -> tuple[bool
         directory_info = ssh_dir.stat()
         if not stat.S_ISDIR(directory_info.st_mode) or directory_info.st_uid != uid or directory_info.st_mode & 0o022:
             return False, "The SSH directory is not safely owned by this account; authorized keys were left unchanged."
-        info = authorized.stat()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid:
-            return False, "The SSH authorized_keys file is not a regular file owned by this account; it was left unchanged."
-        lock_path = ssh_dir / ".authorized_keys.compute-relay.flock"
-        if lock_path.is_symlink():
-            return False, "Relay could not safely lock SSH authorized keys; no entries were changed."
-        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        lock_path = ssh_dir / ".authorized_keys.compute-relay.lockdir"
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            lock_path.mkdir(mode=0o700)
+        except FileExistsError:
+            lock_info = lock_path.lstat()
+            if (not stat.S_ISDIR(lock_info.st_mode) or lock_info.st_uid != uid or
+                    time.time() - lock_info.st_mtime <= 300):
+                return False, "Relay is already updating SSH authorized keys; retry in a moment."
+            lock_path.rmdir()
+            lock_path.mkdir(mode=0o700)
+        try:
+            if authorized.is_symlink():
+                raise ValueError("Relay found a symlinked authorized_keys file; no SSH entries were changed.")
+            if not authorized.exists():
+                return True, ""
+            info = authorized.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != uid:
+                return False, "The SSH authorized_keys file is not a regular file owned by this account; it was left unchanged."
             fd = os.open(authorized, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
             with os.fdopen(fd, "r", encoding="utf-8") as stream:
                 original = stream.readlines()
-            kept = [line for line in original if not re.search(r"(?:^|\s)compute-relay:[0-9a-f-]{36}(?:\s|$)", line)]
+            managed = re.compile(r"restrict ssh-ed25519 [A-Za-z0-9+/=]+ compute-relay:[0-9a-f-]{36}(?:\r?\n)?")
+            kept = [line for line in original if not managed.fullmatch(line)]
             if len(kept) == len(original):
                 return True, ""
             temporary_fd, temporary = tempfile.mkstemp(prefix=".authorized_keys.compute-relay.", dir=ssh_dir)
@@ -377,7 +418,7 @@ def remove_managed_authorized_keys(home: Path, uid: int, gid: int) -> tuple[bool
                 if os.path.exists(temporary):
                     os.unlink(temporary)
         finally:
-            os.close(lock_fd)
+            lock_path.rmdir()
     except (OSError, UnicodeError, ValueError) as error:
         return False, f"Relay could not remove its SSH key safely: {error}"
     return True, ""

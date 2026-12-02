@@ -12,6 +12,7 @@ import pathlib
 import platform
 import re
 import secrets
+import select
 import shutil
 import socket
 import subprocess
@@ -50,10 +51,16 @@ HTML = """<!doctype html>
 <style>
   :root {
     color-scheme: light;
-    --bg: #f4f3ed; --surface: #ffffff; --border: #dfdfd7;
-    --text: #252a24; --muted: #5c645b; --accent: #315e49;
-    --accent-strong: #294f3d; --ok: #246642; --warn: #80530d; --err: #ad3d36;
-    --shadow: 0 8px 24px rgba(33, 42, 33, .045);
+    --bg: oklch(97.5% 0.012 78); --surface: oklch(99.2% 0.007 78);
+    --surface-subtle: oklch(95.2% 0.016 78); --border: oklch(87% 0.014 78);
+    --control-border: oklch(79% 0.012 78); --text: oklch(25% 0.018 258);
+    --muted: oklch(48% 0.02 258); --accent: oklch(48% 0.15 254);
+    --accent-strong: oklch(40% 0.13 254); --accent-tint: oklch(94% 0.022 254);
+    --ok: oklch(43% 0.12 151); --warn: oklch(48% 0.13 75); --err: oklch(49% 0.17 28);
+    --ok-line: oklch(82% 0.045 151); --ok-tint: oklch(96% 0.025 151);
+    --warn-line: oklch(82% 0.045 75); --warn-tint: oklch(97% 0.025 75);
+    --err-line: oklch(82% 0.06 28); --err-tint: oklch(97% 0.025 28);
+    --focus: oklch(50% 0.16 254); --shadow: 0 8px 24px oklch(28% 0.02 258 / 5%);
   }
   * { box-sizing: border-box; }
   body {
@@ -67,7 +74,7 @@ HTML = """<!doctype html>
   .tabs { display: flex; gap: 4px; padding: 4px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
   label { display: block; font-size: 14px; font-weight: 550; color: var(--text); margin: 14px 0 6px; }
   input, textarea, select {
-    width: 100%; background: var(--surface); color: var(--text); border: 1px solid #c9ccc3;
+    width: 100%; background: var(--surface); color: var(--text); border: 1px solid var(--control-border);
     border-radius: 9px; padding: 10px 12px; font: inherit; font-size: 14px;
   }
   input[type="checkbox"] { width: auto; min-height: 18px; margin: 0 8px 0 0; vertical-align: middle; }
@@ -76,11 +83,11 @@ HTML = """<!doctype html>
     background: var(--surface); color: var(--text); border: 1px solid var(--border);
     border-radius: 9px; min-height: 40px; padding: 8px 13px; font: inherit; font-size: 14px; font-weight: 550; cursor: pointer;
   }
-  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button.primary { background: var(--accent); color: var(--surface); border-color: var(--accent); }
   button.primary:hover { background: var(--accent-strong); }
-  button.active, .tabs button[aria-pressed="true"] { background: #e8eee8; color: #214a36; border-color: #c9d8ca; }
-  button:hover { border-color: #aeb5aa; }
-  button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 3px solid #7c9e86; outline-offset: 2px; }
+  button.active, .tabs button[aria-pressed="true"] { background: var(--accent-tint); color: var(--accent-strong); border-color: var(--accent); }
+  button:hover { border-color: var(--muted); }
+  button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
   button:disabled { opacity: .55; cursor: not-allowed; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
   .card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 20px; margin-bottom: 16px; box-shadow: var(--shadow); }
@@ -91,28 +98,28 @@ HTML = """<!doctype html>
   .role-copy { max-width:560px; margin:0; }
   .role-actions { display:flex; align-items:center; gap:12px; flex-shrink:0; }
   .status { display:inline-flex; align-items:center; gap:8px; color:var(--muted); font-size:14px; white-space:nowrap; }
-  .status-dot { width:9px; height:9px; border-radius:50%; background:#92998e; }
+  .status-dot { width:9px; height:9px; border-radius:50%; background:var(--muted); }
   .status.ready .status-dot { background:var(--ok); }
   .status.error .status-dot { background:var(--err); }
   .mode-hint { margin:8px 8px 8px 4px; align-self:center; }
   .setup-steps { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:10px; margin:16px 0 0; padding:0; list-style:none; counter-reset:setup; }
-  .setup-steps li { position:relative; min-height:64px; padding:11px 12px 11px 42px; border:1px solid var(--border); border-radius:10px; background:#fcfcfa; color:var(--muted); font-size:14px; counter-increment:setup; }
-  .setup-steps li::before { content:counter(setup); position:absolute; top:11px; left:12px; display:grid; place-items:center; width:21px; height:21px; border-radius:50%; background:#e8eee8; color:#214a36; font-size:12px; font-weight:650; }
+  .setup-steps li { position:relative; min-height:64px; padding:11px 12px 11px 42px; border:1px solid var(--border); border-radius:10px; background:var(--surface-subtle); color:var(--muted); font-size:14px; counter-increment:setup; }
+  .setup-steps li::before { content:counter(setup); position:absolute; top:11px; left:12px; display:grid; place-items:center; width:21px; height:21px; border-radius:50%; background:var(--accent-tint); color:var(--accent-strong); font-size:12px; font-weight:650; }
   pre {
-    background: #f7f7f4; border: 1px solid var(--border); border-radius: 9px;
+    background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 9px;
     padding: 12px; overflow-x: auto; font: 13px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 0; white-space: pre-wrap; word-break: break-word;
   }
   .worker-item {
     display: flex; justify-content: space-between; align-items: center; gap: 10px;
-    padding: 13px; border: 1px solid var(--border); border-radius: 10px; background: #fcfcfa; margin: 8px 0;
+    padding: 13px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-subtle); margin: 8px 0;
   }
-  .proc-item { padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: #fcfcfa; margin-bottom: 8px; }
+  .proc-item { padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-subtle); margin-bottom: 8px; }
   .proc-top { display: flex; justify-content: space-between; gap: 10px; align-items: flex-start; }
   .proc-cmd { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-word; margin-top: 6px; color: var(--muted); }
   .pill { font-size: 12px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border); white-space: nowrap; }
-  .pill.ok { color: var(--ok); border-color: #bdd6c5; background:#f0f7f1; }
-  .pill.warn { color: var(--warn); border-color: #e1d0a7; background:#fff9e9; }
-  .pill.err { color: var(--err); border-color: #e8c5c1; background:#fff4f2; }
+  .pill.ok { color: var(--ok); border-color: var(--ok-line); background:var(--ok-tint); }
+  .pill.warn { color: var(--warn); border-color: var(--warn-line); background:var(--warn-tint); }
+  .pill.err { color: var(--err); border-color: var(--err-line); background:var(--err-tint); }
   .setup-note { margin:12px 0 0; color:var(--muted); font-size:14px; }
   .manual-target { display:grid; grid-template-columns:minmax(0,1fr) 120px auto; gap:10px; align-items:end; margin-top:18px; padding-top:16px; border-top:1px solid var(--border); }
   .manual-target label { margin-top:0; }
@@ -241,9 +248,10 @@ HTML = """<!doctype html>
 <script>
 const sessionToken = '{{SESSION_TOKEN}}';
 async function api(path, opts) {
+  const method = opts?.method || 'GET';
   const response = await window.computeRelay.request(path, {
-    method: opts?.method || 'GET',
-    body: opts?.body || null,
+    method,
+    body: opts?.body ?? (method === 'POST' ? '{}' : null),
   });
   if (!response.ok) {
     const body = response.body || {};
@@ -729,7 +737,11 @@ def stop_role() -> tuple[bool, str]:
     if mode == "worker":
         ok, message = lifecycle.stop_worker()
         if not ok:
-            STATE["issue"] = message
+            try:
+                persist_role_state(mode, False)
+            except (OSError, ValueError) as error:
+                message += f" The stopped state could not be saved: {error}"
+            STATE.update(running=False, issue=message)
             return False, message
     else:
         SCANNER.stop()
@@ -739,7 +751,7 @@ def stop_role() -> tuple[bool, str]:
         STATE.update(running=False, issue=f"Stopped, but the saved role state could not be updated: {error}")
         return False, STATE["issue"]
     STATE.update(running=False, issue="")
-    return True, f"{mode.title()} stopped."
+    return True, message if mode == "worker" else f"{mode.title()} stopped."
 
 
 def connect_to_worker(target: str, ssh_port: int = 22) -> tuple[bool, str]:
@@ -1164,9 +1176,13 @@ def worker_service_main() -> int:
     if not lifecycle.ssh_server_ready(worker_ssh_port()):
         print("SSH service is not reachable on the configured local port.", file=sys.stderr)
         return 1
-    BEACON.start()
+    active, message = lifecycle.set_worker_service_active(True)
+    if not active:
+        print(message, file=sys.stderr)
+        return 1
     server = None
     try:
+        BEACON.start()
         try:
             server = start_a2a_server()
         except OSError as error:
@@ -1183,6 +1199,7 @@ def worker_service_main() -> int:
         if server is not None:
             server.shutdown()
             server.server_close()
+        lifecycle.set_worker_service_active(False)
     return 0
 
 
@@ -1205,8 +1222,98 @@ def load_saved_role() -> None:
 def integrate_agent(agent: str) -> tuple[bool, str]:
     """Install compute-handoff skill (when applicable) and register compute_relay MCP server."""
     handoff_script = str(ROOT / "compute_handoff.py")
+    mcp_args = [handoff_script, "--config", str(CONFIG_PATH), "mcp"]
     skill_src = ROOT / "skills" / "compute-handoff" / "SKILL.md"
     home = pathlib.Path.home()
+
+    def _verify_mcp_server() -> tuple[bool, str]:
+        if not CONFIG_PATH.is_file():
+            return False, "Pair a Worker first. Relay checks the MCP server using the saved Worker settings."
+        client = {"name": "Compute Relay setup", "version": "1.0.0"}
+        request_meta = {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": client,
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }
+        def _read_response(process: subprocess.Popen, expected_id: int) -> dict:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                readable, _, _ = select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))
+                if not readable:
+                    raise TimeoutError("MCP server did not respond in time")
+                line = process.stdout.readline()
+                if not line:
+                    raise ValueError("MCP server closed its output stream")
+                try:
+                    response = json.loads(line)
+                except json.JSONDecodeError as error:
+                    raise ValueError("MCP server printed output that is not valid JSON-RPC") from error
+                if isinstance(response, dict) and response.get("id") == expected_id:
+                    return response
+            raise TimeoutError("MCP server did not respond in time")
+
+        process = None
+        try:
+            process = subprocess.Popen(
+                [sys.executable, *mcp_args],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, bufsize=1,
+            )
+            process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2026-07-28", "capabilities": {}, "clientInfo": client,
+            }}) + "\n")
+            process.stdin.flush()
+            init_response = _read_response(process, 1)
+            process.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+            process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {"_meta": request_meta}}) + "\n")
+            process.stdin.flush()
+            list_response = _read_response(process, 2)
+            process.stdin.close()
+            process.wait(timeout=5)
+            stderr = process.stderr.read()
+        except (OSError, ValueError, TimeoutError, subprocess.SubprocessError) as error:
+            detail = ""
+            if process is not None:
+                try:
+                    if process.stdin and not process.stdin.closed:
+                        process.stdin.close()
+                    process.wait(timeout=1)
+                    detail = process.stderr.read().strip()[-1000:]
+                except (OSError, subprocess.SubprocessError):
+                    process.kill()
+                    process.wait()
+                for stream in (process.stdout, process.stderr):
+                    if stream and not stream.closed:
+                        stream.close()
+            return False, f"MCP server check failed: {error}" + (f" ({detail})" if detail else "")
+        finally:
+            if process is not None:
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    if stream and not stream.closed:
+                        stream.close()
+        initialized = init_response.get("result", {})
+        listed = list_response.get("result", {})
+        if not isinstance(initialized, dict) or not isinstance(listed, dict):
+            return False, "MCP server returned an invalid initialization or tool-list response."
+        tools = listed.get("tools") if isinstance(listed, dict) else None
+        server_info = initialized.get("serverInfo")
+        if process.returncode or "error" in init_response or "error" in list_response:
+            detail = stderr.strip()[-1000:]
+            return False, "MCP server returned an error during setup." + (f" {detail}" if detail else "")
+        if (initialized.get("protocolVersion") != "2026-07-28" or
+                not isinstance(server_info, dict) or server_info.get("name") != "compute-relay" or
+                not isinstance(tools, list) or not tools or
+                listed.get("resultType") != "complete" or
+                not isinstance(listed.get("ttlMs"), (int, float)) or
+                listed.get("cacheScope") not in ("public", "private")):
+            return False, "MCP server did not complete initialization and return a valid tool list."
+        return True, f"MCP server verified with {len(tools)} tools."
+
+    if agent not in ("antigravity", "codex", "claude", "vscode", "opencode"):
+        return False, f"Unknown agent: {agent}"
+    verified, verification_message = _verify_mcp_server()
+    if not verified:
+        return False, verification_message
 
     def _copy_skill(dest_dir: pathlib.Path) -> str:
         if not skill_src.exists():
@@ -1260,41 +1367,85 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
             section = re.compile(r'^\s*\[mcp_servers\.(?:"compute_relay"|compute_relay)\]\s*(?:#.*)?$')
             start = next((i for i, line in enumerate(lines) if section.fullmatch(line)), None)
             values = [f"command = {json.dumps(command)}", f"args = {json.dumps(arguments)}"]
+
+            def assignment_end(index: int, limit: int) -> int:
+                depth = 0
+                quote = None
+                escaped = False
+                for current in range(index, limit):
+                    line = lines[current]
+                    if '"""' in line or "'''" in line:
+                        raise ValueError(f"The existing Compute Relay TOML entry uses an unsupported multiline string: {cfg_path}")
+                    value = line.partition("=")[2] if current == index else line
+                    for character in value:
+                        if quote:
+                            if escaped:
+                                escaped = False
+                            elif character == "\\" and quote == '"':
+                                escaped = True
+                            elif character == quote:
+                                quote = None
+                            continue
+                        if character == "#":
+                            break
+                        if character in ('"', "'"):
+                            quote = character
+                        elif character == "[":
+                            depth += 1
+                        elif character == "]":
+                            depth -= 1
+                    if depth <= 0 and quote is None:
+                        return current + 1
+                raise ValueError(f"The existing Compute Relay TOML entry is incomplete: {cfg_path}")
+
             if start is None:
                 if previous:
                     raise ValueError(f"compute_relay is configured in an unsupported TOML form: {cfg_path}")
                 block = "\n[mcp_servers.compute_relay]\n" + "\n".join(values) + "\n"
-                atomic_write_text(cfg_path, existing.rstrip() + block)
+                candidate = existing.rstrip() + block
+                tomllib.loads(candidate)
+                atomic_write_text(cfg_path, candidate)
                 return
 
             end = next((i for i in range(start + 1, len(lines)) if re.match(r"^\s*\[", lines[i])), len(lines))
-            body = [line for line in lines[start + 1:end] if not re.match(r"^\s*(?:command|args)\s*=", line)]
+            remove = set()
+            index = start + 1
+            while index < end:
+                if re.match(r"^\s*(?:command|args)\s*=", lines[index]):
+                    assignment_stop = assignment_end(index, end)
+                    remove.update(range(index, assignment_stop))
+                    index = assignment_stop
+                else:
+                    index += 1
+            body = [line for index, line in enumerate(lines[start + 1:end], start + 1) if index not in remove]
             lines[start + 1:end] = values + body
-            atomic_write_text(cfg_path, "\n".join(lines).rstrip() + "\n")
+            candidate = "\n".join(lines).rstrip() + "\n"
+            tomllib.loads(candidate)
+            atomic_write_text(cfg_path, candidate)
 
     if agent == "antigravity":
         s_msg = _copy_skill(home / ".agents" / "skills" / "compute-handoff")
         m_msg = _update_json(
             AGY_MCP_PATH,
             "mcpServers",
-            {"command": sys.executable, "args": [handoff_script, "mcp"]},
+            {"command": sys.executable, "args": mcp_args},
         )
-        return True, f"Antigravity configured ({s_msg}; {m_msg})"
+        return True, f"Antigravity configured ({s_msg}; {m_msg}; {verification_message})"
 
     if agent == "codex":
         s_msg = _copy_skill(home / ".codex" / "skills" / "compute-handoff")
         codex_cfg = home / ".codex" / "config.toml"
-        _update_codex_toml(codex_cfg, sys.executable, [handoff_script, "mcp"])
-        return True, f"Codex configured ({s_msg}; mcp -> {codex_cfg})"
+        _update_codex_toml(codex_cfg, sys.executable, mcp_args)
+        return True, f"Codex configured ({s_msg}; mcp -> {codex_cfg}; {verification_message})"
 
     if agent == "claude":
         s_msg = _copy_skill(home / ".claude" / "skills" / "compute-handoff")
         m_msg = _update_json(
             home / ".claude.json",
             "mcpServers",
-            {"command": sys.executable, "args": [handoff_script, "mcp"]},
+            {"command": sys.executable, "args": mcp_args},
         )
-        return True, f"Claude configured ({s_msg}; {m_msg})"
+        return True, f"Claude configured ({s_msg}; {m_msg}; {verification_message})"
 
     if agent == "vscode":
         if platform.system() == "Darwin":
@@ -1304,18 +1455,18 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
         m_msg = _update_json(
             vscode_mcp,
             "servers",
-            {"type": "stdio", "command": sys.executable, "args": [handoff_script, "mcp"]},
+            {"type": "stdio", "command": sys.executable, "args": mcp_args},
         )
-        return True, f"VS Code Copilot configured ({m_msg})"
+        return True, f"VS Code Copilot configured ({m_msg}; {verification_message})"
 
     if agent == "opencode":
         s_msg = _copy_skill(home / ".config" / "opencode" / "skills" / "compute-handoff")
         m_msg = _update_json(
             home / ".config" / "opencode" / "opencode.json",
             "mcp",
-            {"type": "local", "command": [sys.executable, handoff_script, "mcp"], "enabled": True},
+            {"type": "local", "command": [sys.executable, *mcp_args], "enabled": True},
         )
-        return True, f"OpenCode configured ({s_msg}; {m_msg})"
+        return True, f"OpenCode configured ({s_msg}; {m_msg}; {verification_message})"
 
     return False, f"Unknown agent: {agent}"
 

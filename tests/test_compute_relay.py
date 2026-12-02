@@ -26,6 +26,19 @@ LIMITS = {
 
 
 class ComputeRelayTests(unittest.TestCase):
+    def test_managed_mcp_host_role_follows_saved_start_and_stop_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "config.json"
+            self.assertFalse(compute_handoff.host_role_ready(config_path))
+            config_path.write_text(json.dumps({"target": "dev@192.0.2.8"}), encoding="utf-8")
+            self.assertTrue(compute_handoff.host_role_ready(config_path))
+            config_path.write_text(json.dumps({"managed_pairing": True, "selected_role": "host", "role_running": True}), encoding="utf-8")
+            self.assertTrue(compute_handoff.host_role_ready(config_path))
+            config_path.write_text(json.dumps({"managed_pairing": True, "selected_role": "host", "role_running": False}), encoding="utf-8")
+            self.assertFalse(compute_handoff.host_role_ready(config_path))
+            config_path.write_text(json.dumps({"managed_pairing": True, "selected_role": "worker", "role_running": True}), encoding="utf-8")
+            self.assertFalse(compute_handoff.host_role_ready(config_path))
+
     def test_browser_mcp_bridges_over_configured_ssh(self):
         config = compute_handoff.default_config()
         config["identity_file"] = "/tmp/test-key"
@@ -173,6 +186,46 @@ class ComputeRelayTests(unittest.TestCase):
             self.assertTrue(result["running_process_found"])
             self.assertIsNotNone(process.wait(timeout=4))
             worker.clear_job(token)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux /proc process identity is required")
+    def test_stop_cancels_relay_jobs_without_signaling_unrelated_processes(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}):
+            token = uuid.uuid4().hex
+            relay_process = subprocess.Popen(["sleep", "30"], start_new_session=True)
+            unrelated_process = subprocess.Popen(["sleep", "30"], start_new_session=True)
+            try:
+                worker.record_job(token, relay_process.pid)
+                result = worker.cancel_all_jobs()
+                self.assertEqual(result, {"stopped": 1, "errors": []})
+                self.assertIsNotNone(relay_process.wait(timeout=4))
+                self.assertIsNone(unrelated_process.poll())
+            finally:
+                worker.clear_job(token)
+                if relay_process.poll() is None:
+                    relay_process.kill()
+                    relay_process.wait()
+                unrelated_process.terminate()
+                unrelated_process.wait(timeout=4)
+
+    def test_run_process_refuses_new_jobs_while_worker_is_stopping(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {"HOME": directory}), \
+                patch.object(worker, "worker_stopping", return_value=True), \
+                patch.object(worker.subprocess, "Popen") as popen:
+            result = worker.run_process(["true"], directory, 10, LIMITS, directory, uuid.uuid4().hex)
+        self.assertTrue(result["cancelled"])
+        popen.assert_not_called()
+
+    def test_remote_requests_are_rejected_when_worker_service_is_not_active(self):
+        request = {"workspace": "/tmp", "op": "status"}
+        output = io.StringIO()
+        with patch("sys.stdin", io.StringIO(json.dumps(request))), \
+                patch.object(worker, "worker_service_active", return_value=False), \
+                redirect_stdout(output):
+            worker.main()
+        result = json.loads(output.getvalue())
+        self.assertFalse(result["ok"])
+        self.assertIn("Worker is stopped", result["error"])
 
     def test_project_clone_reuse_and_dirty_checkout_protection(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}), patch.object(worker, "live_resource_reasons", return_value=[]):
@@ -424,13 +477,23 @@ class ComputeRelayTests(unittest.TestCase):
         self.assertTrue(any("not reachable" in note for note in result["notes"]))
 
     def test_worker_gpu_status_op_returns_json(self):
-        result = subprocess.run(
-            [sys.executable, str(Path(compute_handoff.__file__).resolve().with_name("compute_relay_worker.py"))],
-            input=json.dumps({"workspace": ".", "op": "gpu_status"}),
-            capture_output=True, text=True, timeout=15, check=False,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        payload = json.loads(result.stdout)
+        with tempfile.TemporaryDirectory() as directory:
+            state_dir = Path(directory) / ".local" / "share" / "compute-relay"
+            state_dir.mkdir(parents=True, mode=0o700)
+            process = subprocess.Popen(
+                [sys.executable, str(Path(compute_handoff.__file__).resolve().with_name("compute_relay_worker.py"))],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, env={**os.environ, "HOME": directory},
+            )
+            state = {"pid": process.pid, "start_ticks": worker.process_start_ticks(process.pid)}
+            active_file = state_dir / "worker-active.json"
+            active_file.write_text(json.dumps(state), encoding="utf-8")
+            active_file.chmod(0o600)
+            stdout, stderr = process.communicate(
+                json.dumps({"workspace": ".", "op": "gpu_status"}), timeout=15,
+            )
+        self.assertEqual(process.returncode, 0, stderr)
+        payload = json.loads(stdout)
         self.assertTrue(payload["ok"], payload)
         self.assertIsInstance(payload["devices"], list)
         self.assertIn("reachable", payload["ollama"])

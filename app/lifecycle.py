@@ -12,11 +12,94 @@ import socket
 import stat
 import subprocess
 import sys
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MAC_LABEL = "com.compute-relay.worker"
 MAC_AGENT = pathlib.Path.home() / "Library" / "LaunchAgents" / f"{MAC_LABEL}.plist"
 LINUX_HELPER = ROOT / "linux_worker_helper.py"
+
+def _worker_paths() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    state_dir = pathlib.Path.home() / ".local" / "share" / "compute-relay"
+    return state_dir, state_dir / "worker-stopping", state_dir / "worker-active.json"
+
+
+def _ensure_worker_state_dir() -> pathlib.Path:
+    current = pathlib.Path.home()
+    for index, part in enumerate((".local", "share", "compute-relay")):
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"Relay worker state contains a symlink: {current}")
+        current.mkdir(mode=0o700, exist_ok=True)
+        info = current.stat()
+        if (info.st_uid != os.getuid() or not stat.S_ISDIR(info.st_mode) or
+                (index < 2 and info.st_mode & 0o022)):
+            raise ValueError(f"Relay worker state must be owned by this account: {current}")
+        if index == 2:
+            os.chmod(current, 0o700)
+    return current
+
+
+def _set_worker_stopping(stopping: bool) -> None:
+    from app.config_io import atomic_write_text
+
+    _, marker, _ = _worker_paths()
+    state_dir = _ensure_worker_state_dir()
+    if marker.parent != state_dir:
+        raise ValueError("Relay worker state path changed during setup.")
+    if stopping:
+        atomic_write_text(marker, "stopping\n", mode=0o600)
+    else:
+        if marker.is_symlink():
+            raise ValueError("Relay's worker stop marker is a symlink; it was left unchanged.")
+        marker.unlink(missing_ok=True)
+
+
+def set_worker_service_active(active: bool) -> tuple[bool, str]:
+    try:
+        from app.config_io import atomic_write_json, read_json_object
+        from compute_relay_worker import process_start_ticks
+
+        _, _, active_file = _worker_paths()
+        _ensure_worker_state_dir()
+        if active_file.is_symlink():
+            return False, "Relay's worker activity file is a symlink; it was left unchanged."
+        identity = {"pid": os.getpid(), "start_ticks": process_start_ticks(os.getpid())}
+        if identity["start_ticks"] is None:
+            return False, "Relay could not verify this Worker process identity."
+        if active:
+            atomic_write_json(active_file, identity, mode=0o600)
+        else:
+            current = read_json_object(active_file)
+            if current == identity:
+                active_file.unlink(missing_ok=True)
+        return True, ""
+    except (OSError, ValueError, RuntimeError) as error:
+        return False, f"Could not update Relay Worker state: {error}"
+
+
+def _cancel_worker_jobs() -> tuple[int, list[str]]:
+    try:
+        from compute_relay_worker import cancel_all_jobs
+
+        result = cancel_all_jobs()
+        return int(result.get("stopped", 0)), list(result.get("errors", []))
+    except (OSError, ValueError, RuntimeError) as error:
+        return 0, [str(error)]
+
+
+def _worker_stopping() -> bool:
+    _, marker, _ = _worker_paths()
+    return marker.is_symlink() or marker.exists()
+
+
+def _wait_worker_active(timeout: float = 10) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if worker_is_running():
+            return True
+        time.sleep(0.2)
+    return worker_is_running()
 
 
 def ssh_server_ready(port: int = 22) -> bool:
@@ -155,7 +238,9 @@ def _write_launch_agent() -> tuple[bool, str]:
     uid = os.getuid()
     loaded = subprocess.run(["/bin/launchctl", "print", f"gui/{uid}/{MAC_LABEL}"], capture_output=True, text=True, check=False)
     if loaded.returncode == 0:
-        return True, "Worker is already running in the background."
+        result = subprocess.run(["/bin/launchctl", "bootout", f"gui/{uid}/{MAC_LABEL}"], capture_output=True, text=True, check=False)
+        if result.returncode:
+            return False, result.stderr.strip() or "macOS could not reload the Worker service."
     result = subprocess.run(["/bin/launchctl", "bootstrap", f"gui/{uid}", str(MAC_AGENT)], capture_output=True, text=True, check=False)
     if result.returncode:
         return False, result.stderr.strip() or "macOS could not start the worker LaunchAgent."
@@ -168,28 +253,56 @@ def start_worker() -> tuple[bool, str]:
         if not ready:
             return False, message
         started, message = _linux_helper("start")
+        if started:
+            try:
+                _set_worker_stopping(False)
+            except (OSError, ValueError) as error:
+                _linux_helper("stop")
+                return False, f"Worker service started but could not be enabled safely: {error}"
+            if not _wait_worker_active():
+                _set_worker_stopping(True)
+                _linux_helper("stop")
+                return False, "Worker service started but did not report readiness. Check the service log and retry."
         return (started, message)
     if platform.system() == "Darwin":
         ready, message = _prepare_ssh_runtime()
         if not ready:
             return False, message
-        return _write_launch_agent()
+        started, message = _write_launch_agent()
+        if started:
+            try:
+                _set_worker_stopping(False)
+            except (OSError, ValueError) as error:
+                uid = os.getuid()
+                subprocess.run(["/bin/launchctl", "bootout", f"gui/{uid}/{MAC_LABEL}"], capture_output=True, text=True, check=False)
+                return False, f"Worker service started but could not be enabled safely: {error}"
+            if not _wait_worker_active():
+                _set_worker_stopping(True)
+                uid = os.getuid()
+                subprocess.run(["/bin/launchctl", "bootout", f"gui/{uid}/{MAC_LABEL}"], capture_output=True, text=True, check=False)
+                return False, "Worker service started but did not report readiness. Check the Worker log and retry."
+        return started, message
     return False, "Worker mode is supported on macOS and Linux."
 
 
 def stop_worker() -> tuple[bool, str]:
+    try:
+        _set_worker_stopping(True)
+    except (OSError, ValueError) as error:
+        return False, f"Could not block new Worker jobs: {error}"
+    stopped_jobs, job_errors = _cancel_worker_jobs()
     if platform.system() == "Linux":
-        ok, message = _remove_managed_ssh_keys()
-        if not ok:
-            return False, message
         stopped, detail = _linux_helper("stop")
         if not stopped:
-            return False, f"Relay keys were removed, but the Worker service could not be stopped: {detail}"
-        return True, "Worker stopped and Relay keys removed. OpenSSH and unrelated sessions are unchanged."
-    if platform.system() == "Darwin":
+            return False, f"Worker jobs were blocked, but the service could not be stopped: {detail}"
         ok, message = _remove_managed_ssh_keys()
         if not ok:
-            return False, message
+            return False, f"Worker service stopped, but Relay keys could not be removed: {message}"
+        suffix = f" {stopped_jobs} Relay job(s) stopped."
+        if job_errors:
+            return False, "Worker service stopped and Relay keys removed, but some jobs could not be confirmed stopped: " + "; ".join(job_errors)
+        return True, "Worker stopped and Relay keys removed." + suffix + " OpenSSH and unrelated SSH sessions are unchanged."
+    if platform.system() == "Darwin":
         uid = os.getuid()
         if MAC_AGENT.is_symlink():
             return False, "Relay’s LaunchAgent path is a symlink and was left unchanged."
@@ -204,11 +317,25 @@ def stop_worker() -> tuple[bool, str]:
             if not isinstance(old, dict) or old.get("Label") != MAC_LABEL:
                 return False, "Relay’s LaunchAgent path belongs to another service and was left unchanged."
             MAC_AGENT.unlink(missing_ok=True)
-        return True, "Worker stopped and Relay keys removed. Remote Login and existing SSH sessions are unchanged."
+        ok, message = _remove_managed_ssh_keys()
+        if not ok:
+            return False, f"Worker service stopped, but Relay keys could not be removed: {message}"
+        if job_errors:
+            return False, "Worker service stopped and Relay keys removed, but some jobs could not be confirmed stopped: " + "; ".join(job_errors)
+        return True, f"Worker stopped and Relay keys removed. {stopped_jobs} Relay job(s) stopped. Remote Login and unrelated SSH sessions are unchanged."
     return False, "Worker mode is supported on macOS and Linux."
 
 
 def worker_is_running() -> bool:
+    if _worker_stopping():
+        return False
+    try:
+        from compute_relay_worker import worker_service_active
+
+        if not worker_service_active():
+            return False
+    except (OSError, ValueError, RuntimeError):
+        return False
     if platform.system() == "Linux":
         try:
             import getpass

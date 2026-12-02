@@ -12,6 +12,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -243,6 +244,60 @@ def process_start_ticks(pid):
         return None
 
 
+def worker_stopping():
+    home = pathlib.Path.home()
+    current = home
+    for part in (".local", "share", "compute-relay"):
+        current = current / part
+        if current.is_symlink():
+            return True
+        if not current.exists():
+            return False
+        try:
+            info = current.stat()
+        except OSError:
+            return True
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            return True
+    marker = current / "worker-stopping"
+    return marker.is_symlink() or marker.exists()
+
+
+def worker_service_active():
+    base = pathlib.Path.home() / ".local" / "share" / "compute-relay"
+    active_file = base / "worker-active.json"
+    if worker_stopping() or base.is_symlink() or active_file.is_symlink():
+        return False
+    try:
+        info = active_file.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return False
+        state = json.loads(active_file.read_text(encoding="utf-8"))
+        pid = state.get("pid")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid < 1:
+            return False
+        os.kill(pid, 0)
+        return state.get("start_ticks") == process_start_ticks(pid)
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return False
+
+
+def cancel_all_jobs():
+    """Stop only process groups recorded by this account's Relay worker."""
+    stopped = 0
+    errors = []
+    for record in job_directory().glob("*.json"):
+        token = record.stem
+        if not JOB_TOKEN_RE.fullmatch(token):
+            continue
+        result = cancel_job(token)
+        if not result.get("ok"):
+            errors.append(result.get("error", "Unknown cancellation error"))
+        elif result.get("running_process_found"):
+            stopped += 1
+    return {"stopped": stopped, "errors": errors}
+
+
 def record_job(token, pid):
     job_file, _ = job_paths(token)
     state = {"pid": pid, "start_ticks": process_start_ticks(pid)}
@@ -414,7 +469,7 @@ def emit_event(event):
 def run_process(command_argv, cwd, timeout, limits, workspace, job_token, stdin_text=None):
     token = validate_job_token(job_token)
     _, cancel_marker = job_paths(token)
-    if cancel_marker.exists():
+    if worker_stopping() or cancel_marker.exists():
         return {"ok": False, "error": "Job was cancelled before it started.", "cancelled": True}
     if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 86400:
         raise ValueError("timeout_seconds must be an integer from 1 to 86400")
@@ -437,7 +492,7 @@ def run_process(command_argv, cwd, timeout, limits, workspace, job_token, stdin_
     except OSError as error:
         return {"ok": False, "error": "Could not start remote command: " + str(error)}
     record_job(token, proc.pid)
-    if cancel_marker.exists():
+    if worker_stopping() or cancel_marker.exists():
         terminate_group(proc.pid, proc)
         proc.stdout.close()
         proc.stderr.close()
@@ -465,7 +520,7 @@ def run_process(command_argv, cwd, timeout, limits, workspace, job_token, stdin_
     try:
         while proc.poll() is None:
             now = time.monotonic()
-            if cancel_marker.exists():
+            if worker_stopping() or cancel_marker.exists():
                 stop_reason = "cancelled"
                 terminate_group(proc.pid, proc)
                 break
@@ -492,7 +547,7 @@ def run_process(command_argv, cwd, timeout, limits, workspace, job_token, stdin_
         raise
 
     exit_code = proc.wait()
-    if stop_reason is None and cancel_marker.exists():
+    if stop_reason is None and (worker_stopping() or cancel_marker.exists()):
         stop_reason = "cancelled"
     # A command may return while leaving background children in its process group.
     if group_exists(proc.pid):
@@ -1541,7 +1596,8 @@ def a2a_run(request, workspace):
     prompt = metadata.get("goal") or ""
     if metadata.get("definition_of_done"):
         prompt += "\n\nDefinition of done: " + str(metadata["definition_of_done"])
-    token = uuid.uuid4().hex
+    token = request.get("job_token") or uuid.uuid4().hex
+    validate_job_token(token)
     agent_request = {
         "project_path": metadata.get("project_path"),
         "task_name": metadata.get("task_name"),
@@ -1710,6 +1766,8 @@ def main():
     op = request["op"]
     if op == "cancel":
         result = cancel_job(request.get("job_token"))
+    elif not worker_service_active():
+        result = {"ok": False, "error": "Compute Relay Worker is stopped or unavailable. Start Worker from the installed app."}
     elif op == "gpu_status":
         result = gpu_status()
     elif op == "a2a_token":

@@ -182,7 +182,11 @@ def main():
         install_packages()
         prepare_ssh()
         install_unit(runtime, app)
-        if not run(["/usr/bin/systemctl", "enable", "--now", unit]):
+        if not run(["/usr/bin/systemctl", "enable", unit]):
+            raise RuntimeError("The Relay worker could not be enabled at boot.")
+        active = subprocess.run(["/usr/bin/systemctl", "is-active", "--quiet", unit], check=False).returncode == 0
+        start = ["/usr/bin/systemctl", "restart" if active else "start", unit]
+        if not run(start):
             raise RuntimeError("The Relay worker service could not start. Check the service log and retry.")
         print("Worker started. OpenSSH remains available when Relay is stopped.")
     else:

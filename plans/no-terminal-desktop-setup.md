@@ -1,8 +1,8 @@
 # Plan: install, pair, and work without terminal commands
 
-Status: implementation in progress; the no-terminal completion standard is not met yet. Role controls, safe configuration updates, local API authentication, Linux/macOS Worker service setup, bounded discovery, fingerprint-checked OpenSSH pairing, managed per-Worker keys, and strict known-host pinning are implemented. Worker Stop revokes Relay keys and stops its service, but cannot terminate SSH jobs already running. Linux desktop authorization, real cross-OS pairing, MCP client readiness, job shutdown, signed release packaging, and clean-machine acceptance remain unverified or incomplete.
+Status: implementation in progress; the no-terminal completion standard is not met yet. Role controls, safe configuration updates, local API authentication, Linux/macOS Worker service setup, bounded discovery, fingerprint-checked OpenSSH pairing, managed per-Worker keys, strict known-host pinning, a fail-closed Worker stop gate, tracked job-group cancellation, and MCP initialize/tool-list checks are implemented. Updated Stop and pairing paths need Linux package and live-session verification. Linux desktop authorization, real cross-OS pairing, managed tunnel readiness, signed release packaging, and clean-machine acceptance remain unverified or incomplete.
 
-Date: 2026-12-02.
+Date: 2026-12-03.
 
 Source: the setup audit and the product decisions confirmed in this chat.
 
@@ -72,7 +72,7 @@ Before each implementation change, search callers, tests, configuration writers,
 - Install privileged helpers and units from the signed/root-owned app package. Never elevate a script supplied from a user-writable directory, renderer request, downloaded project, or arbitrary command string.
 - The graphical authorization boundary allows only fixed setup/service/firewall and OS Remote Login operations for this Relay installation. Derive the target user from the authenticated OS identity and validate all inputs. Do not run Electron, the general Python backend, or project commands as root.
 - Closing the UI leaves availability unchanged. “Stop worker” disables Relay availability until explicitly started again and persists across reboot. An accidental crash may restart with bounded backoff; an intentional stop must not auto-restart.
-- Stopping first rejects new work, closes pairing/discovery/tunnels, then stops or cancels Relay-owned sessions/jobs with bounded cleanup. It must not kill unrelated account sessions or stop the machine's existing SSH service.
+- Stopping first writes a fail-closed Worker gate, cancels process groups recorded by Relay, stops the Worker service, and removes only managed Relay SSH keys. Process-group cancellation verifies the recorded PID identity and does not target unrelated account sessions. Linux and macOS live-session acceptance remains required.
 - Verify actual SSH/PAM child-process ownership in the Linux spike. A systemd unit's process-group cleanup alone is not proof that every SSH-created job remains in that unit. Track Relay-owned job identities and test real session cleanup.
 - Core command availability can survive logout. Browser and desktop features require an active supported graphical session; locked/encrypted homes or unavailable workspaces produce a waiting state, not false readiness.
 
@@ -86,7 +86,7 @@ Before each implementation change, search callers, tests, configuration writers,
 - Keep worker host-key pins in a private Relay known-hosts store. All managed command, browser, diagnostic, cancellation, and tunnel paths enforce the same strict checking and identity options.
 - A worker advertises only availability and connection hints. A discovery packet never authorizes a key or changes saved trust.
 - Pair through the existing SSH service after the Host user explicitly compares the Worker fingerprint shown in its app. The Host scans the direct LAN/VPN address, computes the ED25519 fingerprint, and refuses authentication unless it matches. Discovery alone never authorizes a connection.
-- Bootstrap with an already-authorized OpenSSH identity first; when needed, the Host UI accepts the Worker account password and passes it to OpenSSH over a private inherited pipe. The password is not placed in an argument, environment variable, file, URL, log, crash report, or agent configuration.
+- Bootstrap with an already-authorized OpenSSH identity first; when needed, the Host UI accepts the Worker account password and passes it to OpenSSH through a one-shot private Unix socket used by SSH_ASKPASS. The password is not placed in an argument, environment variable, file, URL, log, crash report, or agent configuration.
 - Generate a per-Worker ED25519 key on the Host, add only its `restrict`-labeled public-key line to the selected account's `authorized_keys`, pin the confirmed host key in a Relay-owned known-hosts file, then verify key-only SSH and Worker status before saving config.
 - Failed pairing removes the provisional Relay key and preserves the prior target. The Worker Stop action removes only Relay-labeled key lines. Account password auth can be disabled by local SSH policy; such machines require a pre-authorized key or a future app-approved bootstrap method.
 - Do not expose a separate pairing listener or create a custom cryptographic protocol. The current fingerprint comparison is a Host-side approval; explicit confirmation on the Worker itself remains a possible future improvement if product security review requires it.

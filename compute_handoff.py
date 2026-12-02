@@ -590,6 +590,8 @@ def mcp_tool_call(
         }
     elif name == "remote_a2a_run":
         payload = {"op": "a2a_run", "task_id": arguments.get("task_id")}
+        if job_token is not None:
+            payload["job_token"] = job_token
     else:
         raise ValueError("unknown remote tool: " + name)
     try:
@@ -646,7 +648,20 @@ def mcp_tool_call(
     return {"content": [{"type": "text", "text": text}]}
 
 
-def mcp_server(config: dict[str, Any]) -> int:
+def host_role_ready(config_path: Path | None) -> bool:
+    if config_path is None:
+        return True
+    try:
+        data = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    managed_role = data.get("managed_pairing") is True or "selected_role" in data or "role_running" in data
+    return not managed_role or (data.get("selected_role") == "host" and data.get("role_running") is True)
+
+
+def mcp_server(config: dict[str, Any], config_path: Path | None = None) -> int:
     supported_versions = {"2026-07-28", "2025-11-25", "2025-06-18", "2024-11-05"}
     write_lock = threading.Lock()
     state_lock = threading.Lock()
@@ -654,6 +669,7 @@ def mcp_server(config: dict[str, Any]) -> int:
     cancelled: set[str] = set()
     calls = ThreadPoolExecutor(max_workers=8, thread_name_prefix="compute-relay-call")
     cancellations = ThreadPoolExecutor(max_workers=8, thread_name_prefix="compute-relay-cancel")
+    monitor_stop = threading.Event()
 
     def send(message: dict[str, Any]) -> None:
         with write_lock:
@@ -714,9 +730,30 @@ def mcp_server(config: dict[str, Any]) -> int:
 
         try:
             result = mcp_tool_call(name, arguments, config, job_token=token, progress_callback=report_progress, cancel_event=cancel_event)
+        except SystemExit as error:
+            result = {"content": [{"type": "text", "text": str(error)}], "isError": True}
         except Exception as error:
             result = {"content": [{"type": "text", "text": str(error)}], "isError": True}
         finish_tool(key, request_id, result)
+
+    def monitor_host_role() -> None:
+        while not monitor_stop.wait(0.25):
+            if host_role_ready(config_path):
+                continue
+            with state_lock:
+                tokens = []
+                for state in active.values():
+                    if state.get("host_stopped"):
+                        continue
+                    state["host_stopped"] = True
+                    state["cancel_event"].set()
+                    if state.get("token"):
+                        tokens.append(state["token"])
+            for token in tokens:
+                cancellations.submit(cancel_remote, token)
+
+    monitor = threading.Thread(target=monitor_host_role, name="compute-relay-host-gate", daemon=True)
+    monitor.start()
 
     try:
         for line in sys.stdin:
@@ -743,6 +780,13 @@ def mcp_server(config: dict[str, Any]) -> int:
                             if token:
                                 cancellations.submit(cancel_remote, token)
                 continue
+            if method == "tools/call" and not host_role_ready(config_path):
+                if request_id is not None:
+                    send({"jsonrpc": "2.0", "id": request_id, "result": {
+                        "content": [{"type": "text", "text": "Host is stopped. Start Host in the Compute Relay app before sending work."}],
+                        "isError": True,
+                    }})
+                continue
             if method in ("notifications/initialized", "notifications/progress"):
                 continue
             if method == "exit":
@@ -759,7 +803,7 @@ def mcp_server(config: dict[str, Any]) -> int:
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                result = {"tools": MCP_TOOLS}
+                result = {"resultType": "complete", "tools": MCP_TOOLS, "ttlMs": 300000, "cacheScope": "public"}
             elif method == "tools/call":
                 if request_id is None:
                     continue
@@ -773,7 +817,7 @@ def mcp_server(config: dict[str, Any]) -> int:
                 if not isinstance(name, str) or not isinstance(arguments, dict):
                     send({"jsonrpc": "2.0", "id": request_id, "result": {"content": [{"type": "text", "text": "tools/call requires a tool name and object arguments"}], "isError": True}})
                     continue
-                token = uuid.uuid4().hex if name in ("remote_exec", "remote_project_setup", "remote_worktree_create", "remote_desktop") else None
+                token = uuid.uuid4().hex if name in ("remote_exec", "remote_project_setup", "remote_worktree_create", "remote_desktop", "remote_local_agent", "remote_a2a_run") else None
                 metadata = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
                 progress_token = metadata.get("progressToken")
                 if isinstance(progress_token, bool) or not isinstance(progress_token, (str, int)):
@@ -783,7 +827,7 @@ def mcp_server(config: dict[str, Any]) -> int:
                     if key in active:
                         send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32600, "message": "Duplicate in-flight request id"}})
                         continue
-                    active[key] = {"token": token, "cancelled": False, "cancel_event": cancel_event}
+                    active[key] = {"token": token, "cancelled": False, "host_stopped": False, "cancel_event": cancel_event}
                 calls.submit(dispatch_tool, key, request_id, name, arguments, token, progress_token, cancel_event)
                 continue
             elif request_id is not None:
@@ -794,6 +838,8 @@ def mcp_server(config: dict[str, Any]) -> int:
             if request_id is not None:
                 send({"jsonrpc": "2.0", "id": request_id, "result": result})
     finally:
+        monitor_stop.set()
+        monitor.join(timeout=1)
         with state_lock:
             tokens = []
             for key, state in active.items():
@@ -1538,7 +1584,7 @@ def main() -> int:
     if args.command == "status":
         return cmd_status(config)
     if args.command == "mcp":
-        return mcp_server(config)
+        return mcp_server(config, Path(args.config).expanduser())
     if args.command == "browser-mcp":
         return cmd_browser_mcp(config)
     if args.command == "exec":
