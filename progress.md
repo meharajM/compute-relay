@@ -24,7 +24,7 @@
 
 ## In progress
 
-- Install the latest DEB through the Linux desktop and retire the old AppImage. The Linux desktop is unlocked and Worker is broadcasting. The Package Installer opens, but its Install Package action has not started the install; the package remains absent from dpkg. The user has been asked to click Install Package and complete any OS authorization prompt, after which package and UI verification will continue.
+- Install the latest DEB through the Linux desktop and retire the old AppImage. The Linux desktop is unlocked and Worker is broadcasting. The Package Installer remains on the DEB details screen; its visible Install Package button and AT-SPI click action have not started the install. `dpkg-query` confirms the package is absent, and the default launcher still resolves to the old AppImage. No standard PolicyKit authentication-agent process was present, and the authorization attempt produced no prompt. The user has been asked to click Install Package and complete any OS authorization prompt; only then can package and UI verification continue.
 - Add and validate a managed SSH local tunnel only if an external A2A HTTP client is part of the first-release workflow. Normal MCP/remote work uses SSH stdio and does not require port forwarding.
 
 ## Acceptance work remaining
@@ -46,5 +46,5 @@
 - A DEB build and unit suite do not verify a real graphical authorization prompt, systemd behavior after reboot, or cross-machine pairing.
 - If macOS Remote Login is off, Relay opens System Settings for the user to enable it; the setup does not ask for terminal commands.
 - First pairing still needs account authentication accepted by the Worker’s existing SSH configuration. The app does not change unrelated SSH policy or keys.
-- Linux graphical authorization has not completed yet. The Mac bundle is unsigned; its package version is lower (`0.1.0`) than the replaced bundle’s reported version (`0.2.0`), which should be corrected before producing upgrade-ready release artifacts. Full visual/accessibility acceptance remains open.
+- Linux graphical authorization has not completed in this session; the missing PolicyKit agent may be a session setup issue and must be checked in a normal logged-in desktop. The installed Linux launcher is still the old AppImage, so the new Start/Stop UI has not yet been tested there. The Mac bundle is unsigned; its package version is lower (`0.1.0`) than the replaced bundle’s reported version (`0.2.0`), which should be corrected before producing upgrade-ready release artifacts. Full visual/accessibility acceptance remains open.
 - Current platform-dependent test skips must be covered on Linux/macOS before release.
