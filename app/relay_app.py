@@ -93,7 +93,7 @@ HTML = """<!doctype html>
 
   <div id="hostView" style="display:none;">
     <div class="card">
-      <h2>Discovered Workers on LAN</h2>
+      <h2 id="workersTitle">Discovered Workers on LAN</h2>
       <div id="workersList" class="muted">Scanning local network...</div>
     </div>
     <div class="grid">
@@ -206,9 +206,30 @@ async function refresh() {
   document.getElementById('workerView').style.display = s.mode === 'worker' ? 'block' : 'none';
 
   if (s.mode === 'host') {
-    const w = await api('/api/workers');
+    const [st, pr, w] = await Promise.all([api('/api/status'), api('/api/processes'), api('/api/workers')]);
+    document.getElementById('hostStatus').textContent = st.output || 'Not connected';
+    renderProcesses('procOut', pr);
     const el = document.getElementById('workersList');
-    if (!w.workers.length) {
+    const connected = st.ok;
+    const target = (s.configured_target || '').trim();
+    document.getElementById('workersTitle').textContent = connected ? 'Connected Worker' : 'Discovered Workers on LAN';
+    if (connected) {
+      const host = (st.output.match(/^Worker:\s*(.+)$/m) || [,'Unknown worker'])[1].trim();
+      const match = (w.workers || []).find(x => x.target === target);
+      const fp = match ? match.fingerprint : (s.fingerprint || 'unknown');
+      const ip = match ? match.ip : (target.includes('@') ? target.split('@').pop() : target);
+      el.innerHTML = `
+        <div class="worker-item">
+          <div>
+            <strong>${esc(host)}</strong> <span class="muted">(${esc(target || ip || 'configured target')})</span><br/>
+            <span class="muted">Status: connected • SSH Fingerprint: ${esc(fp)}</span>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button onclick="refresh()">Refresh</button>
+            ${target ? `<button class="primary" onclick="connectWorker('${esc(target)}')">Reconnect</button>` : ''}
+          </div>
+        </div>`;
+    } else if (!(w.workers || []).length) {
       el.innerHTML = '<div class="muted">No workers broadcasting on LAN yet. Start Compute Relay in Worker Mode on your Linux machine.</div>';
     } else {
       el.innerHTML = w.workers.map(x => `
@@ -221,9 +242,6 @@ async function refresh() {
         </div>
       `).join('');
     }
-    const [st, pr] = await Promise.all([api('/api/status'), api('/api/processes')]);
-    document.getElementById('hostStatus').textContent = st.output || 'Not connected';
-    renderProcesses('procOut', pr);
   } else {
     document.getElementById('workerInfo').textContent =
       `Beacon: ${s.beacon_running ? 'Broadcasting on LAN (UDP 45454)' : 'Stopped'}\n` +
@@ -343,6 +361,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/state":
             import getpass
+            cfg = {}
+            if CONFIG_PATH.exists():
+                try:
+                    cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                except Exception:
+                    cfg = {}
             self._send_json({
                 "mode": STATE["mode"],
                 "hostname": socket.gethostname(),
@@ -351,6 +375,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "user": getpass.getuser(),
                 "fingerprint": get_ssh_fingerprint(),
                 "beacon_running": BEACON.is_running(),
+                "configured_target": (cfg.get("target") or cfg.get("ssh_host") or ""),
             })
             return
 
