@@ -4,7 +4,7 @@
 
 **Product decisions** — macOS + Linux first; either role on either OS; automatic background Worker; system OpenSSH with existing keys/settings preserved; LAN/existing VPN; restrained warm-light UI; guided setup then device dashboard; WCAG AA, keyboard/screen-reader access, reduced motion.
 
-**Branch** `codex/no-terminal-desktop` · **Latest source SHA** `9a0ca0b13d3c74f401c9766400eec9543ed47bcb` · **Last Linux DEB build SHA** `80ebca58a614a0b1553990a1e9e9589c741f432c` · **Plan** [Implementation and acceptance plan](plans/no-terminal-desktop-setup.md) · **Last updated** 2026-12-03
+**Branch** `codex/no-terminal-desktop` · **Latest source SHA** `f3e2445097095b6e6b0a68cb458b0726922227e6` · **Last Linux DEB build SHA** `f3e2445097095b6e6b0a68cb458b0726922227e6` · **Plan** [Implementation and acceptance plan](plans/no-terminal-desktop-setup.md) · **Last updated** 2026-12-03
 
 ## Completed
 
@@ -17,24 +17,28 @@
 - **Latest Linux source tests** — on Linux Mint 22.2 x86_64, exact branch commit `9a0ca0b13d3c74f401c9766400eec9543ed47bcb`: 90 tests run, 89 passed, 1 macOS-only skipped.
 - **Latest Linux DEB build** — still at `80ebca58a614a0b1553990a1e9e9589c741f432c`; `npm run build:linux`, CPython relocation, DEB extraction, package metadata, and runtime imports passed. Artifact: `/home/meharaj/compute-handoff-work/.compute-relay-worktrees/linux-deb-validation-127245/desktop-app/dist/compute-relay-desktop_0.1.0_amd64.deb`; SHA-256 `1320007021721a870b563f35a766a12e32f29a4bc3156d9adf3295f6f375560b`.
 - **Latest macOS arm64 smoke build** — at source SHA `9a0ca0b13d3c74f401c9766400eec9543ed47bcb`, after `npm ci` restored locked Electron 45.6.0 and Electron Builder 26.18.1. `CSC_IDENTITY_AUTO_DISCOVERY=false npm run build:mac` produced a DMG and ZIP; the packaged SVG produced `icon.icns` without a default-icon warning. The installed app launched and Start Host reached the running state. This was unsigned smoke packaging, not a release build.
+- **Latest Mac app install and role test** — rebuilt from `f3e2445097095b6e6b0a68cb458b0726922227e6` and replaced `/Applications/Compute Relay.app` through Finder. The installed app launched; Host Start and Stop changed the dashboard state. During the run, the cached dashboard and saved Host gate briefly disagreed; the gate currently passes, but persistence across restart still needs a clean check. The app bundle’s prior version reported `0.2.0`, while this source still packages as `0.1.0`.
+- **Latest Linux test and DEB** — fresh Linux checkout `/home/meharaj/compute-handoff-work/compute-relay-latest` is clean on `codex/no-terminal-desktop` at `f3e2445097095b6e6b0a68cb458b0726922227e6`. Linux Mint 22.2 x86_64: 91 tests run, 90 passed, 1 macOS-only skip. `npm ci` ran under Node 18 with engine warnings; `npm run build:linux` succeeded after switching that build process to the already-installed Node 22.12.0. Artifact: `/home/meharaj/compute-handoff-work/compute-relay-latest/desktop-app/dist/compute-relay-desktop_0.1.0_amd64.deb`; SHA-256 `f482fff6a8368e6c1d8ed5439ce966840a522b2dd5e851b143503f94e3b4f4fe`.
+- **Linux package removal review** — package metadata is `compute-relay-desktop 0.1.0 amd64`, depends on Git, OpenSSH client, PolicyKit, and Python. The DEB has no config or SSH-key payload. Its `postrm` removes the launcher alternative and its AppArmor profile only; it does not delete home-directory config, pairing keys, or workspaces.
+- **Installed Linux app identification** — the visible old dark UI is an AppImage launched from `/home/meharaj/compute-handoff-work/compute-relay/desktop-app/dist/Compute Relay-0.1.0.AppImage`, not a registered DEB; it has no Host/Worker Start/Stop control. The latest DEB has not yet been installed.
 
 ## In progress
 
-- Rebuild and recheck the Linux DEB at `9a0ca0b`; the latest worker test suite passed, but its installed Compute Relay app is stopped and the Linux desktop is locked. The remote execution gate is working as designed; no gate bypass or terminal-side service change was made. Unlock the Linux desktop and start Worker through its app before retrying the package build.
+- Install the latest DEB through the Linux desktop and retire the old AppImage. The Linux desktop is unlocked and Worker is broadcasting. The Package Installer opens, but its Install Package action has not started the install; the package remains absent from dpkg. The user has been asked to click Install Package and complete any OS authorization prompt, after which package and UI verification will continue.
 - Add and validate a managed SSH local tunnel only if an external A2A HTTP client is part of the first-release workflow. Normal MCP/remote work uses SSH stdio and does not require port forwarding.
 
 ## Acceptance work remaining
 
 | Area | Status |
 |---|---|
-| Linux DEB build at latest code SHA and Linux-only process cancellation test | Latest tests passed at `9a0ca0b`; DEB build blocked until the locked Linux desktop Worker is started through the app |
-| Packaged app Start/Stop, role switching, and status display | Mac arm64 packaged Host Start verified; Linux Worker Start/Stop, role switching, and status acceptance pending |
+| Linux DEB build at latest code SHA and Linux-only process cancellation test | Built at `f3e2445`; 91 tests run, 90 passed, 1 macOS-only skip; graphical install pending |
+| Packaged app Start/Stop, role switching, and status display | Mac Host Start/Stop verified on the installed arm64 app; Linux latest DEB UI test pending |
 | Fresh-account password pairing, retries, rollback, and existing-key preservation | Unit checked; cross-machine check pending |
 | Host MCP startup/list and live operation against paired Worker | Protocol checked locally; paired live operation pending |
 | Linux graphical authorization, systemd startup/restart, stop, and reboot behavior | Not exercised on physical desktop |
 | macOS LaunchAgent, SSH setup, pairing, both roles | Not exercised on physical Mac |
 | Keyboard/screen-reader/reduced-motion visual acceptance | Design tokens and UI paths updated; manual acceptance pending |
-| Clean-machine install, upgrade, repair, and uninstall | Pending |
+| Clean-machine install, upgrade, repair, and uninstall | Mac app bundle replaced and launched; Linux AppImage removal and latest DEB install pending |
 | macOS signing/notarization and release packaging | Unsigned arm64 smoke DMG/ZIP built; signing/notarization pending |
 
 ## Risks and constraints
@@ -42,5 +46,5 @@
 - A DEB build and unit suite do not verify a real graphical authorization prompt, systemd behavior after reboot, or cross-machine pairing.
 - If macOS Remote Login is off, Relay opens System Settings for the user to enable it; the setup does not ask for terminal commands.
 - First pairing still needs account authentication accepted by the Worker’s existing SSH configuration. The app does not change unrelated SSH policy or keys.
-- The latest DEB has not been built; the prior DEB has not been installed, and Linux graphical authorization/service-manager interaction has not been exercised. Mac smoke packaging is unsigned, and full visual/accessibility acceptance remains open.
+- Linux graphical authorization has not completed yet. The Mac bundle is unsigned; its package version is lower (`0.1.0`) than the replaced bundle’s reported version (`0.2.0`), which should be corrected before producing upgrade-ready release artifacts. Full visual/accessibility acceptance remains open.
 - Current platform-dependent test skips must be covered on Linux/macOS before release.
