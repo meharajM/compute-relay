@@ -186,7 +186,7 @@ HTML = """<!doctype html>
         <div><label for="pairPassword">Worker account password <span class="muted">(only if asked)</span></label><input id="pairPassword" type="password" autocomplete="current-password" /></div>
         <button type="button" class="primary" id="pairButton" onclick="pairWorker()">Pair Worker</button>
         <label class="pair-confirm"><input type="checkbox" id="pairConfirmation" />I compared this fingerprint with the Worker screen.</label>
-        <p class="pair-note muted" id="pairFingerprintHelp">Pairing adds a Relay-labeled SSH key to the Worker account. Its displayed fingerprint must match before the key is installed. If needed, the account password is passed to OpenSSH through a private pipe and is not saved.</p>
+        <p class="pair-note muted" id="pairFingerprintHelp">Pairing adds a Relay-labeled SSH key to the Worker account. Its displayed fingerprint must match before the key is installed. If needed, the account password is used only for initial authorization and is not saved.</p>
       </div>
     </div>
     <div class="grid">

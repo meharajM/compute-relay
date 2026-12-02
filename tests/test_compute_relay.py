@@ -479,7 +479,10 @@ class ComputeRelayTests(unittest.TestCase):
     def test_worker_gpu_status_op_returns_json(self):
         with tempfile.TemporaryDirectory() as directory:
             state_dir = Path(directory) / ".local" / "share" / "compute-relay"
-            state_dir.mkdir(parents=True, mode=0o700)
+            current = Path(directory)
+            for part in (".local", "share", "compute-relay"):
+                current = current / part
+                current.mkdir(mode=0o700)
             process = subprocess.Popen(
                 [sys.executable, str(Path(compute_handoff.__file__).resolve().with_name("compute_relay_worker.py"))],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
