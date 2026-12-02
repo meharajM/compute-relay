@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import unittest
 
-from app.discovery import MAGIC, parse_worker_datagram
+from app.discovery import HostScanner, MAGIC, parse_worker_datagram
 
 
 class DiscoveryValidationTests(unittest.TestCase):
@@ -33,6 +33,18 @@ class DiscoveryValidationTests(unittest.TestCase):
     def test_rejects_oversized_and_non_ipv4_records(self):
         self.assertIsNone(parse_worker_datagram(b" " * 4096, "192.0.2.14"))
         self.assertIsNone(parse_worker_datagram(self.packet(), "2001:db8::1"))
+
+
+class HostScannerLifecycleTests(unittest.TestCase):
+    def test_running_state_supports_saved_host_restart(self):
+        scanner = HostScanner(port=0)
+        scanner.start()
+        try:
+            self.assertTrue(scanner.is_running())
+        finally:
+            scanner.stop()
+            scanner._thread.join(timeout=2)
+        self.assertFalse(scanner.is_running())
 
 
 if __name__ == "__main__":

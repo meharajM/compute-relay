@@ -99,6 +99,7 @@ HTML = """<!doctype html>
   .role-actions { display:flex; align-items:center; gap:12px; flex-shrink:0; }
   .status { display:inline-flex; align-items:center; gap:8px; color:var(--muted); font-size:14px; white-space:nowrap; }
   .status-dot { width:9px; height:9px; border-radius:50%; background:var(--muted); }
+  .status.active .status-dot { background:var(--accent); }
   .status.ready .status-dot { background:var(--ok); }
   .status.error .status-dot { background:var(--err); }
   .mode-hint { margin:8px 8px 8px 4px; align-self:center; }
@@ -579,7 +580,7 @@ async function refresh() {
     ? '<li>Start Worker on the computer that will run your project.</li><li>Select it on this LAN, or enter its address over your VPN.</li><li>Verify SSH and the selected agent before sending work.</li>'
     : '<li>Start Worker and approve any operating system setup prompt.</li><li>Confirm that OpenSSH is reachable on this computer.</li><li>Use the Host app to verify SSH access.</li>';
   const roleStatus = document.getElementById('roleStatus');
-  roleStatus.className = 'status' + (s.role_running ? ' ready' : '');
+  roleStatus.className = 'status' + (s.role_running ? (s.mode === 'worker' ? ' ready' : ' active') : '');
   roleStatus.lastElementChild.textContent = s.role_running ? (s.mode === 'worker' ? 'Available' : 'Scanning') : 'Stopped';
   const roleAction = document.getElementById('roleAction');
   roleAction.dataset.running = String(s.role_running);

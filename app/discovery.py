@@ -184,6 +184,9 @@ class HostScanner:
     def stop(self) -> None:
         self._stop.set()
 
+    def is_running(self) -> bool:
+        return bool(self._thread and self._thread.is_alive() and not self._stop.is_set())
+
     def list_workers(self) -> list[dict]:
         now = time.time()
         with self._lock:
