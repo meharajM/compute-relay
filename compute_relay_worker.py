@@ -15,12 +15,40 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from contextlib import contextmanager
 from urllib.parse import urlsplit
 
 
 MAX_OUTPUT_BYTES = 1024 * 1024
+OLLAMA_URL = "http://127.0.0.1:11434"
+AGENT_DEFAULT_MODEL = "qwen2.5-coder:3b"
+AGENT_DEFAULT_STEPS = 12
+AGENT_MAX_STEPS = 40
+AGENT_DEFAULT_TIMEOUT = 1800
+AGENT_MAX_TIMEOUT = 7200
+AGENT_RESULT_CHARS = 4000
+AGENT_WRITE_BYTES = 262144
+AGENT_DIFF_CHARS = 20000
+AGENT_BLOCKED = re.compile(
+    r"(?:^|[;&|(]\s*)(?:sudo|su|shutdown|reboot|poweroff|halt|mkfs\S*|dd|mount|umount)\b"
+    r"|git\s+(?:push|reset\s+--hard|clean\s+-[a-zA-Z]*f)"
+)
+AGENT_SYSTEM = (
+    "You are a coding agent working alone inside one Git worktree on a Linux machine. "
+    "Reply with exactly one JSON object and nothing else. Actions:\n"
+    '{"action":"list","path":"."} list a directory\n'
+    '{"action":"read","path":"src/app.py"} read a file\n'
+    '{"action":"write","path":"src/app.py","content":"full new file text"} replace a file\n'
+    '{"action":"run","argv":["npm","test"],"timeout_seconds":300} run a command in the worktree root\n'
+    '{"action":"final","summary":"what changed and test results"} finish\n'
+    "Paths are relative to the worktree root. The first message lists files that exist; use those paths "
+    "and do not invent new ones. Inspect before editing. Make the smallest change that completes the task. "
+    "Run relevant tests when they exist. Never commit, push, or use sudo. "
+    "When the task is done, or you cannot continue, send final."
+)
 HEARTBEAT = "__COMPUTE_RELAY_HEARTBEAT__"
 EVENT_PREFIX = "__COMPUTE_RELAY_EVENT__"
 HEARTBEAT_SECONDS = 5
@@ -562,6 +590,11 @@ def create_worktree(request, workspace, snapshot):
     reasons = resource_reasons(snapshot, request["limits"])
     if reasons:
         return {"ok": False, "error": "Resource gate declined worktree creation: " + "; ".join(reasons), "status": snapshot}
+    with job_lock():
+        return create_worktree_locked(request, workspace, snapshot)
+
+
+def create_worktree_locked(request, workspace, snapshot):
     task = request.get("task_name")
     if not isinstance(task, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", task):
         raise ValueError("task_name must contain 1-64 letters, digits, dots, underscores or hyphens, and start with a letter or digit.")
@@ -588,11 +621,10 @@ def create_worktree(request, workspace, snapshot):
         raise RuntimeError("Worktree target already exists; left it untouched.")
     token = request.get("job_token") or uuid.uuid4().hex
     try:
-        with job_lock():
-            result = run_process(
-                ["git", "worktree", "add", "--detach", "--", str(target), commit],
-                project, 120, request["limits"], str(base), token,
-            )
+        result = run_process(
+            ["git", "worktree", "add", "--detach", "--", str(target), commit],
+            project, 120, request["limits"], str(base), token,
+        )
         if not result.get("ok") or result.get("exit_code") != 0:
             detail = result.get("error") or (result.get("stderr") or "Git worktree creation failed.")[-4000:]
             return {"ok": False, "error": detail + " Check this path for a partial worktree: " + str(target), "status": snapshot}
@@ -743,6 +775,282 @@ def write_file(request, workspace):
     return {"ok": True, "path": str(path.resolve()), "bytes_written": len(content.encode("utf-8"))}
 
 
+def ollama_models():
+    try:
+        with urllib.request.urlopen(OLLAMA_URL + "/api/tags", timeout=10) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except (OSError, ValueError) as error:
+        return {"ok": False, "error": "Ollama is not reachable on the worker: " + str(error)}
+    models = [item["name"] for item in data.get("models", []) if isinstance(item, dict) and isinstance(item.get("name"), str)]
+    return {"ok": True, "models": models}
+
+
+def ollama_chat(model, messages, deadline, cancelled):
+    payload = {
+        "model": model,
+        "messages": messages,
+        "stream": True,
+        "format": "json",
+        "options": {"temperature": 0.2, "num_ctx": 4096},
+    }
+    request = urllib.request.Request(
+        OLLAMA_URL + "/api/chat",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    remaining = deadline - time.monotonic()
+    if remaining < 1:
+        raise TimeoutError("time budget exhausted before the next model call")
+    # Prompt evaluation can be silent for longer than the SSH keepalive window.
+    stop_pulse = threading.Event()
+
+    def pulse():
+        while not stop_pulse.wait(HEARTBEAT_SECONDS):
+            if not send_heartbeat() or cancelled():
+                return
+
+    heartbeat_thread = threading.Thread(target=pulse, daemon=True)
+    heartbeat_thread.start()
+    parts = []
+    try:
+        try:
+            response = urllib.request.urlopen(request, timeout=min(300, max(5, int(remaining))))
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", "replace")[:400] if error.fp else ""
+            raise RuntimeError("Ollama returned HTTP " + str(error.code) + ": " + (detail or str(error.reason)))
+        with response:
+            for raw in response:
+                if cancelled() or time.monotonic() >= deadline:
+                    raise TimeoutError("local inference exceeded its time budget")
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if event.get("error"):
+                    raise RuntimeError(str(event["error"]))
+                piece = (event.get("message") or {}).get("content")
+                if piece:
+                    parts.append(piece)
+                if event.get("done"):
+                    break
+    finally:
+        stop_pulse.set()
+    text = "".join(parts).strip()
+    if not text:
+        raise RuntimeError("the local model returned no text")
+    return text
+
+
+def parse_agent_action(text):
+    cleaned = (text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[A-Za-z0-9_-]*\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    start, end = cleaned.find("{"), cleaned.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("reply did not contain a JSON object")
+    value = json.loads(cleaned[start:end + 1])
+    if not isinstance(value, dict):
+        raise ValueError("reply JSON must be an object")
+    return value
+
+
+def agent_path(worktree, value):
+    if not isinstance(value, str) or not value or "\x00" in value:
+        raise ValueError("path must be a non-empty string without NUL bytes")
+    raw = pathlib.Path(value)
+    candidate = (raw if raw.is_absolute() else worktree / raw).resolve()
+    try:
+        candidate.relative_to(worktree)
+    except ValueError:
+        raise ValueError("path must stay inside the worktree")
+    return candidate
+
+
+def execute_agent_action(action, worktree, limits, token, deadline, cancelled):
+    name = action.get("action")
+    if name == "list":
+        target = agent_path(worktree, action.get("path", "."))
+        if not target.is_dir():
+            raise ValueError("not a directory: " + str(action.get("path", ".")))
+        entries = []
+        for item in sorted(target.iterdir(), key=lambda entry: entry.name.casefold())[:300]:
+            kind = "/" if item.is_dir() else ""
+            entries.append(item.name + kind)
+        return "\n".join(entries) if entries else "(empty directory)"
+    if name == "read":
+        target = agent_path(worktree, action.get("path"))
+        if not target.is_file():
+            raise ValueError("not a regular file: " + str(action.get("path")))
+        text = target.read_text(encoding="utf-8", errors="replace")
+        if len(text) > AGENT_RESULT_CHARS:
+            return text[:AGENT_RESULT_CHARS] + "\n...(truncated; read a smaller file or another path)"
+        return text
+    if name == "write":
+        target = agent_path(worktree, action.get("path"))
+        relative = target.relative_to(worktree)
+        if relative.parts and relative.parts[0] == ".git":
+            raise ValueError("refusing to write inside .git")
+        content = action.get("content")
+        if not isinstance(content, str) or len(content.encode("utf-8")) > AGENT_WRITE_BYTES:
+            raise ValueError("content must be UTF-8 text up to 256 KiB")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists() and not target.is_file():
+            raise ValueError("destination is not a regular file")
+        mode = target.stat().st_mode & 0o777 if target.exists() else 0o600
+        descriptor, temporary = tempfile.mkstemp(prefix="." + target.name + ".", dir=str(target.parent))
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(temporary, mode)
+            os.replace(temporary, target)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+        return "wrote " + str(relative) + " (" + str(len(content.encode("utf-8"))) + " bytes)"
+    if name == "run":
+        argv = action.get("argv")
+        if not isinstance(argv, list) or not argv or any(not isinstance(value, str) or not value or "\x00" in value for value in argv):
+            raise ValueError("argv must be a non-empty array of strings")
+        if AGENT_BLOCKED.search(" ".join(argv)):
+            return "Refused: this command is blocked for the local agent (privileged, destructive, or a Git push)."
+        seconds = action.get("timeout_seconds", 300)
+        if isinstance(seconds, bool) or not isinstance(seconds, int) or seconds < 1:
+            seconds = 300
+        seconds = min(seconds, 600, max(1, int(deadline - time.monotonic())))
+        if cancelled():
+            raise RuntimeError("job was cancelled")
+        result = run_process(argv, worktree, seconds, limits, str(worktree), token)
+        output = (result.get("stdout") or "") + (result.get("stderr") or "")
+        if result.get("timed_out"):
+            output += "\n(command hit its timeout and was stopped)"
+        if result.get("output_truncated"):
+            output += "\n(command output was truncated to its tail)"
+        if len(output) > AGENT_RESULT_CHARS:
+            output = output[-AGENT_RESULT_CHARS:]
+        return "exit " + str(result.get("exit_code")) + "\n" + output.strip()
+    raise ValueError("unknown action: " + str(name))
+
+
+def worktree_listing(worktree, max_entries=120, max_depth=3):
+    skip = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"}
+    entries = []
+    for root, dirs, files in os.walk(worktree):
+        depth = len(pathlib.Path(root).relative_to(worktree).parts)
+        dirs[:] = sorted(name for name in dirs if name not in skip and depth < max_depth)
+        for name in dirs + sorted(files):
+            relative = pathlib.Path(root, name).relative_to(worktree)
+            entries.append(str(relative) + ("/" if name in dirs else ""))
+            if len(entries) >= max_entries:
+                return entries
+    return entries
+
+
+def run_local_agent(request, workspace, snapshot):
+    limits = request["limits"]
+    reasons = resource_reasons(snapshot, limits)
+    if reasons:
+        return {"ok": False, "error": "Resource gate declined the local agent: " + "; ".join(reasons), "status": snapshot}
+    prompt = request.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 8000:
+        raise ValueError("prompt must contain 1-8000 characters")
+    model = request.get("model") or AGENT_DEFAULT_MODEL
+    if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9._:/-]{1,120}", model):
+        raise ValueError("model must be an Ollama model name")
+    max_steps = request.get("max_steps", AGENT_DEFAULT_STEPS)
+    if isinstance(max_steps, bool) or not isinstance(max_steps, int) or not 1 <= max_steps <= AGENT_MAX_STEPS:
+        raise ValueError("max_steps must be an integer from 1 to " + str(AGENT_MAX_STEPS))
+    timeout = request.get("timeout_seconds", AGENT_DEFAULT_TIMEOUT)
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= AGENT_MAX_TIMEOUT:
+        raise ValueError("timeout_seconds must be an integer from 1 to " + str(AGENT_MAX_TIMEOUT))
+
+    available = ollama_models()
+    if not available.get("ok"):
+        return {"ok": False, "error": available.get("error", "Ollama is unavailable."), "status": snapshot}
+    if model not in available["models"]:
+        return {
+            "ok": False,
+            "error": "Model is not installed on the worker: " + model + ". Installed: " + (", ".join(available["models"][:20]) or "(none)"),
+            "status": snapshot,
+        }
+
+    token = request.get("job_token") or uuid.uuid4().hex
+    _, cancel_marker = job_paths(token)
+    cancelled = lambda: cancel_marker.exists()
+    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    steps = []
+    try:
+        with job_lock():
+            created = create_worktree_locked(request, workspace, snapshot)
+            if not created.get("ok"):
+                return created
+            worktree_info = created["worktree"]
+            worktree = pathlib.Path(worktree_info["path"]).resolve()
+            listing = worktree_listing(worktree)
+            messages = [
+                {"role": "system", "content": AGENT_SYSTEM},
+                {"role": "user", "content": "Task:\n" + prompt.strip()
+                 + "\n\nWorktree files:\n" + ("\n".join(listing) or "(none)")},
+            ]
+            summary = ""
+            for index in range(max_steps):
+                if cancelled():
+                    steps.append({"step": index + 1, "action": "stop", "detail": "job was cancelled"})
+                    break
+                if time.monotonic() >= deadline:
+                    steps.append({"step": index + 1, "action": "stop", "detail": "time budget exhausted"})
+                    break
+                try:
+                    content = ollama_chat(model, messages, deadline, cancelled)
+                    action = parse_agent_action(content)
+                except (OSError, RuntimeError, ValueError, TimeoutError) as error:
+                    steps.append({"step": index + 1, "action": "error", "detail": str(error)[:500]})
+                    break
+                action_name = action.get("action")
+                steps.append({"step": index + 1, "action": action_name})
+                if action_name == "final":
+                    summary = str(action.get("summary") or "")[:4000]
+                    break
+                messages.append({"role": "assistant", "content": json.dumps(action, ensure_ascii=False)})
+                try:
+                    detail = execute_agent_action(action, worktree, limits, token, deadline, cancelled)
+                except (OSError, ValueError, RuntimeError) as error:
+                    detail = "ERROR: " + str(error)
+                steps[-1]["detail"] = detail[:300]
+                messages.append({"role": "user", "content": "RESULT:\n" + detail[:AGENT_RESULT_CHARS]})
+
+            try:
+                changed = git_output(worktree, "status", "--porcelain", "--untracked-files=all")
+                diff = git_output(worktree, "diff", "--no-color")
+                diff_files = git_output(worktree, "diff", "--stat", "--no-color")
+            except (OSError, RuntimeError) as error:
+                changed, diff, diff_files = "", "", ""
+                steps.append({"step": "git", "action": "error", "detail": str(error)[:300]})
+            return {
+                "ok": True,
+                "summary": summary or "(the local model did not send a final summary)",
+                "model": model,
+                "worktree": worktree_info,
+                "steps": steps,
+                "duration_seconds": round(time.monotonic() - started, 1),
+                "files_changed": [line for line in changed.splitlines() if "__pycache__" not in line and not line.endswith(".pyc")][:200],
+                "diff_stat": diff_files[-4000:],
+                "diff": diff[-AGENT_DIFF_CHARS:],
+                "diff_truncated": len(diff) > AGENT_DIFF_CHARS,
+                "note": "Changes live only in the reported worktree. Nothing was committed or pushed.",
+            }
+    except (OSError, RuntimeError, ValueError) as error:
+        return {"ok": False, "error": str(error), "status": snapshot, "steps": steps}
+    finally:
+        clear_job(token)
+
+
 def main():
     request = json.load(sys.stdin)
     workspace = request["workspace"]
@@ -763,6 +1071,10 @@ def main():
             result = run_remote_command(request, workspace, snapshot)
         elif op == "worktree_create":
             result = create_worktree(request, workspace, snapshot)
+        elif op == "ollama_models":
+            result = ollama_models()
+        elif op == "local_agent":
+            result = run_local_agent(request, workspace, snapshot)
         elif op == "project_setup":
             reasons = resource_reasons(snapshot, request["limits"])
             if reasons:

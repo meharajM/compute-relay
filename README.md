@@ -38,6 +38,22 @@ Optional `--base-commit FULL_COMMIT_HASH` pins a commit already present in the L
 
 Codex subagents share the host's available tools; the relay's instructions guide their tool choices but do not technically prevent use of Mac tools or force delegation. Compute Relay serializes its resource-intensive Linux commands, so simultaneous subagents may need to retry when another job is running. If the worker is unavailable, the skill tells Codex to report the issue rather than silently do project work on the Mac.
 
+## Worker-local model agent
+
+The worker can also run a task with its own model, without sending project files to a cloud provider. Install [Ollama](https://ollama.com) on Linux, pull a coding model (`ollama pull qwen2.5-coder:3b`), and keep `ollama serve` running. Compute Relay lists whatever models that Ollama instance has, and the host app and MCP clients can pick one.
+
+Start it from the **Worker Local Model Agent** card in the host app, from the CLI, or with the `remote_local_agent` MCP tool:
+
+```sh
+compute-handoff models
+compute-handoff local-agent '~/compute-handoff-work/PROJECT' fix-tests \
+  --prompt 'Read the failing test, fix the code, run the test suite, then send final.'
+```
+
+The agent creates a new detached worktree at HEAD, then loops: list, read, write, and run commands inside that worktree. It returns a summary, the changed files, the diff, and each step. It does **not** commit, push, open a PR, or use `sudo`; those bootstrap or privileged commands are refused. Changes exist only in the reported worktree, so review the diff before deciding how to bring it back. The whole task is bounded by `--max-steps` (default 12) and `--timeout-seconds` (default 1800), runs under the usual RAM/disk/battery gates, and is serialized with other Compute Relay jobs.
+
+A 3B model is slow and can loop on ambiguous tasks; the model and step budget are configurable, and the worktree is left in place for inspection.
+
 ## What Codex can do on Linux
 
 Setup registers these MCP tools in Codex's shared configuration on the Mac:
@@ -50,6 +66,7 @@ Setup registers these MCP tools in Codex's shared configuration on the Mac:
 | `remote_write_file` | Create or replace a UTF-8 text file on Linux. |
 | `remote_project_setup` | Clone a Git repository into the Linux workspace, or verify an existing clean checkout. |
 | `remote_worktree_create` | Create an isolated Linux worktree for a delegated task at a committed revision. |
+| `remote_local_agent` | Run one task with the worker's own Ollama model inside a fresh worktree; returns the summary and diff. |
 | `remote_desktop` | Inspect accessible Linux apps, perform verified actions, and take screenshots. |
 | `remote_exec` | Run a Bash login-shell command on Linux as the configured SSH user. |
 

@@ -111,8 +111,8 @@ def request_worker(
     if identity_file:
         ssh_cmd.extend(["-i", os.path.expanduser(identity_file), "-o", "IdentitiesOnly=yes"])
     ssh_cmd.extend([config["ssh_host"], remote_cmd])
-    if payload.get("op") in ("run", "exec"):
-        timeout = int(payload.get("timeout_seconds", 3600)) + 60
+    if payload.get("op") in ("run", "exec", "local_agent"):
+        timeout = int(payload.get("timeout_seconds", 3600)) + 120
     elif payload.get("op") == "project_setup":
         timeout = 360
     elif payload.get("op") == "worktree_create":
@@ -248,6 +248,28 @@ MCP_INSTRUCTIONS = (
 )
 
 
+def format_local_agent(result: dict[str, Any]) -> str:
+    worktree = result.get("worktree") or {}
+    lines = [
+        f"Local model: {result.get('model', '?')} ({result.get('duration_seconds', '?')}s)",
+        f"Worktree: {worktree.get('path', '?')} (base {str(worktree.get('base_commit', '?'))[:12]})",
+        f"Summary: {result.get('summary', '(none)')}",
+        "Files changed:",
+    ]
+    lines.extend("  " + line for line in result.get("files_changed") or ["(none)"])
+    if result.get("diff_stat"):
+        lines.extend(["", result["diff_stat"]])
+    if result.get("diff"):
+        lines.extend(["", "Diff:", result["diff"] + ("\n...(diff truncated)" if result.get("diff_truncated") else "")])
+    if result.get("note"):
+        lines.append("\n" + result["note"])
+    lines.append("\nSteps:")
+    for step in result.get("steps", []):
+        detail = step.get("detail")
+        lines.append(f"  {step.get('step')}. {step.get('action')}" + (f" — {detail}" if detail else ""))
+    return "\n".join(lines)
+
+
 MCP_TOOLS = [
     {
         "name": "remote_status",
@@ -343,6 +365,24 @@ MCP_TOOLS = [
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False}
     },
     {
+        "name": "remote_local_agent",
+        "description": "Delegate one coding task to a local Ollama model running on the Linux worker. Creates a fresh detached Git worktree, lets the model list, read, write files and run commands inside it, and returns the change summary and diff. It never commits, pushes, opens a PR, or uses sudo.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string", "description": "Root of a Git checkout inside the Linux workspace."},
+                "task_name": {"type": "string", "description": "Short task name using letters, digits, dots, underscores or hyphens."},
+                "prompt": {"type": "string", "description": "The task for the worker's local model (maximum 8000 characters)."},
+                "model": {"type": "string", "description": "Installed Ollama model name on Linux. Defaults to qwen2.5-coder:3b."},
+                "max_steps": {"type": "integer", "minimum": 1, "maximum": 40, "default": 12, "description": "Maximum model/tool turns."},
+                "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 7200, "default": 1800, "description": "Wall-clock budget for the whole task."},
+            },
+            "required": ["project_path", "task_name", "prompt"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+    },
+    {
         "name": "remote_exec",
         "description": "Run an arbitrary Bash login-shell command on Linux as the configured SSH user. Defaults to the remote workspace, checks and monitors RAM and disk reserves, applies nice +10 and ionice idle priority when available, stops the command process group on timeout or cancellation, and returns at most the last 1 MiB of each output stream. It can read or change anything that SSH user can access.",
         "inputSchema": {
@@ -393,6 +433,18 @@ def mcp_tool_call(
             "project_path": arguments.get("project_path"),
             "task_name": arguments.get("task_name"),
             "base_commit": arguments.get("base_commit"),
+            "limits": config["limits"],
+            "job_token": job_token,
+        }
+    elif name == "remote_local_agent":
+        payload = {
+            "op": "local_agent",
+            "project_path": arguments.get("project_path"),
+            "task_name": arguments.get("task_name"),
+            "prompt": arguments.get("prompt"),
+            "model": arguments.get("model"),
+            "max_steps": arguments.get("max_steps", 12),
+            "timeout_seconds": arguments.get("timeout_seconds", 1800),
             "limits": config["limits"],
             "job_token": job_token,
         }
@@ -454,6 +506,8 @@ def mcp_tool_call(
         return {"content": [{"type": "text", "text": json.dumps(desktop_result, ensure_ascii=False, indent=2)}]}
     if name == "remote_status":
         text = format_status(result["status"])
+    elif name == "remote_local_agent":
+        text = format_local_agent(result)
     elif name == "remote_read_file":
         text = result["content"]
     elif name in ("remote_exec", "remote_project_setup"):
@@ -758,6 +812,44 @@ def cmd_worktree(config: dict[str, Any], project_path: str, task_name: str, base
     return 0
 
 
+def cmd_models(config: dict[str, Any]) -> int:
+    response = request_worker(config, {"op": "ollama_models"})
+    if not response.get("ok"):
+        print(response.get("error", "Could not list worker models."), file=sys.stderr)
+        return 1
+    print(json.dumps({"models": response.get("models", [])}, ensure_ascii=False))
+    return 0
+
+
+def cmd_local_agent(config: dict[str, Any], project_path: str, task_name: str, prompt: str,
+                     model: str | None, max_steps: int, timeout: int) -> int:
+    if not 1 <= max_steps <= 40:
+        print("--max-steps must be between 1 and 40.", file=sys.stderr)
+        return 2
+    if not 1 <= timeout <= 7200:
+        print("--timeout-seconds must be between 1 and 7200.", file=sys.stderr)
+        return 2
+    request = {
+        "op": "local_agent",
+        "project_path": project_path,
+        "task_name": task_name,
+        "prompt": prompt,
+        "model": model,
+        "max_steps": max_steps,
+        "timeout_seconds": timeout,
+        "limits": config["limits"],
+        "job_token": uuid.uuid4().hex,
+    }
+    response = request_worker(config, request)
+    if not response.get("ok"):
+        print(response.get("error", "The worker's local model could not run this task."), file=sys.stderr)
+        if response.get("status"):
+            print(format_status(response["status"]), file=sys.stderr)
+        return 1
+    print(format_local_agent(response))
+    return 0
+
+
 def git_value(root: Path, *args: str) -> str:
     result = subprocess.run(["git", *args], cwd=str(root), capture_output=True, text=True, check=False)
     if result.returncode:
@@ -891,6 +983,14 @@ def main() -> int:
     project.add_argument("repo_url", help="credential-free Git URL reachable from Linux")
     project.add_argument("--branch", help="optional branch to clone or verify")
     project.add_argument("--path", help="optional project directory under the remote workspace")
+    sub.add_parser("models", help="list Ollama models installed on the Linux worker")
+    agent = sub.add_parser("local-agent", help="run one task with the worker's own local Ollama model in a fresh worktree")
+    agent.add_argument("project_path", help="root of a Git checkout inside the remote workspace")
+    agent.add_argument("task_name", help="short name for the delegated task")
+    agent.add_argument("--prompt", required=True, help="task text for the local model (maximum 8000 characters)")
+    agent.add_argument("--model", help="installed Ollama model (default: qwen2.5-coder:3b)")
+    agent.add_argument("--max-steps", type=int, default=12, help="maximum model/tool turns (1-40)")
+    agent.add_argument("--timeout-seconds", type=int, default=1800, help="wall-clock budget (1-7200 seconds)")
     worktree = sub.add_parser("worktree", help="create an isolated Git worktree on the Linux worker")
     worktree.add_argument("project_path", help="root of a Git checkout inside the remote workspace")
     worktree.add_argument("task_name", help="short name for the delegated task")
@@ -940,6 +1040,11 @@ def main() -> int:
         return cmd_project(config, args.repo_url, args.branch, args.path)
     if args.command == "worktree":
         return cmd_worktree(config, args.project_path, args.task_name, args.base_commit)
+    if args.command == "models":
+        return cmd_models(config)
+    if args.command == "local-agent":
+        return cmd_local_agent(config, args.project_path, args.task_name, args.prompt,
+                               args.model, args.max_steps, args.timeout_seconds)
     return cmd_run(config, args.recipe, args.yes, args.project)
 
 

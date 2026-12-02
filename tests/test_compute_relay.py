@@ -339,6 +339,49 @@ class ComputeRelayTests(unittest.TestCase):
         self.assertEqual(progress["params"]["progressToken"], "job-2")
         self.assertIn("working", progress["params"]["message"])
 
+    def test_local_agent_parses_fenced_json_and_guards_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "src").mkdir()
+            self.assertEqual(worker.agent_path(root, "src").name, "src")
+            with self.assertRaises(ValueError):
+                worker.agent_path(root, "../outside")
+            with self.assertRaises(ValueError):
+                worker.agent_path(root, "/etc/passwd")
+        action = worker.parse_agent_action('```json\n{"action":"final","summary":"ok"}\n```')
+        self.assertEqual(action, {"action": "final", "summary": "ok"})
+        with self.assertRaises(ValueError):
+            worker.parse_agent_action("not json")
+
+    def test_local_agent_blocks_destructive_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            with patch.object(worker, "run_process") as run:
+                detail = worker.execute_agent_action(
+                    {"action": "run", "argv": ["git", "push"]},
+                    root, LIMITS, "a" * 32, worker.time.monotonic() + 60, lambda: False,
+                )
+        self.assertIn("Refused", detail)
+        run.assert_not_called()
+
+    def test_local_agent_mcp_tool_targets_worker_ollama(self):
+        config = compute_handoff.default_config()
+        response = {
+            "ok": True, "model": "qwen2.5-coder:3b", "summary": "done",
+            "worktree": {"path": "/w", "base_commit": "abcdef123456"},
+            "files_changed": ["M a.py"], "steps": [], "diff": "",
+        }
+        with patch.object(compute_handoff, "request_worker", return_value=response) as request:
+            result = compute_handoff.mcp_tool_call(
+                "remote_local_agent",
+                {"project_path": "project", "task_name": "task", "prompt": "fix it"},
+                config, job_token="c" * 32,
+            )
+        payload = request.call_args.args[1]
+        self.assertEqual(payload["op"], "local_agent")
+        self.assertEqual(payload["project_path"], "project")
+        self.assertIn("done", result["content"][0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

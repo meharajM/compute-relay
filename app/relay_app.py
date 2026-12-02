@@ -51,6 +51,12 @@ HTML = """<!doctype html>
   h1 { margin: 0; font-size: 20px; font-weight: 600; }
   .muted { color: var(--muted); font-size: 12px; }
   .tabs { display: flex; gap: 8px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+  input, textarea, select {
+    width: 100%; background: #090c10; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 8px; font-family: ui-monospace, monospace; font-size: 12px;
+  }
+  textarea { min-height: 90px; resize: vertical; }
   button {
     background: #21262d; color: var(--text); border: 1px solid var(--border);
     border-radius: 6px; padding: 7px 12px; font-size: 12px; font-weight: 500; cursor: pointer;
@@ -118,6 +124,23 @@ HTML = """<!doctype html>
       </div>
       <pre id="integrateStatus" style="margin-top:10px;">Click an agent above to configure it.</pre>
     </div>
+    <div class="card">
+      <h2>Worker Local Model Agent</h2>
+      <div class="muted">Runs a task with Ollama on the worker inside a fresh Git worktree. It never commits, pushes, or opens a PR.</div>
+      <label for="agentProject">Project path on worker</label>
+      <input id="agentProject" placeholder="~/compute-handoff-work/PROJECT" />
+      <label for="agentTask">Task name</label>
+      <input id="agentTask" placeholder="fix-tests" />
+      <label for="agentModel">Model</label>
+      <select id="agentModel"><option value="">Loading worker models...</option></select>
+      <label for="agentPrompt">Prompt</label>
+      <textarea id="agentPrompt" placeholder="Describe the change and which tests to run."></textarea>
+      <div style="display:flex;gap:8px;margin-top:10px;">
+        <button class="primary" onclick="runLocalAgent()">Run on worker</button>
+        <button onclick="loadModels(true)">Refresh models</button>
+      </div>
+      <pre id="agentOut" style="margin-top:10px;">Pick a model and describe a task.</pre>
+    </div>
   </div>
 
   <div id="workerView" style="display:none;">
@@ -168,6 +191,45 @@ async function integrateAgent(agent) {
     body: JSON.stringify({ agent })
   });
   el.textContent = d.ok ? d.message : ('Error: ' + (d.error || d.message || 'Failed'));
+}
+let modelsLoaded = false;
+async function loadModels(force) {
+  if (modelsLoaded && !force) return;
+  const out = document.getElementById('agentOut');
+  const select = document.getElementById('agentModel');
+  if (force) out.textContent = 'Loading worker models...';
+  const d = await api('/api/local-models');
+  let models = [];
+  if (d.ok) {
+    try { models = (JSON.parse(d.output).models || []); } catch (_) {}
+  }
+  select.innerHTML = models.length
+    ? models.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('')
+    : '<option value="">No models installed</option>';
+  modelsLoaded = true;
+  if (force) out.textContent = models.length
+    ? 'Installed on worker: ' + models.join(', ')
+    : ('Could not load worker models: ' + (d.error || d.output || 'unknown error'));
+}
+async function runLocalAgent() {
+  const out = document.getElementById('agentOut');
+  const body = {
+    project_path: document.getElementById('agentProject').value.trim(),
+    task_name: document.getElementById('agentTask').value.trim(),
+    model: document.getElementById('agentModel').value,
+    prompt: document.getElementById('agentPrompt').value
+  };
+  if (!body.project_path || !body.task_name || !body.prompt) {
+    out.textContent = 'Project path, task name, and prompt are required.';
+    return;
+  }
+  out.textContent = 'Running on the worker... this can take several minutes.';
+  const d = await api('/api/local-agent', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  out.textContent = d.output || d.error || 'No output.';
 }
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function procStatus(p) {
@@ -242,6 +304,7 @@ async function refresh() {
         </div>
       `).join('');
     }
+    if (connected) loadModels(false);
   } else {
     document.getElementById('workerInfo').textContent =
       `Beacon: ${s.beacon_running ? 'Broadcasting on LAN (UDP 45454)' : 'Stopped'}\n` +
@@ -392,6 +455,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_json(process_snapshot())
             return
 
+        if path == "/api/local-models":
+            ok, out = run_cmd([sys.executable, str(ROOT / "compute_handoff.py"), "models"], timeout=30)
+            self._send_json({"ok": ok, "output": out})
+            return
+
         self._send_json({"error": "Not found"}, status=404)
 
     def do_POST(self) -> None:
@@ -427,6 +495,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
             agent = str(payload.get("agent", "")).strip().lower()
             ok, msg = integrate_agent(agent)
             self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
+            return
+
+        if path == "/api/local-agent":
+            project = str(payload.get("project_path", "")).strip()
+            task = str(payload.get("task_name", "")).strip()
+            prompt = str(payload.get("prompt", ""))
+            if not project or not task or not prompt.strip():
+                self._send_json({"ok": False, "error": "project_path, task_name, and prompt are required."}, status=400)
+                return
+            if len(prompt) > 8000:
+                self._send_json({"ok": False, "error": "The prompt is limited to 8000 characters."}, status=400)
+                return
+            try:
+                max_steps = int(payload.get("max_steps") or 12)
+                timeout = int(payload.get("timeout_seconds") or 1800)
+            except (TypeError, ValueError):
+                self._send_json({"ok": False, "error": "max_steps and timeout_seconds must be integers."}, status=400)
+                return
+            cmd = [sys.executable, str(ROOT / "compute_handoff.py"), "local-agent", project, task,
+                   "--prompt", prompt, "--max-steps", str(max_steps), "--timeout-seconds", str(timeout)]
+            model = str(payload.get("model") or "").strip()
+            if model:
+                cmd.extend(["--model", model])
+            ok, out = run_cmd(cmd, timeout=max(60, min(7200, timeout) + 120))
+            self._send_json({"ok": ok, "output": out})
             return
 
         self._send_json({"error": "Not found"}, status=404)
