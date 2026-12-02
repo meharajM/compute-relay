@@ -6,6 +6,9 @@ from __future__ import annotations
 import argparse
 import http.server
 import json
+import os
+import re
+import tempfile
 import pathlib
 import platform
 import shutil
@@ -180,7 +183,7 @@ async function connectWorker(target) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ target })
   });
-  alert(d.ok ? ('Connected to ' + target) : ('Error: ' + d.error));
+  alert(d.message || d.error);
   refresh();
 }
 async function runDoctor() {
@@ -375,7 +378,8 @@ async function refresh() {
     document.getElementById('workerInfo').textContent =
       `Beacon: ${s.beacon_running ? 'Broadcasting on LAN (UDP 45454)' : 'Stopped'}\n` +
       `Target: ${s.user}@${s.ip}\n` +
-      `SSH Fingerprint: ${s.fingerprint}`;
+      `SSH Fingerprint: ${s.fingerprint}\n` +
+      `SSH service: ${s.ssh_status}`;
   }
 }
 refresh();
@@ -437,6 +441,7 @@ def gpu_snapshot() -> dict:
 def apply_mode(mode: str) -> None:
     STATE["mode"] = mode
     if mode == "worker":
+        worker_ssh_status(start=True)
         SCANNER.stop()
         BEACON.start()
     else:
@@ -444,35 +449,46 @@ def apply_mode(mode: str) -> None:
         SCANNER.start()
 
 
-def connect_to_worker(target: str) -> tuple[bool, str]:
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    cfg = {}
-    if CONFIG_PATH.exists():
-        try:
-            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            cfg = {}
-    cfg["target"] = target
-    cfg.setdefault("remote_workdir", "~/compute-handoff-work")
-    CONFIG_PATH.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+def worker_ssh_status(start: bool = False) -> str:
+    if platform.system() != "Linux":
+        return "unavailable"
+    ok, _ = run_cmd(["systemctl", "is-active", "--quiet", "ssh"], timeout=5)
+    if not ok and start:
+        run_cmd(["sudo", "-n", "systemctl", "start", "ssh"], timeout=8)
+        ok, _ = run_cmd(["systemctl", "is-active", "--quiet", "ssh"], timeout=5)
+    return "active" if ok else "inactive; run sudo systemctl start ssh or ./setup.sh worker"
 
-    # Ensure Antigravity MCP config has compute_relay
-    if AGY_MCP_PATH.parent.exists():
-        mcp = {}
-        if AGY_MCP_PATH.exists():
-            try:
-                mcp = json.loads(AGY_MCP_PATH.read_text(encoding="utf-8"))
-            except Exception:
-                mcp = {}
-        servers = mcp.setdefault("mcpServers", {})
-        if "compute_relay" not in servers:
-            servers["compute_relay"] = {
-                "command": str(pathlib.Path.home() / ".local" / "bin" / "compute-handoff"),
-                "args": ["mcp"],
-                "disabled": False,
-            }
-            AGY_MCP_PATH.write_text(json.dumps(mcp, indent=2) + "\n", encoding="utf-8")
-    return True, f"Configured target {target}"
+
+def connect_to_worker(target: str) -> tuple[bool, str]:
+    if not re.fullmatch(r"[A-Za-z0-9_.@-]+", target) or target.startswith("-"):
+        return False, "Invalid SSH target."
+    try:
+        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8")) if CONFIG_PATH.exists() else {}
+        if not isinstance(cfg, dict):
+            raise ValueError("config must be an object")
+    except (OSError, ValueError) as error:
+        return False, "Cannot read existing configuration: " + str(error)
+    command = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=7"]
+    if cfg.get("identity_file"):
+        command.extend(["-i", os.path.expanduser(cfg["identity_file"]), "-o", "IdentitiesOnly=yes"])
+    command.extend([target, "true"])
+    ok, output = run_cmd(command, timeout=10)
+    if not ok:
+        return False, "SSH connection failed. Complete host key verification and pairing with ./setup.sh mac " + target + ". " + output
+    cfg["ssh_host"] = target
+    cfg.pop("target", None)
+    cfg.setdefault("remote_workdir", "~/compute-handoff-work")
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix="config.", dir=str(CONFIG_PATH.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(cfg, stream, indent=2)
+            stream.write("\n")
+        os.replace(temporary, CONFIG_PATH)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    return True, "Connected to " + target
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -514,7 +530,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "user": getpass.getuser(),
                 "fingerprint": get_ssh_fingerprint(),
                 "beacon_running": BEACON.is_running(),
-                "configured_target": (cfg.get("target") or cfg.get("ssh_host") or ""),
+                "ssh_status": worker_ssh_status() if STATE["mode"] == "worker" else "",
+                "configured_target": (cfg.get("ssh_host") or cfg.get("target") or ""),
             })
             return
 
@@ -563,7 +580,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": "Missing target"}, status=400)
                 return
             ok, msg = connect_to_worker(target)
-            self._send_json({"ok": ok, "message": msg})
+            self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
             return
 
         if path == "/api/doctor":
@@ -636,7 +653,7 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
         m_msg = _update_json(
             AGY_MCP_PATH,
             "mcpServers",
-            {"command": sys.executable, "args": [handoff_script]},
+            {"command": sys.executable, "args": [handoff_script, "mcp"]},
         )
         return True, f"Antigravity configured ({s_msg}; {m_msg})"
 
@@ -648,8 +665,8 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
         if "[mcp_servers.compute_relay]" not in existing:
             block = (
                 f'\n[mcp_servers.compute_relay]\n'
-                f'command = "{sys.executable}"\n'
-                f'args = ["{handoff_script}"]\n'
+                f'command = {json.dumps(sys.executable)}\n'
+                f'args = [{json.dumps(handoff_script)}, "mcp"]\n'
             )
             codex_cfg.write_text(existing.rstrip() + "\n" + block, encoding="utf-8")
         return True, f"Codex configured ({s_msg}; mcp -> {codex_cfg})"
@@ -659,7 +676,7 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
         m_msg = _update_json(
             home / ".claude.json",
             "mcpServers",
-            {"command": sys.executable, "args": [handoff_script]},
+            {"command": sys.executable, "args": [handoff_script, "mcp"]},
         )
         return True, f"Claude configured ({s_msg}; {m_msg})"
 
@@ -671,7 +688,7 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
         m_msg = _update_json(
             vscode_mcp,
             "servers",
-            {"type": "stdio", "command": sys.executable, "args": [handoff_script]},
+            {"type": "stdio", "command": sys.executable, "args": [handoff_script, "mcp"]},
         )
         return True, f"VS Code Copilot configured ({m_msg})"
 
@@ -680,7 +697,7 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
         m_msg = _update_json(
             home / ".config" / "opencode" / "opencode.json",
             "mcp",
-            {"type": "local", "command": [sys.executable, handoff_script], "enabled": True},
+            {"type": "local", "command": [sys.executable, handoff_script, "mcp"], "enabled": True},
         )
         return True, f"OpenCode configured ({s_msg}; {m_msg})"
 
