@@ -8,6 +8,7 @@
     "email": "meharaj137@gmail.com"
   },
   "main": "main.js",
+  "desktopName": "com.meharaj.compute-relay",
   "scripts": {
     "start": "electron .",
     "stage:runtime:mac": "COMPUTE_RELAY_TARGET=mac bash ../scripts/stage-python-runtime.sh",
@@ -71,10 +72,12 @@
     ],
     "mac": {
       "category": "public.app-category.developer-tools",
+      "icon": "build/icon.svg",
       "target": ["dmg", "zip"]
     },
     "linux": {
       "category": "Development",
+      "icon": "build/icon.svg",
       "target": ["deb"],
       "extraResources": [
         {
