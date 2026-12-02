@@ -2,6 +2,10 @@
   "name": "compute-relay-desktop",
   "version": "0.1.0",
   "description": "Compute Relay Host & Worker Desktop App",
+  "author": {
+    "name": "Meharaj",
+    "email": "meharaj137@gmail.com"
+  },
   "main": "main.js",
   "scripts": {
     "start": "electron .",
