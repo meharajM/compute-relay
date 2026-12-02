@@ -12,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 import urllib.parse
 import webbrowser
 
@@ -28,6 +29,7 @@ STATE = {
 }
 BEACON = WorkerBeacon()
 SCANNER = HostScanner()
+GPU_CACHE: dict = {"at": 0.0, "body": None}
 
 HTML = """<!doctype html>
 <html lang="en">
@@ -111,6 +113,10 @@ HTML = """<!doctype html>
         <h2>Active Worker Processes</h2>
         <div id="procOut" class="muted">Loading...</div>
       </div>
+    </div>
+    <div class="card">
+      <h2>Worker GPUs</h2>
+      <div id="gpuOut" class="muted">Loading...</div>
     </div>
     <div class="card">
       <h2>AI Agent Integrations</h2>
@@ -259,6 +265,65 @@ function renderProcesses(targetId, data) {
     </div>`;
   }).join('');
 }
+function gib(mib) { return (Number(mib || 0) / 1024).toFixed(1) + ' GiB'; }
+let gpuLoading = false;
+async function refreshGpu() {
+  if (gpuLoading) return;
+  gpuLoading = true;
+  const el = document.getElementById('gpuOut');
+  try {
+    let d;
+    try { d = await api('/api/gpu'); } catch (_) { d = { ok: false, output: 'GPU probe failed' }; }
+    const raw = String(d.output || '');
+    let data = null;
+    try { data = JSON.parse(raw); } catch (_) {
+      const a = raw.indexOf('{'), b = raw.lastIndexOf('}');
+      if (a >= 0 && b > a) { try { data = JSON.parse(raw.slice(a, b + 1)); } catch (_) {} }
+    }
+    if (!d.ok || !data || !data.ok) {
+      const msg = String((data && data.error) || d.error || raw || 'GPU data unavailable');
+      el.innerHTML = `<div class="muted">${esc(msg.length > 300 ? msg.slice(0, 300) + '…' : msg)}</div>`;
+      return;
+    }
+    const devices = Array.isArray(data.devices) ? data.devices : [];
+    const models = (data.ollama && Array.isArray(data.ollama.models)) ? data.ollama.models : [];
+    const anyVram = models.some(m => Number(m.vram_mib || 0) > 0);
+    const rows = devices.map(dev => {
+      const mem = dev.memory_total_mib == null
+        ? 'Unified memory'
+        : dev.memory_used_mib == null
+          ? `${gib(dev.memory_total_mib)} total`
+          : `${gib(dev.memory_used_mib)} / ${gib(dev.memory_total_mib)}`;
+      const rawUtil = Number(dev.utilization_percent);
+      const util = dev.utilization_percent == null || !Number.isFinite(rawUtil) ? null : Math.max(0, Math.min(100, rawUtil));
+      const bar = util == null ? '' :
+        `<div style="height:6px;background:#090c10;border:1px solid var(--border);border-radius:3px;overflow:hidden;margin-top:4px;"><div style="height:100%;width:${util}%;background:var(--accent);"></div></div>`;
+      const badges = `<span class="pill">${esc(dev.vendor || 'gpu')}</span>` +
+        (dev.type ? ` <span class="pill">${esc(dev.type)}</span>` : '') +
+        (anyVram && dev.memory_total_mib != null ? ' <span class="pill ok">Ollama</span>' : '');
+      return `<div class="proc-item">
+        <div class="proc-top">
+          <div><strong>${esc(dev.name || 'GPU')}</strong> ${badges}</div>
+          <span class="pill ${util == null ? '' : 'ok'}">${util == null ? 'n/a' : util + '%'}</span>
+        </div>
+        <div class="proc-cmd">${esc(mem)}</div>${bar}
+      </div>`;
+    }).join('');
+    const ollama = data.ollama && data.ollama.reachable === false
+      ? '<div class="muted" style="margin-top:8px;">Ollama unreachable on worker</div>'
+      : models.length
+        ? `<div class="muted" style="margin-top:8px;">Ollama loaded: ${models.map(m => `${esc(m.name)} (${esc(m.vram_mib ?? 0)} MiB VRAM)`).join(', ')}</div>`
+        : '';
+    const note = Array.isArray(data.notes) && data.notes.length
+      ? `<div class="muted" style="margin-top:8px;">${esc(data.notes[data.notes.length - 1])}</div>`
+      : '';
+    el.innerHTML = (devices.length ? rows : '<div class="muted">No GPUs reported by the worker.</div>') + ollama + note;
+  } catch (e) {
+    el.innerHTML = '<div class="muted">GPU data unavailable.</div>';
+  } finally {
+    gpuLoading = false;
+  }
+}
 async function refresh() {
   const s = await api('/api/state');
   document.getElementById('meta').textContent = `${s.hostname} • ${s.os} • IP ${s.ip}`;
@@ -304,6 +369,7 @@ async function refresh() {
         </div>
       `).join('');
     }
+    refreshGpu();
     if (connected) loadModels(false);
   } else {
     document.getElementById('workerInfo').textContent =
@@ -356,6 +422,16 @@ def process_snapshot() -> dict:
     if ok and platform.system() == "Darwin" and STATE["mode"] == "worker":
         procs = sorted(procs, key=lambda p: float(p.get("cpu", "0") or 0), reverse=True)[:15]
     return {"ok": ok, "processes": procs, "output": out}
+
+
+def gpu_snapshot() -> dict:
+    # The CLI is normally fast, but a 5s cache keeps a hung probe off the 3s poll.
+    if GPU_CACHE["body"] is not None and time.time() - GPU_CACHE["at"] < 5:
+        return GPU_CACHE["body"]
+    ok, out = run_cmd([sys.executable, str(ROOT / "compute_handoff.py"), "gpu"], timeout=8)
+    body = {"ok": ok, "output": out}
+    GPU_CACHE.update(at=time.time(), body=body)
+    return body
 
 
 def apply_mode(mode: str) -> None:
@@ -453,6 +529,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/processes":
             self._send_json(process_snapshot())
+            return
+
+        if path == "/api/gpu":
+            self._send_json(gpu_snapshot())
             return
 
         if path == "/api/local-models":

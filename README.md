@@ -176,6 +176,8 @@ You can also run the built-in web app on both machines to discover workers on th
    ```
    Open `http://127.0.0.1:8766` (it opens automatically), select the discovered worker under **Discovered Workers on LAN**, and click **Connect & Setup** to save the target and register the MCP server.
 
+   The host view also includes a **Worker GPUs** card, refreshed with the same 3-second poll as the status and process cards. For each worker GPU it shows the device name, vendor/type badge, memory used and total, and current utilization. Unified-memory devices show "Unified memory" instead of a used/total figure, and utilization shows `n/a` when the worker cannot read it. When Ollama has a model loaded into GPU memory, the card marks the device and lists the loaded model names with their VRAM. The newest worker note appears in muted text below the devices.
+
 ## Remote workspace and file limits
 
 - Relative file paths and command working directories start at `remote_workdir`, which defaults to `~/compute-handoff-work`.

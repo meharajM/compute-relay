@@ -8,6 +8,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -24,6 +25,9 @@ from urllib.parse import urlsplit
 
 MAX_OUTPUT_BYTES = 1024 * 1024
 OLLAMA_URL = "http://127.0.0.1:11434"
+DRM_ROOT = "/sys/class/drm"
+PCI_VENDOR_NAMES = {"8086": "intel", "1002": "amd", "10de": "nvidia", "1af4": "virtio"}
+PCI_VENDOR_PREFIXES = {"8086": "Intel", "1002": "AMD", "10de": "NVIDIA"}
 AGENT_DEFAULT_MODEL = "qwen2.5-coder:3b"
 AGENT_DEFAULT_STEPS = 12
 AGENT_MAX_STEPS = 40
@@ -785,6 +789,126 @@ def ollama_models():
     return {"ok": True, "models": models}
 
 
+def bytes_to_mib(value):
+    return None if value is None else round(value / 1048576)
+
+
+def parse_lspci(output):
+    """Map a PCI slot to human vendor/device names from `lspci -mm -nn` output."""
+    names = {}
+    for line in (output or "").splitlines():
+        try:
+            fields = shlex.split(line)
+        except ValueError:
+            continue
+        if len(fields) < 4:
+            continue
+        names[fields[0]] = {
+            "vendor": re.sub(r"\s*\[[0-9a-fA-F]{4}\]$", "", fields[2]).strip(),
+            "device": re.sub(r"\s*\[[0-9a-fA-F]{4}\]$", "", fields[3]).strip(),
+        }
+    return names
+
+
+def gpu_name(vendor_id, device_name):
+    name = (device_name or "").strip()
+    prefix = PCI_VENDOR_PREFIXES.get((vendor_id or "").lower())
+    if not name:
+        return prefix or "unknown GPU"
+    if prefix and not name.lower().startswith(prefix.lower()):
+        return prefix + " " + name
+    return name
+
+
+def sysfs_text(path):
+    try:
+        return pathlib.Path(path).read_text(encoding="ascii", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def sysfs_int(path):
+    try:
+        return int(sysfs_text(path))
+    except ValueError:
+        return None
+
+
+def collect_gpu_devices(drm_root, pci_names):
+    devices = []
+    for entry in sorted(pathlib.Path(drm_root).glob("card*/device")):
+        # card1-eDP-1/device is a connector, not a GPU.
+        if not re.fullmatch(r"card\d+", entry.parent.name):
+            continue
+        uevent = {}
+        for line in sysfs_text(entry / "uevent").splitlines():
+            key, _, value = line.partition("=")
+            uevent[key] = value
+        vendor_id, _, device_id = uevent.get("PCI_ID", "").partition(":")
+        vendor_id = (vendor_id or sysfs_text(entry / "vendor").removeprefix("0x")).lower()
+        device_id = (device_id or sysfs_text(entry / "device").removeprefix("0x")).lower()
+        slot = uevent.get("PCI_SLOT_NAME", "")
+        human = pci_names.get(slot.split(":", 1)[-1] if ":" in slot else slot) or {}
+        vram_total = sysfs_int(entry / "mem_info_vram_total")
+        vram_used = sysfs_int(entry / "mem_info_vram_used")
+        unified = vram_total is None
+        devices.append({
+            "name": gpu_name(vendor_id, human.get("device") or f"{vendor_id}:{device_id}"),
+            "vendor": PCI_VENDOR_NAMES.get(vendor_id, vendor_id or "unknown"),
+            "type": "integrated" if unified else "discrete",
+            "memory_total_mib": bytes_to_mib(vram_total),
+            "memory_used_mib": bytes_to_mib(vram_used),
+            "utilization_percent": sysfs_int(entry / "gpu_busy_percent"),
+            "unified": unified,
+        })
+    return devices
+
+
+def ollama_ps():
+    try:
+        with urllib.request.urlopen(OLLAMA_URL + "/api/ps", timeout=0.5) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return {"reachable": False, "models": []}
+    models = []
+    for item in data.get("models", []):
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            continue
+        models.append({
+            "name": item["name"],
+            "size_mib": bytes_to_mib(item.get("size") if isinstance(item.get("size"), int) else None),
+            "vram_mib": bytes_to_mib(item.get("size_vram") if isinstance(item.get("size_vram"), int) else None),
+        })
+    return {"reachable": True, "models": models}
+
+
+def build_gpu_status(drm_root, pci_output, ollama):
+    devices = collect_gpu_devices(drm_root, parse_lspci(pci_output))
+    notes = []
+    if not devices:
+        notes.append("No DRM GPU devices found under " + str(drm_root) + ".")
+    for device in devices:
+        if device["unified"]:
+            notes.append(device["name"] + " uses shared system memory (unified); no dedicated VRAM total is reported.")
+        if device["utilization_percent"] is None:
+            notes.append(device["name"] + " does not report GPU utilization.")
+    if ollama.get("reachable"):
+        if devices:
+            notes.append("Ollama selects one GPU per model, or CPU; it does not combine devices.")
+    else:
+        notes.append("Ollama is not reachable at " + OLLAMA_URL + ".")
+    return {"ok": True, "devices": devices, "ollama": ollama, "notes": notes}
+
+
+def gpu_status():
+    try:
+        result = subprocess.run(["lspci", "-mm", "-nn"], capture_output=True, text=True, timeout=1, check=False)
+        pci_output = result.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        pci_output = ""
+    return build_gpu_status(DRM_ROOT, pci_output, ollama_ps())
+
+
 def ollama_chat(model, messages, deadline, cancelled):
     payload = {
         "model": model,
@@ -1057,6 +1181,8 @@ def main():
     op = request["op"]
     if op == "cancel":
         result = cancel_job(request.get("job_token"))
+    elif op == "gpu_status":
+        result = gpu_status()
     else:
         snapshot = sample(workspace)
         if op == "status":

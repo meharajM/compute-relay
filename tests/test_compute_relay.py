@@ -9,7 +9,7 @@ import tempfile
 import threading
 import unittest
 import uuid
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -363,6 +363,88 @@ class ComputeRelayTests(unittest.TestCase):
                 )
         self.assertIn("Refused", detail)
         run.assert_not_called()
+
+    def test_gpu_status_parses_sysfs_devices_and_ollama_occupancy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "drm"
+            amd = root / "card0" / "device"
+            intel = root / "card1" / "device"
+            connector = root / "card1-eDP-1" / "device"
+            for path in (amd, intel, connector):
+                path.mkdir(parents=True)
+            (amd / "uevent").write_text(
+                "DRIVER=amdgpu\nPCI_ID=1002:6660\nPCI_SLOT_NAME=0000:01:00.0\n", encoding="utf-8")
+            (amd / "mem_info_vram_total").write_text("2147483648\n", encoding="utf-8")
+            (amd / "mem_info_vram_used").write_text("2097152\n", encoding="utf-8")
+            (intel / "uevent").write_text(
+                "DRIVER=i915\nPCI_ID=8086:5916\nPCI_SLOT_NAME=0000:00:02.0\n", encoding="utf-8")
+            (connector / "uevent").write_text("PCI_ID=8086:5916\n", encoding="utf-8")
+            pci_output = (
+                '00:02.0 "VGA compatible controller [0300]" "Intel Corporation [8086]" "HD Graphics 620 [5916]" -r02\n'
+                '01:00.0 "Display controller [0380]" "Advanced Micro Devices, Inc. [AMD/ATI] [1002]" '
+                '"Sun XT [Radeon HD 8670A/8670M/8690M / R5 M330 / M430 / Radeon 520 Mobile] [6660]" -r83\n'
+            )
+            ollama = {"reachable": True, "models": [
+                {"name": "qwen2.5-coder:3b", "size_mib": 2069, "vram_mib": 0},
+            ]}
+            result = worker.build_gpu_status(str(root), pci_output, ollama)
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(result["devices"]), 2)
+        amd_device, intel_device = result["devices"]
+        self.assertEqual(amd_device["vendor"], "amd")
+        self.assertEqual(amd_device["type"], "discrete")
+        self.assertFalse(amd_device["unified"])
+        self.assertTrue(amd_device["name"].startswith("AMD "))
+        self.assertEqual(amd_device["memory_total_mib"], 2048)
+        self.assertEqual(amd_device["memory_used_mib"], 2)
+        self.assertIsNone(amd_device["utilization_percent"])
+        self.assertEqual(intel_device["vendor"], "intel")
+        self.assertEqual(intel_device["type"], "integrated")
+        self.assertTrue(intel_device["unified"])
+        self.assertIsNone(intel_device["memory_total_mib"])
+        self.assertEqual(result["ollama"], ollama)
+        self.assertTrue(any("unified" in note for note in result["notes"]))
+
+    def test_parse_lspci_strips_ids_and_gpu_name_falls_back(self):
+        names = worker.parse_lspci(
+            '01:00.0 "Display controller [0380]" "Advanced Micro Devices, Inc. [AMD/ATI] [1002]" '
+            '"Sun XT [Radeon R5 M330] [6660]" -r83\n'
+        )
+        self.assertEqual(names["01:00.0"]["device"], "Sun XT [Radeon R5 M330]")
+        self.assertEqual(worker.gpu_name("1002", "Sun XT [Radeon R5 M330]"), "AMD Sun XT [Radeon R5 M330]")
+        self.assertEqual(worker.gpu_name("8086", "Intel HD Graphics 620"), "Intel HD Graphics 620")
+        self.assertEqual(worker.gpu_name("1234", ""), "unknown GPU")
+
+    def test_gpu_status_handles_missing_sysfs_and_unreachable_ollama(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = worker.build_gpu_status(directory, "", {"reachable": False, "models": []})
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["devices"], [])
+        self.assertFalse(result["ollama"]["reachable"])
+        self.assertTrue(any("not reachable" in note for note in result["notes"]))
+
+    def test_worker_gpu_status_op_returns_json(self):
+        result = subprocess.run(
+            [sys.executable, str(Path(compute_handoff.__file__).resolve().with_name("compute_relay_worker.py"))],
+            input=json.dumps({"workspace": ".", "op": "gpu_status"}),
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertTrue(payload["ok"], payload)
+        self.assertIsInstance(payload["devices"], list)
+        self.assertIn("reachable", payload["ollama"])
+
+    def test_gpu_cli_prints_worker_json_and_fails_nonzero(self):
+        config = compute_handoff.default_config()
+        payload = {"ok": True, "devices": [], "ollama": {"reachable": False, "models": []}, "notes": []}
+        output = io.StringIO()
+        with patch.object(compute_handoff, "request_worker", return_value=payload) as request, redirect_stdout(output):
+            self.assertEqual(compute_handoff.cmd_gpu(config), 0)
+        self.assertEqual(request.call_args.args[1], {"op": "gpu_status"})
+        self.assertEqual(json.loads(output.getvalue()), payload)
+        with patch.object(compute_handoff, "request_worker", return_value={"ok": False, "error": "no lspci"}), redirect_stderr(io.StringIO()):
+            self.assertEqual(compute_handoff.cmd_gpu(config), 1)
 
     def test_local_agent_mcp_tool_targets_worker_ollama(self):
         config = compute_handoff.default_config()

@@ -821,6 +821,15 @@ def cmd_models(config: dict[str, Any]) -> int:
     return 0
 
 
+def cmd_gpu(config: dict[str, Any]) -> int:
+    response = request_worker(config, {"op": "gpu_status"})
+    if not response.get("ok"):
+        print(response.get("error", "Could not read worker GPU status."), file=sys.stderr)
+        return 1
+    print(json.dumps(response, ensure_ascii=False))
+    return 0
+
+
 def cmd_local_agent(config: dict[str, Any], project_path: str, task_name: str, prompt: str,
                      model: str | None, max_steps: int, timeout: int) -> int:
     if not 1 <= max_steps <= 40:
@@ -984,6 +993,7 @@ def main() -> int:
     project.add_argument("--branch", help="optional branch to clone or verify")
     project.add_argument("--path", help="optional project directory under the remote workspace")
     sub.add_parser("models", help="list Ollama models installed on the Linux worker")
+    sub.add_parser("gpu", help="print GPU devices and Ollama model placement as JSON")
     agent = sub.add_parser("local-agent", help="run one task with the worker's own local Ollama model in a fresh worktree")
     agent.add_argument("project_path", help="root of a Git checkout inside the remote workspace")
     agent.add_argument("task_name", help="short name for the delegated task")
@@ -1042,6 +1052,8 @@ def main() -> int:
         return cmd_worktree(config, args.project_path, args.task_name, args.base_commit)
     if args.command == "models":
         return cmd_models(config)
+    if args.command == "gpu":
+        return cmd_gpu(config)
     if args.command == "local-agent":
         return cmd_local_agent(config, args.project_path, args.task_name, args.prompt,
                                args.model, args.max_steps, args.timeout_seconds)
