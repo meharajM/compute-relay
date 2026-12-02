@@ -4,24 +4,26 @@
 
 **Product decisions** — macOS + Linux first; either role on either OS; automatic background Worker; system OpenSSH with existing keys/settings preserved; LAN/existing VPN; restrained warm-light UI; guided setup then device dashboard; WCAG AA, keyboard/screen-reader access, reduced motion.
 
-**Branch** `codex/no-terminal-desktop` · **Plan** [Implementation and acceptance plan](plans/no-terminal-desktop-setup.md) · **Last updated** 2026-12-03
+**Branch** `codex/no-terminal-desktop` · **Code SHA** `80ebca58a614a0b1553990a1e9e9589c741f432c` · **Plan** [Implementation and acceptance plan](plans/no-terminal-desktop-setup.md) · **Last updated** 2026-12-03
 
 ## Completed
 
 - **Base pushed** `f27bb3b501959529930f3a2f85cfc40640a9bc66`. Added desktop role controls, authenticated local management, Worker service setup, LAN discovery and fingerprint-checked OpenSSH pairing.
 - **Base Linux package built and checked** on Linux Mint 22.2 x86_64 through Compute Relay: `npm run build:linux` succeeded, 82 tests passed with one macOS-only skip, extracted runtime/import checks passed. DEB SHA-256: `6146c39e6e4dd55211269812405f61b544b33baf3a0ba08703ced10e48f817c9`. This is the base SHA only, not the current revision.
+- **Intermediate Linux package** built from `127245babedc6e0382578922ac24cae733181b3c`; package extraction/runtime checks passed. Linux suite reported one failure because a test fixture created writable parent directories; the fixture is fixed in the current code SHA. Intermediate DEB SHA-256: `cd3019f37120b39f9609ead06676138c193ab9d329e2041af9528a6d7490c698`.
 - **Current local revision** — Fixes bodyless Start/Stop requests; secures password pairing through a private one-shot Unix socket; preserves unrelated SSH key lines and rolls back only keys inserted by the current pairing attempt; gates Worker requests on the active service identity; blocks new work and cancels recorded Relay jobs during Stop; gates Host MCP work on saved Host state and verifies MCP initialization/tool listing before integration; reloads existing Linux Worker service on Start; updates app colors to the warm-light design tokens.
+- **Current source pushed** as `80ebca58a614a0b1553990a1e9e9589c741f432c`; also corrects the pairing help text and Linux test fixture permissions.
 - **Local verification** — `python3 -m unittest discover -s tests -v`: 90 tests passed, 7 skipped for platform/runtime requirements. Python compileall, `git diff --check`, Electron main/preload syntax, and embedded UI JavaScript syntax passed.
 
 ## In progress
 
-- Commit and push the tested working tree on `codex/no-terminal-desktop`; then build and run the Linux-specific suite on Compute Relay at that exact SHA.
+- Build the DEB and rerun the complete Linux suite on Compute Relay at exact code SHA `80ebca58a614a0b1553990a1e9e9589c741f432c`.
 
 ## Acceptance work remaining
 
 | Area | Status |
 |---|---|
-| Linux DEB build at current SHA and Linux-only process cancellation test | Pending push/build |
+| Linux DEB build at current code SHA and Linux-only process cancellation test | Building on Compute Relay |
 | Packaged app Start/Stop, role switching, and status display | Implemented; desktop interaction check pending |
 | Fresh-account password pairing, retries, rollback, and existing-key preservation | Unit checked; cross-machine check pending |
 | Host MCP startup/list and live operation against paired Worker | Protocol checked locally; paired live operation pending |
@@ -34,5 +36,6 @@
 ## Risks and constraints
 
 - A DEB build and unit suite do not verify a real graphical authorization prompt, systemd behavior after reboot, or cross-machine pairing.
+- If macOS Remote Login is off, Relay opens System Settings for the user to enable it; the setup does not ask for terminal commands.
 - First pairing still needs account authentication accepted by the Worker’s existing SSH configuration. The app does not change unrelated SSH policy or keys.
 - Current platform-dependent test skips must be covered on Linux/macOS before release.
