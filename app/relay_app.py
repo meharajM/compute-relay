@@ -69,6 +69,13 @@ HTML = """<!doctype html>
     display: flex; justify-content: space-between; align-items: center; gap: 10px;
     padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: #090c10; margin-bottom: 8px;
   }
+  .proc-item { padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: #090c10; margin-bottom: 8px; }
+  .proc-top { display: flex; justify-content: space-between; gap: 10px; align-items: flex-start; }
+  .proc-cmd { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-word; margin-top: 6px; color: #c9d1d9; }
+  .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); white-space: nowrap; }
+  .pill.ok { color: var(--ok); border-color: #238636; }
+  .pill.warn { color: #d29922; border-color: #9e6a03; }
+  .pill.err { color: var(--err); border-color: #da3633; }
 </style>
 </head>
 <body>
@@ -96,7 +103,7 @@ HTML = """<!doctype html>
       </div>
       <div class="card">
         <h2>Active Worker Processes</h2>
-        <pre id="procOut">Loading...</pre>
+        <div id="procOut" class="muted">Loading...</div>
       </div>
     </div>
     <div class="card">
@@ -162,6 +169,34 @@ async function integrateAgent(agent) {
   });
   el.textContent = d.ok ? d.message : ('Error: ' + (d.error || d.message || 'Failed'));
 }
+function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function procStatus(p) {
+  const st = String(p.stat || '').toUpperCase();
+  const cpu = Number(p.cpu || 0);
+  if (st.includes('Z')) return {label:'zombie', cls:'err'};
+  if (st.includes('T')) return {label:'stopped', cls:'warn'};
+  if (st.includes('D')) return {label:'io-wait', cls:'warn'};
+  if (st.includes('S') || st.includes('I')) return {label: cpu > 20 ? 'busy' : 'sleeping', cls: cpu > 20 ? 'warn' : 'ok'};
+  if (st.includes('R')) return {label: cpu > 80 ? 'hot' : 'running', cls: cpu > 80 ? 'warn' : 'ok'};
+  return {label: st || 'unknown', cls:'warn'};
+}
+function renderProcesses(targetId, data) {
+  const el = document.getElementById(targetId);
+  if (!data.ok) { el.innerHTML = `<div class="muted">${esc(data.error || 'Unable to load processes')}</div>`; return; }
+  const procs = data.processes || [];
+  if (!procs.length) { el.innerHTML = '<div class="muted">No active processes reported.</div>'; return; }
+  el.innerHTML = procs.map(p => {
+    const s = procStatus(p);
+    const cmd = p.args || p.command || '';
+    return `<div class="proc-item">
+      <div class="proc-top">
+        <div><strong>PID ${esc(p.pid)}</strong> <span class="muted">CPU ${esc(p.cpu)}% • MEM ${esc(p.mem)}% • ${esc(p.etime)} • ${esc(p.stat)}</span></div>
+        <span class="pill ${s.cls}">${s.label}</span>
+      </div>
+      <div class="proc-cmd">${esc(cmd)}</div>
+    </div>`;
+  }).join('');
+}
 async function refresh() {
   const s = await api('/api/state');
   document.getElementById('meta').textContent = `${s.hostname} • ${s.os} • IP ${s.ip}`;
@@ -179,17 +214,16 @@ async function refresh() {
       el.innerHTML = w.workers.map(x => `
         <div class="worker-item">
           <div>
-            <strong>${x.hostname}</strong> <span class="muted">(${x.target})</span><br/>
-            <span class="muted">SSH Fingerprint: ${x.fingerprint}</span>
+            <strong>${esc(x.hostname)}</strong> <span class="muted">(${esc(x.target)})</span><br/>
+            <span class="muted">SSH Fingerprint: ${esc(x.fingerprint)}</span>
           </div>
-          <button class="primary" onclick="connectWorker('${x.target}')">Connect &amp; Setup</button>
+          <button class="primary" onclick="connectWorker('${esc(x.target)}')">Connect &amp; Setup</button>
         </div>
       `).join('');
     }
-    const st = await api('/api/status');
+    const [st, pr] = await Promise.all([api('/api/status'), api('/api/processes')]);
     document.getElementById('hostStatus').textContent = st.output || 'Not connected';
-    const pr = await api('/api/processes');
-    document.getElementById('procOut').textContent = pr.output || 'No active processes';
+    renderProcesses('procOut', pr);
   } else {
     document.getElementById('workerInfo').textContent =
       `Beacon: ${s.beacon_running ? 'Broadcasting on LAN (UDP 45454)' : 'Stopped'}\n` +
@@ -212,6 +246,35 @@ def run_cmd(cmd: list[str], timeout: int = 15) -> tuple[bool, str]:
         return proc.returncode == 0, out.strip() or f"(exit {proc.returncode})"
     except Exception as exc:
         return False, str(exc)
+
+
+def parse_process_lines(text: str) -> list[dict[str, str]]:
+    processes = []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or line.lower().startswith("pid "):
+            continue
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            continue
+        pid, cpu, mem, etime, stat, args = parts
+        processes.append({"pid": pid, "cpu": cpu, "mem": mem, "etime": etime, "stat": stat, "args": args})
+    return processes
+
+
+def process_snapshot() -> dict:
+    if STATE["mode"] == "host":
+        cmd = [sys.executable, str(ROOT / "compute_handoff.py"), "exec",
+               "ps -eo pid=,pcpu=,pmem=,etime=,stat=,args= --sort=-pcpu | head -n 15"]
+    elif platform.system() == "Darwin":
+        cmd = ["ps", "-axo", "pid=,pcpu=,pmem=,etime=,stat=,args="]
+    else:
+        cmd = ["bash", "-lc", "ps -eo pid=,pcpu=,pmem=,etime=,stat=,args= --sort=-pcpu | head -n 15"]
+    ok, out = run_cmd(cmd, timeout=12)
+    procs = parse_process_lines(out) if ok else []
+    if ok and platform.system() == "Darwin" and STATE["mode"] == "worker":
+        procs = sorted(procs, key=lambda p: float(p.get("cpu", "0") or 0), reverse=True)[:15]
+    return {"ok": ok, "processes": procs, "output": out}
 
 
 def apply_mode(mode: str) -> None:
@@ -301,9 +364,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/processes":
-            ps_cmd = "ps -eo pid,pcpu,pmem,etime,args --sort=-pcpu | head -n 15"
-            ok, out = run_cmd([sys.executable, str(ROOT / "compute_handoff.py"), "exec", ps_cmd], timeout=10)
-            self._send_json({"ok": ok, "output": out})
+            self._send_json(process_snapshot())
             return
 
         self._send_json({"error": "Not found"}, status=404)

@@ -49,6 +49,11 @@ HTML = """<!doctype html>
     background: #090c10; border: 1px solid var(--border); border-radius: 6px;
     padding: 10px; overflow-x: auto; font-size: 12px; margin: 0; white-space: pre-wrap; word-break: break-word;
   }
+  .proc-item { padding: 10px; border: 1px solid var(--border); border-radius: 6px; background: #090c10; margin-bottom: 8px; }
+  .proc-top { display:flex; justify-content:space-between; gap:10px; align-items:flex-start; }
+  .proc-cmd { font:12px ui-monospace,monospace; white-space:pre-wrap; word-break:break-word; margin-top:6px; color:#c9d1d9; }
+  .pill { font-size:11px; padding:2px 8px; border-radius:999px; border:1px solid var(--border); white-space:nowrap; }
+  .pill.ok{color:var(--ok);border-color:#238636;} .pill.warn{color:var(--warn);border-color:#9e6a03;} .pill.err{color:var(--err);border-color:#da3633;}
   label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
   input, textarea {
     width: 100%; background: #090c10; color: var(--text); border: 1px solid var(--border);
@@ -95,7 +100,7 @@ HTML = """<!doctype html>
 
   <div class="card" style="margin-top:14px;">
     <h2>Active Worker Processes</h2>
-    <pre id="procOut">Loading...</pre>
+    <div id="procOut" class="muted">Loading...</div>
   </div>
 
   <div class="card" style="margin-top:14px;" id="configCard">
@@ -142,9 +147,23 @@ async function saveConfig() {
   });
   msg.textContent = d.ok ? 'Saved!' : ('Error: ' + d.error);
 }
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function procStatus(p){
+  const st=String(p.stat||'').toUpperCase(), cpu=Number(p.cpu||0);
+  if(st.includes('Z')) return {label:'zombie',cls:'err'};
+  if(st.includes('T')) return {label:'stopped',cls:'warn'};
+  if(st.includes('D')) return {label:'io-wait',cls:'warn'};
+  if(st.includes('S')||st.includes('I')) return {label:cpu>20?'busy':'sleeping',cls:cpu>20?'warn':'ok'};
+  if(st.includes('R')) return {label:cpu>80?'hot':'running',cls:cpu>80?'warn':'ok'};
+  return {label:st||'unknown',cls:'warn'};
+}
 async function refreshProcesses() {
   const d = await api('/api/processes');
-  document.getElementById('procOut').textContent = d.output || d.error || 'No active processes';
+  const el = document.getElementById('procOut');
+  if(!d.ok){ el.innerHTML = `<div class="muted">${esc(d.error||'Unable to load processes')}</div>`; return; }
+  const procs = d.processes || [];
+  if(!procs.length){ el.innerHTML = '<div class="muted">No active processes reported.</div>'; return; }
+  el.innerHTML = procs.map(p=>{ const s=procStatus(p); return `<div class="proc-item"><div class="proc-top"><div><strong>PID ${esc(p.pid)}</strong> <span class="muted">CPU ${esc(p.cpu)}% • MEM ${esc(p.mem)}% • ${esc(p.etime)} • ${esc(p.stat)}</span></div><span class="pill ${s.cls}">${s.label}</span></div><div class="proc-cmd">${esc(p.args||p.command||'')}</div></div>`; }).join('');
 }
 function refreshAll() { refreshStatus(); refreshProcesses(); loadConfig(); }
 refreshAll();
@@ -162,6 +181,30 @@ def run_cmd(cmd: list[str], timeout: int = 15) -> tuple[bool, str]:
         return proc.returncode == 0, out.strip() or f"(exit {proc.returncode})"
     except Exception as exc:
         return False, str(exc)
+
+
+def parse_process_lines(text: str) -> list[dict[str, str]]:
+    processes = []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or line.lower().startswith("pid "):
+            continue
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            continue
+        pid, cpu, mem, etime, stat, args = parts
+        processes.append({"pid": pid, "cpu": cpu, "mem": mem, "etime": etime, "stat": stat, "args": args})
+    return processes
+
+
+def process_snapshot() -> dict:
+    ps_cmd = "ps -eo pid=,pcpu=,pmem=,etime=,stat=,args= --sort=-pcpu | head -n 20"
+    if IS_MAC:
+        ok, out = run_cmd([sys.executable, str(ROOT / "compute_handoff.py"), "exec", ps_cmd], timeout=12)
+    else:
+        ok, out = run_cmd(["bash", "-lc", ps_cmd], timeout=12)
+    procs = parse_process_lines(out) if ok else []
+    return {"ok": ok, "processes": procs, "output": out}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -204,12 +247,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/processes":
-            ps_cmd = "ps -eo pid,pcpu,pmem,etime,args --sort=-pcpu | head -n 20"
-            if IS_MAC:
-                ok, out = run_cmd([sys.executable, str(ROOT / "compute_handoff.py"), "exec", ps_cmd], timeout=12)
-            else:
-                ok, out = run_cmd(["bash", "-lc", ps_cmd], timeout=12)
-            self._send_json({"ok": ok, "output": out})
+            self._send_json(process_snapshot())
             return
 
         if parsed.path == "/api/config":
@@ -231,12 +269,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/processes":
-            ps_cmd = "ps -eo pid,pcpu,pmem,etime,args --sort=-pcpu | head -n 20"
-            if IS_MAC:
-                ok, out = run_cmd([sys.executable, str(ROOT / "compute_handoff.py"), "exec", ps_cmd], timeout=12)
-            else:
-                ok, out = run_cmd(["bash", "-lc", ps_cmd], timeout=12)
-            self._send_json({"ok": ok, "output": out})
+            self._send_json(process_snapshot())
             return
 
         if parsed.path == "/api/config":
