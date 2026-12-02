@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -28,6 +29,7 @@ DESKTOP_ACCESSIBILITY = (Path(__file__).resolve().parent / "desktop" / "accessib
 def default_config() -> dict[str, Any]:
     return {
         "ssh_host": "dell",
+        "ssh_port": 22,
         "remote_workdir": "~/compute-handoff-work",
         "limits": {
             "min_available_mib": 1536,
@@ -58,11 +60,18 @@ def load_config(path: Path) -> dict[str, Any]:
     workdir = data.get("remote_workdir")
     if not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9_.@-]+", host) or host.startswith("-"):
         raise SystemExit("ssh_host must be a simple OpenSSH config alias or user@host")
+    ssh_port = data.get("ssh_port", 22)
+    if isinstance(ssh_port, bool) or not isinstance(ssh_port, int) or not 1 <= ssh_port <= 65535:
+        raise SystemExit("ssh_port must be an integer from 1 to 65535")
+    data["ssh_port"] = ssh_port
     if not isinstance(workdir, str) or not re.fullmatch(r"(?:/[A-Za-z0-9_./-]+|~/[A-Za-z0-9_./-]+)", workdir) or ".." in Path(workdir.replace("~", "/home/placeholder", 1)).parts:
         raise SystemExit("remote_workdir must be an absolute Linux path (no spaces or '..')")
     identity_file = data.get("identity_file")
     if identity_file is not None and (not isinstance(identity_file, str) or "\x00" in identity_file):
         raise SystemExit("identity_file must be a local SSH private-key path")
+    known_hosts_file = data.get("known_hosts_file")
+    if known_hosts_file is not None and (not isinstance(known_hosts_file, str) or "\x00" in known_hosts_file):
+        raise SystemExit("known_hosts_file must be a local OpenSSH known-hosts path")
     limits = data.get("limits", {})
     if not isinstance(limits, dict):
         raise SystemExit("limits must be an object")
@@ -94,6 +103,26 @@ def load_config(path: Path) -> dict[str, Any]:
     return data
 
 
+def ssh_port_options(config: dict[str, Any]) -> list[str]:
+    port = config.get("ssh_port", 22)
+    return ["-p", str(port)] if port != 22 else []
+
+
+def ssh_identity_options(config: dict[str, Any]) -> list[str]:
+    options: list[str] = []
+    known_hosts = config.get("known_hosts_file")
+    if known_hosts:
+        options.extend([
+            "-F", "/dev/null", "-o", "StrictHostKeyChecking=yes",
+            "-o", f"UserKnownHostsFile={os.path.expanduser(known_hosts)}",
+            "-o", "GlobalKnownHostsFile=/dev/null",
+        ])
+    identity_file = config.get("identity_file")
+    if identity_file:
+        options.extend(["-i", os.path.expanduser(identity_file), "-o", "IdentitiesOnly=yes"])
+    return options
+
+
 def request_worker(
     config: dict[str, Any],
     payload: dict[str, Any],
@@ -101,18 +130,25 @@ def request_worker(
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     request = {"workspace": config["remote_workdir"], **payload}
-    login_command = "exec python3 -c " + shlex.quote(REMOTE_WORKER)
+    login_command = (
+        'if [ -x "$HOME/.local/share/compute-relay/runtime/bin/python3" ]; then '
+        '_cr_python="$HOME/.local/share/compute-relay/runtime/bin/python3"; '
+        'elif command -v python3 >/dev/null 2>&1; then _cr_python=$(command -v python3); '
+        'else echo "Compute Relay Python runtime is unavailable; start Worker from the installed app." >&2; exit 127; fi; '
+        'exec "$_cr_python" -c ' + shlex.quote(REMOTE_WORKER)
+    )
     remote_cmd = "bash -lc " + shlex.quote(login_command)
     ssh_cmd = [
         "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=7",
         "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
     ]
-    identity_file = config.get("identity_file")
-    if identity_file:
-        ssh_cmd.extend(["-i", os.path.expanduser(identity_file), "-o", "IdentitiesOnly=yes"])
+    ssh_cmd.extend(ssh_port_options(config))
+    ssh_cmd.extend(ssh_identity_options(config))
     ssh_cmd.extend([config["ssh_host"], remote_cmd])
     if payload.get("op") in ("run", "exec", "local_agent"):
         timeout = int(payload.get("timeout_seconds", 3600)) + 120
+    elif payload.get("op") == "a2a_run":
+        timeout = int(payload.get("timeout_seconds", 7200)) + 120
     elif payload.get("op") == "project_setup":
         timeout = 360
     elif payload.get("op") == "worktree_create":
@@ -244,7 +280,11 @@ MCP_INSTRUCTIONS = (
     "Each worker job is serialized, low priority, time-limited, output-bounded, and stopped if its RAM or "
     "disk reserve is crossed. Project clones use the Linux machine's Git credentials, PATH, and login "
     "environment; Mac files, uncommitted changes, and environment variables are not copied. Ask before "
-    "destructive or privileged actions unless the user already authorized them."
+    "destructive or privileged actions unless the user already authorized them. "
+    "A worker identified as Android (Termux) is user-started and may disconnect when Android stops its session; "
+    "use it for compatible command-line tasks only, not Linux desktop or browser control. "
+    "For A2A task handoff, read remote_a2a_card, list tasks with remote_a2a_tasks, and decide with "
+    "remote_a2a_decide; only remote_a2a_run a task that meets the delegation policy in the skill."
 )
 
 
@@ -398,6 +438,64 @@ MCP_TOOLS = [
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
     },
+    {
+        "name": "remote_a2a_card",
+        "description": "Read the Linux worker's A2A agent card: hostname, CPU, RAM, workspace, installed models with size and speed, GPUs, and limits. Check this before deciding who should run a task.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "remote_a2a_tasks",
+        "description": "List A2A tasks waiting for or handled by the worker, newest first, with a compact table. Filter by state or assigned executor.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "state": {"type": "string", "description": "Optional exact task state, for example TASK_STATE_SUBMITTED."},
+                "assigned_to": {"type": "string", "description": "Optional assigned executor filter, for example worker or host."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum tasks to return."},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "remote_a2a_task",
+        "description": "Read one A2A task with its status, metadata, result artifacts, and diff.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"task_id": {"type": "string", "description": "A2A task id."}},
+            "required": ["task_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "remote_a2a_decide",
+        "description": "Record who runs an A2A task: worker, host, or reject. Optionally pin the worker model and record a reason. Appends the decision to the local delegation ledger.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "A2A task id."},
+                "executor": {"type": "string", "enum": ["worker", "host", "reject"]},
+                "model": {"type": "string", "description": "Optional installed Ollama model name on the worker."},
+                "reason": {"type": "string", "description": "Short reason for the routing decision."},
+            },
+            "required": ["task_id", "executor"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "remote_a2a_run",
+        "description": "Run an A2A task with the Linux worker's local model in a fresh worktree. May take up to two hours. Returns the proposed diff and test output; it never commits or merges. Verify the diff yourself.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"task_id": {"type": "string", "description": "A2A task id previously assigned to worker."}},
+            "required": ["task_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+    },
 ]
 
 
@@ -471,6 +569,27 @@ def mcp_tool_call(
             "limits": config["limits"],
             "job_token": job_token,
         }
+    elif name == "remote_a2a_card":
+        payload = {"op": "a2a_card"}
+    elif name == "remote_a2a_tasks":
+        payload = {
+            "op": "a2a_list",
+            "state": arguments.get("state"),
+            "assigned_to": arguments.get("assigned_to"),
+            "limit": arguments.get("limit"),
+        }
+    elif name == "remote_a2a_task":
+        payload = {"op": "a2a_get", "task_id": arguments.get("task_id")}
+    elif name == "remote_a2a_decide":
+        payload = {
+            "op": "a2a_decide",
+            "task_id": arguments.get("task_id"),
+            "executor": arguments.get("executor"),
+            "model": arguments.get("model"),
+            "reason": arguments.get("reason"),
+        }
+    elif name == "remote_a2a_run":
+        payload = {"op": "a2a_run", "task_id": arguments.get("task_id")}
     else:
         raise ValueError("unknown remote tool: " + name)
     try:
@@ -483,6 +602,10 @@ def mcp_tool_call(
         if snapshot:
             detail += "\n" + format_status(snapshot)
         return {"content": [{"type": "text", "text": detail}], "isError": True}
+    if name == "remote_a2a_decide" and isinstance(result.get("task"), dict):
+        a2a_record_decision(result["task"], str(arguments.get("executor") or ""), arguments.get("model"), arguments.get("reason"))
+    if name in ("remote_a2a_run", "remote_a2a_task") and isinstance(result.get("task"), dict):
+        a2a_record_outcome(result["task"])
     if name == "remote_desktop":
         if result.get("timed_out") or result.get("cancelled") or result.get("resource_stopped") or result.get("connection_lost"):
             return {"content": [{"type": "text", "text": result.get("error", "Linux desktop operation was stopped.")}], "isError": True}
@@ -510,6 +633,12 @@ def mcp_tool_call(
         text = format_local_agent(result)
     elif name == "remote_read_file":
         text = result["content"]
+    elif name == "remote_a2a_card":
+        text = json.dumps(result, ensure_ascii=False, indent=2)
+    elif name == "remote_a2a_tasks":
+        text = format_task_table(result.get("tasks") or [])
+    elif name in ("remote_a2a_task", "remote_a2a_decide", "remote_a2a_run"):
+        text = format_task(result["task"]) if isinstance(result.get("task"), dict) else json.dumps(result, ensure_ascii=False, indent=2)
     elif name in ("remote_exec", "remote_project_setup"):
         text = json.dumps(result, ensure_ascii=False, indent=2)
     else:
@@ -686,7 +815,7 @@ def format_status(status: dict[str, Any]) -> str:
     battery = status.get("battery")
     battery_text = f"{battery['percent']}% ({battery['state']})" if battery else "not reported"
     lines = [
-        f"Worker: {status.get('hostname', '?')}",
+        f"Worker: {status.get('hostname', '?')} ({status.get('platform', 'Linux')})",
         f"CPU: {status.get('cpu_count', '?')} cores; load avg 1/5/15m: {load_text}",
         f"RAM available: {status.get('memory_available_mib', '?')} MiB / {status.get('memory_total_mib', '?')} MiB; swap free: {status.get('swap_free_mib', '?')} MiB",
         f"Disk free near workspace: {status.get('disk_free_gib', '?')} GiB",
@@ -698,6 +827,258 @@ def format_status(status: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def delegations_path() -> Path:
+    return Path.home() / ".config" / "compute-handoff" / "delegations.jsonl"
+
+
+def ledger_append(record: dict[str, Any]) -> None:
+    try:
+        path = delegations_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except (OSError, TypeError, ValueError):
+        # The ledger is advisory; never fail a task because it cannot be written.
+        return
+
+
+def read_delegations() -> list[dict[str, Any]]:
+    try:
+        lines = delegations_path().read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    records: list[dict[str, Any]] = []
+    for line in lines:
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict):
+            records.append(value)
+    return records
+
+
+def task_metadata(task: dict[str, Any]) -> dict[str, Any]:
+    metadata = task.get("metadata")
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def task_state(task: dict[str, Any]) -> str:
+    status = task.get("status")
+    state = status.get("state") if isinstance(status, dict) else None
+    return state if isinstance(state, str) else ""
+
+
+def task_goal(task: dict[str, Any]) -> str:
+    metadata = task_metadata(task)
+    for key in ("goal", "prompt", "description"):
+        value = metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    status = task.get("status")
+    message = status.get("message") if isinstance(status, dict) else None
+    if isinstance(message, str) and message.strip():
+        return message.strip()
+    for artifact in task.get("artifacts") or []:
+        for part in artifact.get("parts") or []:
+            if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"].strip():
+                return part["text"].strip()
+    name = metadata.get("task_name")
+    return name if isinstance(name, str) else ""
+
+
+def _task_timestamp(task: dict[str, Any]) -> float | None:
+    status = task.get("status")
+    value = status.get("timestamp") if isinstance(status, dict) else None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value / 1000.0 if value > 1e12 else float(value)
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def format_age(timestamp: float | None) -> str:
+    if timestamp is None:
+        return "?"
+    seconds = max(0, int(time.time() - timestamp))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    if seconds < 86400:
+        return f"{seconds // 3600}h"
+    return f"{seconds // 86400}d"
+
+
+def format_task_table(tasks: list[dict[str, Any]]) -> str:
+    if not tasks:
+        return "No tasks."
+    rows = []
+    for task in tasks:
+        metadata = task_metadata(task)
+        project = metadata.get("project_path") or ""
+        project_name = str(project).rstrip("/").rsplit("/", 1)[-1] if project else ""
+        task_name = metadata.get("task_name") or ""
+        where = " / ".join(part for part in (project_name, task_name) if part) or "-"
+        goal = task_goal(task).splitlines()[0] if task_goal(task) else "-"
+        rows.append([
+            str(task.get("id", "?"))[:8],
+            task_state(task).replace("TASK_STATE_", "") or "?",
+            str(metadata.get("assigned_to") or "-"),
+            where,
+            goal[:60],
+            format_age(_task_timestamp(task)),
+        ])
+    headers = ["ID", "STATE", "ASSIGNED", "PROJECT / TASK", "GOAL", "AGE"]
+    widths = [max(len(headers[i]), *(len(row[i]) for row in rows)) for i in range(len(headers))]
+    widths = [min(width, 60) for width in widths]
+    lines = ["  ".join(headers[i].ljust(widths[i]) for i in range(len(headers))).rstrip()]
+    for row in rows:
+        lines.append("  ".join(row[i][:widths[i]].ljust(widths[i]) for i in range(len(headers))).rstrip())
+    return "\n".join(lines)
+
+
+def format_task(task: dict[str, Any]) -> str:
+    metadata = task_metadata(task)
+    status = task.get("status") if isinstance(task.get("status"), dict) else {}
+    lines = [
+        f"Task: {task.get('id', '?')}",
+        f"Context: {task.get('contextId', '?')}",
+        f"State: {task_state(task) or '?'}",
+    ]
+    if status.get("message"):
+        lines.append(f"Message: {status['message']}")
+    if status.get("timestamp"):
+        lines.append(f"Updated: {status['timestamp']}")
+    for label, key in (
+        ("Assigned", "assigned_to"), ("Model", "model"), ("Project", "project_path"),
+        ("Task name", "task_name"), ("Definition of done", "definition_of_done"),
+    ):
+        if metadata.get(key):
+            lines.append(f"{label}: {metadata[key]}")
+    if metadata.get("goal"):
+        lines.append(f"Goal: {metadata['goal']}")
+    for artifact in task.get("artifacts") or []:
+        artifact = artifact if isinstance(artifact, dict) else {}
+        lines.append(f"\nArtifact: {artifact.get('name') or artifact.get('artifactId') or '(unnamed)'}")
+        for part in artifact.get("parts") or []:
+            if not isinstance(part, dict):
+                continue
+            if isinstance(part.get("text"), str):
+                lines.append(part["text"])
+            elif part.get("data") is not None:
+                data = part["data"]
+                if isinstance(data, dict) and isinstance(data.get("diff"), str):
+                    lines.append(data["diff"])
+                else:
+                    lines.append(json.dumps(data, ensure_ascii=False, indent=2))
+    if isinstance(metadata.get("diff"), str) and metadata["diff"]:
+        lines.extend(["\nDiff:", metadata["diff"]])
+    return "\n".join(lines)
+
+
+def a2a_record_decision(task: dict[str, Any], executor: str, model: str | None, reason: str | None) -> None:
+    metadata = task_metadata(task)
+    goal = task_goal(task)
+    ledger_append({
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "task_id": task.get("id"),
+        "task_name": metadata.get("task_name"),
+        "executor": executor,
+        "model": model or metadata.get("model"),
+        "reason": reason,
+        "goal_excerpt": goal[:200],
+        "project_path": metadata.get("project_path"),
+    })
+
+
+def a2a_record_outcome(task: dict[str, Any]) -> None:
+    outcome = {"TASK_STATE_COMPLETED": "completed", "TASK_STATE_FAILED": "failed"}.get(task_state(task))
+    if outcome is None:
+        return
+    task_id = task.get("id")
+    if any(record.get("task_id") == task_id and record.get("outcome") for record in read_delegations()):
+        return
+    metadata = task_metadata(task)
+    status = task.get("status") if isinstance(task.get("status"), dict) else {}
+    failure = None
+    if outcome == "failed":
+        message = status.get("message")
+        failure = str(message)[:300] if message else None
+    files_changed = metadata.get("files_changed")
+    if not isinstance(files_changed, list):
+        files_changed = None
+    ledger_append({
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "task_id": task_id,
+        "outcome": outcome,
+        "duration_seconds": metadata.get("duration_seconds"),
+        "files_changed": files_changed,
+        "failure_excerpt": failure,
+    })
+
+
+def cmd_a2a_stats() -> int:
+    records = read_delegations()
+    if not records:
+        print("No delegations recorded yet. Decisions and worker outcomes are appended as they happen.")
+        return 0
+    decisions: dict[str, dict[str, Any]] = {}
+    outcomes: dict[str, dict[str, Any]] = {}
+    for record in records:
+        task_id = record.get("task_id")
+        if not isinstance(task_id, str):
+            continue
+        if record.get("outcome"):
+            outcomes[task_id] = record
+        elif record.get("executor"):
+            decisions[task_id] = record
+    executor_counts: dict[str, int] = {}
+    for record in decisions.values():
+        executor = str(record.get("executor"))
+        executor_counts[executor] = executor_counts.get(executor, 0) + 1
+    print("Decisions by executor: " + (", ".join(f"{k} {v}" for k, v in sorted(executor_counts.items())) or "none"))
+    by_model: dict[str, list[bool]] = {}
+    failures: list[dict[str, Any]] = []
+    for task_id, decision in decisions.items():
+        if decision.get("executor") != "worker":
+            continue
+        model = str(decision.get("model") or "?")
+        outcome = outcomes.get(task_id)
+        if outcome is None:
+            continue
+        by_model.setdefault(model, []).append(outcome.get("outcome") == "completed")
+        if outcome.get("outcome") == "failed":
+            failures.append({**decision, "failure_excerpt": outcome.get("failure_excerpt")})
+    if by_model:
+        print("\nWorker model success rate (observed runs):")
+        for model, results in sorted(by_model.items()):
+            completed = sum(results)
+            print(f"  {model}: {completed}/{len(results)} completed ({100 * completed // len(results)}%)")
+    else:
+        print("\nWorker model success rate: no completed or failed worker runs recorded yet.")
+    if failures:
+        print("\nFailures:")
+        for record in failures:
+            excerpt = (record.get("goal_excerpt") or record.get("failure_excerpt") or "(no goal recorded)").replace("\n", " ")
+            print(f"  {record.get('task_id')}: {excerpt[:120]}")
+        print("\nAvoid delegating tasks like:")
+        seen = set()
+        for record in failures:
+            excerpt = (record.get("goal_excerpt") or "").strip().splitlines()[0] if record.get("goal_excerpt") else ""
+            if excerpt and excerpt not in seen:
+                seen.add(excerpt)
+                print(f"  - {excerpt[:120]}")
+            if len(seen) >= 5:
+                break
+    else:
+        print("\nFailures: none recorded.")
+    return 0
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     path = Path(args.config).expanduser()
     if path.exists():
@@ -706,7 +1087,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(default_config(), indent=2) + "\n", encoding="utf-8")
     os.chmod(path, 0o600)
-    print(f"Created {path}. Edit ssh_host and remote_workdir before connecting.")
+    print(f"Created {path}. Edit ssh_host, ssh_port, and remote_workdir before connecting.")
     return 0
 
 
@@ -716,8 +1097,8 @@ def cmd_browser_mcp(config: dict[str, Any]) -> int:
         "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=7",
         "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
     ]
-    if config.get("identity_file"):
-        ssh_cmd.extend(["-i", os.path.expanduser(config["identity_file"]), "-o", "IdentitiesOnly=yes"])
+    ssh_cmd.extend(ssh_port_options(config))
+    ssh_cmd.extend(ssh_identity_options(config))
     ssh_cmd.extend([
         config["ssh_host"],
         "exec python3 ~/.local/share/compute-relay-browser/relay_browser.py serve",
@@ -857,6 +1238,101 @@ def cmd_local_agent(config: dict[str, Any], project_path: str, task_name: str, p
         return 1
     print(format_local_agent(response))
     return 0
+
+
+def a2a_response(config: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any] | None:
+    response = request_worker(config, payload)
+    if not response.get("ok"):
+        print(response.get("error", "A2A request failed."), file=sys.stderr)
+        return None
+    return response
+
+
+def cmd_a2a_dispatch(config: dict[str, Any], args: argparse.Namespace) -> int:
+    command = args.a2a_command
+    if command == "card":
+        response = a2a_response(config, {"op": "a2a_card"})
+        if response is None:
+            return 1
+        print(json.dumps(response, ensure_ascii=False, indent=2))
+        return 0
+    if command == "list":
+        payload: dict[str, Any] = {"op": "a2a_list"}
+        if args.state:
+            payload["state"] = args.state
+        if args.assigned_to:
+            payload["assigned_to"] = args.assigned_to
+        response = a2a_response(config, payload)
+        if response is None:
+            return 1
+        print(format_task_table(response.get("tasks") or []))
+        return 0
+    if command == "show":
+        response = a2a_response(config, {"op": "a2a_get", "task_id": args.task_id})
+        if response is None:
+            return 1
+        task = response.get("task") if isinstance(response.get("task"), dict) else {}
+        a2a_record_outcome(task)
+        print(format_task(task))
+        return 0
+    if command == "decide":
+        response = a2a_response(config, {
+            "op": "a2a_decide", "task_id": args.task_id, "executor": args.executor,
+            "model": args.model, "reason": args.reason,
+        })
+        if response is None:
+            return 1
+        task = response.get("task") if isinstance(response.get("task"), dict) else {"id": args.task_id}
+        a2a_record_decision(task, args.executor, args.model, args.reason)
+        print(format_task(task))
+        return 0
+    if command == "run":
+        current = a2a_response(config, {"op": "a2a_get", "task_id": args.task_id})
+        if current is None:
+            return 1
+        task = current.get("task") if isinstance(current.get("task"), dict) else {}
+        if task_state(task) == "TASK_STATE_COMPLETED":
+            print(format_task(task))
+            return 0
+        if task_metadata(task).get("assigned_to") != "worker":
+            decided = a2a_response(config, {
+                "op": "a2a_decide", "task_id": args.task_id, "executor": "worker",
+                "reason": "compute-handoff a2a run",
+            })
+            if decided is None:
+                return 1
+            decided_task = decided.get("task") if isinstance(decided.get("task"), dict) else task
+            a2a_record_decision(decided_task, "worker", None, "compute-handoff a2a run")
+            task = decided_task
+        timeout = task_metadata(task).get("timeout_seconds")
+        payload = {"op": "a2a_run", "task_id": args.task_id}
+        if isinstance(timeout, int) and not isinstance(timeout, bool) and 1 <= timeout <= 7200:
+            payload["timeout_seconds"] = timeout
+        response = a2a_response(config, payload)
+        if response is None:
+            return 1
+        result_task = response.get("task") if isinstance(response.get("task"), dict) else {}
+        a2a_record_outcome(result_task)
+        print(format_task(result_task))
+        return 0
+    if command == "cancel":
+        response = a2a_response(config, {"op": "a2a_cancel", "task_id": args.task_id})
+        if response is None:
+            return 1
+        print(format_task(response.get("task") or {}))
+        return 0
+    if command == "token":
+        response = a2a_response(config, {"op": "a2a_token"})
+        if response is None:
+            return 1
+        token = response.get("token")
+        if not isinstance(token, str) or not token:
+            print("Worker returned no A2A token.", file=sys.stderr)
+            return 1
+        print(token)
+        return 0
+    print("Unknown a2a command.", file=sys.stderr)
+    return 2
 
 
 def git_value(root: Path, *args: str) -> str:
@@ -1001,6 +1477,25 @@ def main() -> int:
     agent.add_argument("--model", help="installed Ollama model (default: qwen2.5-coder:3b)")
     agent.add_argument("--max-steps", type=int, default=12, help="maximum model/tool turns (1-40)")
     agent.add_argument("--timeout-seconds", type=int, default=1800, help="wall-clock budget (1-7200 seconds)")
+    a2a = sub.add_parser("a2a", help="work with A2A tasks exposed by the Linux worker")
+    a2a_sub = a2a.add_subparsers(dest="a2a_command", required=True)
+    a2a_sub.add_parser("card", help="show the worker's A2A agent card")
+    a2a_list = a2a_sub.add_parser("list", help="list A2A tasks, newest first")
+    a2a_list.add_argument("--state", help="filter by exact task state")
+    a2a_list.add_argument("--assigned-to", help="filter by assigned executor")
+    a2a_show = a2a_sub.add_parser("show", help="show one A2A task with result artifacts and diff")
+    a2a_show.add_argument("task_id")
+    a2a_decide = a2a_sub.add_parser("decide", help="record who runs an A2A task")
+    a2a_decide.add_argument("task_id")
+    a2a_decide.add_argument("--executor", required=True, choices=["worker", "host", "reject"])
+    a2a_decide.add_argument("--model", help="optional installed Ollama model on the worker")
+    a2a_decide.add_argument("--reason", help="short reason for the routing decision")
+    a2a_run = a2a_sub.add_parser("run", help="run an A2A task with the worker's local model")
+    a2a_run.add_argument("task_id")
+    a2a_cancel = a2a_sub.add_parser("cancel", help="cancel an A2A task")
+    a2a_cancel.add_argument("task_id")
+    a2a_sub.add_parser("token", help="print the A2A shared token for curl or other agents")
+    a2a_sub.add_parser("stats", help="summarize delegation outcomes from the local ledger")
     worktree = sub.add_parser("worktree", help="create an isolated Git worktree on the Linux worker")
     worktree.add_argument("project_path", help="root of a Git checkout inside the remote workspace")
     worktree.add_argument("task_name", help="short name for the delegated task")
@@ -1037,6 +1532,8 @@ def main() -> int:
             command.append(args.target)
         command.extend(["--config", args.config])
         return subprocess.call(command)
+    if args.command == "a2a" and args.a2a_command == "stats":
+        return cmd_a2a_stats()
     config = load_config(Path(args.config).expanduser())
     if args.command == "status":
         return cmd_status(config)
@@ -1057,6 +1554,8 @@ def main() -> int:
     if args.command == "local-agent":
         return cmd_local_agent(config, args.project_path, args.task_name, args.prompt,
                                args.model, args.max_steps, args.timeout_seconds)
+    if args.command == "a2a":
+        return cmd_a2a_dispatch(config, args)
     return cmd_run(config, args.recipe, args.yes, args.project)
 
 

@@ -5,7 +5,7 @@ description: Delegate suitable project and command work to the configured Linux 
 
 # Compute Relay remote workstation
 
-The Codex app and tool bridge run on the Mac. Model inference runs wherever the configured provider runs. Use the connected Linux laptop as the working machine for project files and command execution.
+The Codex app and tool bridge run on the Mac. Model inference runs wherever the configured provider runs. Use the connected Linux or Android Termux worker for supported project files and command execution.
 
 ## Default workflow
 
@@ -14,6 +14,49 @@ The Codex app and tool bridge run on the Mac. Model inference runs wherever the 
 3. If the project is not on Linux and the user provides a Git URL, call `remote_project_setup` to clone or verify it. For a private repository, rely on Linux credentials. Before delegated edits, call `remote_worktree_create` for a separate Linux Git worktree; pass the full intended base commit when known. If the source is dirty, its uncommitted changes are not copied. Never claim the Linux checkout matches Mac uncommitted work.
 4. Unless the user explicitly requests another machine, use `remote_list_directory`, `remote_read_file`, `remote_write_file`, and `remote_exec` for project work. Read project instructions and run builds and tests on Linux. Do not use the Mac shell or filesystem tools to inspect, edit, build, or test the project.
 5. Return the worktree path, base commit, a change summary including untracked files, test results, and any unfinished work. Do not merge, discard, or transfer uncommitted work without the user's authorization.
+
+## Android Termux worker
+
+Termux workers are explicitly started by the device owner and can go offline when Android stops the session. Check `remote_status` before work and respect its battery, memory, disk, and CPU gates. Use only command-line tools available in Termux and ARM-compatible builds. Do not assume Linux system services, desktop control, browser access, CUDA, or a local model are available. If the device disconnects, report the interruption and wait for the user to restart it.
+
+## A2A task handoff
+
+The worker accepts A2A tasks at `http://<worker>:8767/a2a` (shared token header `X-Compute-Relay-Token`). The host agent decides who runs each task and records the outcome locally. Use the `a2a` commands or the `remote_a2a_*` MCP tools; never run a worker model task you have not checked against the agent card and policy.
+
+### Policy
+
+1. Read `remote_a2a_card` (or `compute-handoff a2a card`) first. Check installed models, device, RAM, and limits.
+2. Reject with `remote_a2a_decide ... --executor reject` when there is no `project_path`, no verifiable definition of done, a need for credentials/sudo/network installs, files outside the project, or a dirty project that blocks a worktree.
+3. Delegate to the worker model when the task is one project, a small localized change (roughly ≤3 files), has a failing test or explicit expected output, needs no cross-module design, and fits an installed model.
+4. Assign to `host` when the task is ambiguous, multi-file, architectural, needs repo-wide reasoning, or `a2a stats` shows similar worker failures.
+5. After a worker run, verify the returned worktree diff and stated test command yourself. Re-run on the host if verification fails, and record the outcome.
+6. Never describe worker output as merged or committed. It is a proposed diff in a worktree.
+
+### Commands
+
+```sh
+compute-handoff a2a card
+compute-handoff a2a list [--state S] [--assigned-to X]
+compute-handoff a2a show <id>
+compute-handoff a2a decide <id> --executor worker|host|reject [--model M] [--reason R]
+compute-handoff a2a run <id>
+compute-handoff a2a cancel <id>
+compute-handoff a2a token
+compute-handoff a2a stats
+```
+
+MCP equivalents: `remote_a2a_card`, `remote_a2a_tasks`, `remote_a2a_task`, `remote_a2a_decide`, `remote_a2a_run`.
+
+### Delegation ledger
+
+Decisions and observed outcomes append to `~/.config/compute-handoff/delegations.jsonl`:
+
+```json
+{"at":"2026-01-01T00:00:00+00:00","task_id":"...","task_name":"fix-tests","executor":"worker","model":"qwen2.5-coder:3b","reason":"small localized fix","goal_excerpt":"Fix the failing test","project_path":"~/compute-handoff-work/demo"}
+{"at":"2026-01-01T00:05:00+00:00","task_id":"...","outcome":"completed","duration_seconds":300,"files_changed":["demo.py"],"failure_excerpt":null}
+```
+
+`a2a stats` reports counts by executor, worker-model success rate, failures with their goal excerpts, and a short "avoid delegating tasks like" list. It only reports recorded data; if the ledger is empty it says so. Ledger writes are best-effort and never fail a task.
 
 ## Remote tool behavior
 

@@ -1,0 +1,228 @@
+"""OS-owned setup and background lifecycle for a Relay worker."""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import plistlib
+import platform
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+MAC_LABEL = "com.compute-relay.worker"
+MAC_AGENT = pathlib.Path.home() / "Library" / "LaunchAgents" / f"{MAC_LABEL}.plist"
+LINUX_HELPER = ROOT / "linux_worker_helper.py"
+
+
+def ssh_server_ready(port: int = 22) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.4):
+            return True
+    except OSError:
+        return False
+
+
+def _trusted_linux_helper() -> bool:
+    try:
+        if LINUX_HELPER.is_symlink():
+            return False
+        trusted_paths = (LINUX_HELPER, *LINUX_HELPER.parents)
+        for path in trusted_paths:
+            info = path.stat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                return False
+        info = LINUX_HELPER.stat()
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode)
+
+
+def _linux_helper(action: str, timeout: int = 300) -> tuple[bool, str]:
+    if not _trusted_linux_helper():
+        return False, "Install the Compute Relay Debian package to add its protected worker helper."
+    if not shutil.which("pkexec"):
+        return False, "This Linux desktop does not provide a graphical authorization service."
+    try:
+        result = subprocess.run(
+            ["pkexec", "/usr/bin/python3", str(LINUX_HELPER), action],
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return False, f"Linux authorization did not complete: {error}"
+    message = "\n".join(part for part in (result.stdout.strip(), result.stderr.strip()) if part)
+    if result.returncode:
+        return False, message or "Linux setup was canceled or failed. You can retry from this screen."
+    return True, message or "Worker service is ready."
+
+
+def _mac_remote_login_setup() -> tuple[bool, str]:
+    if ssh_server_ready():
+        return True, "Remote Login is available."
+    try:
+        subprocess.Popen(
+            ["/usr/bin/open", "x-apple.systempreferences:com.apple.Sharing-Settings.extension"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except OSError as error:
+        return False, f"Could not open Sharing settings: {error}"
+    return False, "Turn on Remote Login in System Settings, then choose Retry. Relay will preserve your SSH settings and keys."
+
+
+def _mac_worker_command() -> list[str]:
+    app_script = ROOT / "app" / "relay_app.py"
+    bundled_python = ROOT / "runtime" / "bin" / "python3"
+    if bundled_python.is_file():
+        return [str(bundled_python), str(app_script), "--worker-service"]
+    return [sys.executable, str(app_script), "--worker-service"]
+
+
+def _prepare_ssh_runtime() -> tuple[bool, str]:
+    bundled = ROOT / "runtime"
+    if not (bundled / "bin" / "python3").is_file():
+        return True, ""
+    state = pathlib.Path.home() / ".local" / "share" / "compute-relay"
+    current = pathlib.Path.home()
+    try:
+        for part in (".local", "share", "compute-relay"):
+            current = current / part
+            if current.is_symlink():
+                return False, f"Relay runtime storage contains a symlink: {current}"
+            current.mkdir(mode=0o700, exist_ok=True)
+        if current.stat().st_uid != os.getuid():
+            return False, "Relay runtime storage must be owned by this account."
+        os.chmod(current, 0o700)
+        link = state / "runtime"
+        if link.is_symlink():
+            if link.resolve(strict=False) == bundled.resolve(strict=False):
+                return True, ""
+            return False, "A different runtime is already registered for Compute Relay; it was left unchanged."
+        if link.exists():
+            return False, "The Relay runtime path is occupied by another file or folder; it was left unchanged."
+        temporary = state / f".runtime-{os.getpid()}"
+        if temporary.exists() or temporary.is_symlink():
+            return False, "A temporary Relay runtime path already exists; it was left unchanged."
+        os.symlink(bundled, temporary, target_is_directory=True)
+        os.replace(temporary, link)
+    except OSError as error:
+        return False, f"Could not register the bundled Worker runtime: {error}"
+    return True, ""
+
+
+def _remove_managed_ssh_keys() -> tuple[bool, str]:
+    import pwd
+    from app.pairing import remove_managed_authorized_keys
+
+    account = pwd.getpwuid(os.getuid())
+    return remove_managed_authorized_keys(pathlib.Path(account.pw_dir), account.pw_uid, account.pw_gid)
+
+
+def _write_launch_agent() -> tuple[bool, str]:
+    if not ssh_server_ready(worker_ssh_port()):
+        return _mac_remote_login_setup()
+    try:
+        MAC_AGENT.parent.mkdir(parents=True, exist_ok=True)
+        if MAC_AGENT.is_symlink():
+            return False, "Relay’s LaunchAgent path is a symlink. Remove it in System Settings or choose another account."
+        if MAC_AGENT.exists():
+            try:
+                old = plistlib.loads(MAC_AGENT.read_bytes())
+            except (OSError, plistlib.InvalidFileException):
+                return False, "Relay’s existing LaunchAgent file is unreadable; it was left unchanged."
+            if not isinstance(old, dict) or old.get("Label") != MAC_LABEL:
+                return False, "The Relay LaunchAgent path belongs to another service; it was left unchanged."
+        payload = plistlib.dumps({
+            "Label": MAC_LABEL,
+            "ProgramArguments": _mac_worker_command(),
+            "RunAtLoad": True,
+            "KeepAlive": True,
+            "ProcessType": "Background",
+            "StandardOutPath": str(pathlib.Path.home() / "Library" / "Logs" / "Compute Relay Worker.log"),
+            "StandardErrorPath": str(pathlib.Path.home() / "Library" / "Logs" / "Compute Relay Worker.log"),
+        }, fmt=plistlib.FMT_XML, sort_keys=True)
+        temp = MAC_AGENT.with_name(MAC_AGENT.name + ".tmp")
+        temp.write_bytes(payload)
+        os.chmod(temp, 0o600)
+        os.replace(temp, MAC_AGENT)
+        pathlib.Path.home().joinpath("Library", "Logs").mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        return False, f"Could not install the worker LaunchAgent: {error}"
+
+    uid = os.getuid()
+    loaded = subprocess.run(["/bin/launchctl", "print", f"gui/{uid}/{MAC_LABEL}"], capture_output=True, text=True, check=False)
+    if loaded.returncode == 0:
+        return True, "Worker is already running in the background."
+    result = subprocess.run(["/bin/launchctl", "bootstrap", f"gui/{uid}", str(MAC_AGENT)], capture_output=True, text=True, check=False)
+    if result.returncode:
+        return False, result.stderr.strip() or "macOS could not start the worker LaunchAgent."
+    return True, "Worker is running in the background and will return at login."
+
+
+def start_worker() -> tuple[bool, str]:
+    if platform.system() == "Linux":
+        ready, message = _prepare_ssh_runtime()
+        if not ready:
+            return False, message
+        started, message = _linux_helper("start")
+        return (started, message)
+    if platform.system() == "Darwin":
+        ready, message = _prepare_ssh_runtime()
+        if not ready:
+            return False, message
+        return _write_launch_agent()
+    return False, "Worker mode is supported on macOS and Linux."
+
+
+def stop_worker() -> tuple[bool, str]:
+    if platform.system() == "Linux":
+        ok, message = _remove_managed_ssh_keys()
+        if not ok:
+            return False, message
+        stopped, detail = _linux_helper("stop")
+        if not stopped:
+            return False, f"Relay keys were removed, but the Worker service could not be stopped: {detail}"
+        return True, "Worker stopped and Relay keys removed. OpenSSH and unrelated sessions are unchanged."
+    if platform.system() == "Darwin":
+        ok, message = _remove_managed_ssh_keys()
+        if not ok:
+            return False, message
+        uid = os.getuid()
+        if MAC_AGENT.is_symlink():
+            return False, "Relay’s LaunchAgent path is a symlink and was left unchanged."
+        result = subprocess.run(["/bin/launchctl", "bootout", f"gui/{uid}/{MAC_LABEL}"], capture_output=True, text=True, check=False)
+        if result.returncode and "Could not find specified service" not in result.stderr:
+            return False, result.stderr.strip() or "macOS could not stop the worker service."
+        if MAC_AGENT.exists():
+            try:
+                old = plistlib.loads(MAC_AGENT.read_bytes())
+            except (OSError, plistlib.InvalidFileException):
+                return False, "Relay’s LaunchAgent file is unreadable and was left unchanged."
+            if not isinstance(old, dict) or old.get("Label") != MAC_LABEL:
+                return False, "Relay’s LaunchAgent path belongs to another service and was left unchanged."
+            MAC_AGENT.unlink(missing_ok=True)
+        return True, "Worker stopped and Relay keys removed. Remote Login and existing SSH sessions are unchanged."
+    return False, "Worker mode is supported on macOS and Linux."
+
+
+def worker_is_running() -> bool:
+    if platform.system() == "Linux":
+        try:
+            import getpass
+            user = getpass.getuser()
+            if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}\$?", user):
+                return False
+            result = subprocess.run(
+                ["/usr/bin/systemctl", "is-active", f"compute-relay-worker@{user}.service"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            return result.returncode == 0 and result.stdout.strip() == "active"
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    if platform.system() == "Darwin":
+        result = subprocess.run(["/bin/launchctl", "print", f"gui/{os.getuid()}/{MAC_LABEL}"], capture_output=True, text=True, timeout=5, check=False)
+        return result.returncode == 0
+    return False

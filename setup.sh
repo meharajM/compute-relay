@@ -13,9 +13,35 @@ usage() {
     cat <<'EOF'
 Usage:
   ./setup.sh worker [--allow-from MAC_IP]  Install worker dependencies and enable SSH
-  ./setup.sh mac [user@host|alias]       Install the Mac CLI; optionally connect to a worker
+  ./setup.sh termux-worker                 Install the Termux worker on Android
+  ./setup.sh mac [--termux] [user@host|alias] Install the Mac CLI; optionally connect to a worker
   ./setup.sh browser                     Install the optional Linux browser bridge
 EOF
+}
+
+setup_termux_worker() {
+    [ -n "${PREFIX:-}" ] && [ -x "$PREFIX/bin/pkg" ] || fail "run this command inside the Termux app on Android."
+    pkg update -y
+    pkg install -y openssh python git termux-api
+    mkdir -p "$HOME/compute-handoff-work" "$PREFIX/etc/ssh/sshd_config.d"
+    ssh-keygen -A
+    TERMUX_SSH_CONF="$PREFIX/etc/ssh/sshd_config.d/compute-relay.conf"
+    if [ -L "$TERMUX_SSH_CONF" ]; then fail "refusing to replace a symlinked Termux SSH config."; fi
+    if [ ! -e "$TERMUX_SSH_CONF" ]; then
+        cat > "$TERMUX_SSH_CONF" <<'EOF'
+Port 8022
+PubkeyAuthentication yes
+PasswordAuthentication yes
+PermitRootLogin no
+EOF
+        chmod 600 "$TERMUX_SSH_CONF"
+    fi
+    python3 "$ROOT/doctor.py" worker || fail "Termux worker checks failed; run ./doctor.py worker for details."
+    printf '\nSet a strong temporary Termux password with `passwd` for key pairing.\n'
+    printf 'Then run `./termux/worker.sh` in the foreground and connect from the host with:\n'
+    printf '  ./setup.sh mac --termux %s@ANDROID_IP\n' "$(id -un)"
+    printf 'Host pairing installs your key and disables password login.\n'
+    printf 'Install the Termux:API companion app from the same source as Termux for battery gating.\n'
 }
 
 setup_worker() {
@@ -151,9 +177,10 @@ PY
 write_config() {
     TARGET=$1
     KEY=$2
+    SSH_PORT=$3
     CONFIG="$HOME/.config/compute-handoff/config.json"
     mkdir -p "$(dirname "$CONFIG")"
-    python3 - "$CONFIG" "$ROOT/config.example.json" "$TARGET" "$KEY" <<'PY'
+    python3 - "$CONFIG" "$ROOT/config.example.json" "$TARGET" "$KEY" "$SSH_PORT" <<'PY'
 import json
 import os
 import pathlib
@@ -162,7 +189,7 @@ import tempfile
 
 config_path = pathlib.Path(sys.argv[1])
 example_path = pathlib.Path(sys.argv[2])
-target, identity_file = sys.argv[3:5]
+target, identity_file, ssh_port = sys.argv[3:6]
 if config_path.is_symlink():
     raise SystemExit("Refusing to replace a symlinked config file.")
 if config_path.exists():
@@ -173,6 +200,7 @@ existing_host = data.get("ssh_host")
 if existing_host not in (None, "dell", target):
     print(f"Updating configured worker from {existing_host!r} to {target!r}.")
 data["ssh_host"] = target
+data["ssh_port"] = int(ssh_port)
 data["identity_file"] = identity_file
 if data.get("remote_workdir") in (None, "/home/your-user/compute-handoff-work"):
     data["remote_workdir"] = "~/compute-handoff-work"
@@ -192,8 +220,29 @@ PY
 }
 
 setup_mac() {
-    [ "$#" -le 2 ] || fail "provide at most one worker address."
-    TARGET=${2:-}
+    [ "$1" = mac ] || fail "invalid Mac setup arguments."
+    shift
+    TERMUX_WORKER=0
+    SSH_PORT=22
+    SSH_PORT_EXPLICIT=0
+    TARGET=
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --termux) TERMUX_WORKER=1; SSH_PORT=8022; SSH_PORT_EXPLICIT=1 ;;
+            --port)
+                [ "$#" -ge 2 ] || fail "--port needs a TCP port."
+                SSH_PORT=$2
+                SSH_PORT_EXPLICIT=1
+                shift
+                case "$SSH_PORT" in *[!0-9]*|"") fail "SSH port must be 1-65535." ;; esac
+                [ "$SSH_PORT" -ge 1 ] 2>/dev/null && [ "$SSH_PORT" -le 65535 ] 2>/dev/null || fail "SSH port must be 1-65535."
+                ;;
+            -*) fail "unknown Mac setup option: $1" ;;
+            *) [ -z "$TARGET" ] || fail "provide only one worker address."; TARGET=$1 ;;
+        esac
+        shift
+    done
+    [ "$TERMUX_WORKER" -eq 0 ] || [ "$SSH_PORT" -eq 8022 ] || fail "Termux workers use SSH port 8022."
     install_cli
     if [ -z "$TARGET" ]; then
         CONFIG="$HOME/.config/compute-handoff/config.json"
@@ -210,7 +259,13 @@ setup_mac() {
         -*|*[!A-Za-z0-9_.@-]*) fail "worker must be an SSH alias or user@host without spaces." ;;
     esac
 
-    python3 "$ROOT/doctor.py" mac "$TARGET" --preflight || fail "worker preflight failed; run ./doctor.py mac $TARGET for details."
+    if [ "$SSH_PORT_EXPLICIT" -eq 0 ]; then
+        SSH_PORT=$(ssh -G "$TARGET" | awk '$1 == "port" { print $2; exit }')
+        case "$SSH_PORT" in *[!0-9]*|"") fail "could not resolve the SSH port for $TARGET." ;; esac
+        [ "$SSH_PORT" -ge 1 ] 2>/dev/null && [ "$SSH_PORT" -le 65535 ] 2>/dev/null || fail "SSH config has an invalid port."
+    fi
+
+    python3 "$ROOT/doctor.py" mac "$TARGET" --preflight --port "$SSH_PORT" || fail "worker preflight failed; run ./doctor.py mac $TARGET for details."
 
     mkdir -p "$HOME/.ssh"
     chmod 700 "$HOME/.ssh"
@@ -227,18 +282,23 @@ setup_mac() {
         ssh-add --apple-use-keychain "$KEY" >/dev/null 2>&1 || ssh-add "$KEY" >/dev/null 2>&1 || true
     fi
 
-    if ! ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 "$TARGET" true >/dev/null 2>&1; then
+    if ! ssh -p "$SSH_PORT" -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 "$TARGET" true >/dev/null 2>&1; then
         if command -v ssh-copy-id >/dev/null 2>&1; then
-            ssh-copy-id -o StrictHostKeyChecking=ask -o ConnectTimeout=7 -o ConnectionAttempts=1 -i "$KEY.pub" "$TARGET" || fail "SSH key installation failed; run ./doctor.py mac $TARGET for details."
+            ssh-copy-id -p "$SSH_PORT" -o StrictHostKeyChecking=ask -o ConnectTimeout=7 -o ConnectionAttempts=1 -i "$KEY.pub" "$TARGET" || fail "SSH key installation failed; run ./doctor.py mac $TARGET for details."
         else
-            cat "$KEY.pub" | ssh -o StrictHostKeyChecking=ask -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive -o ConnectTimeout=7 "$TARGET" 'umask 077; mkdir -p "$HOME/.ssh"; touch "$HOME/.ssh/authorized_keys"; key=$(cat); grep -qxF "$key" "$HOME/.ssh/authorized_keys" || printf "%s\n" "$key" >> "$HOME/.ssh/authorized_keys"; chmod 700 "$HOME/.ssh"; chmod 600 "$HOME/.ssh/authorized_keys"'
+            cat "$KEY.pub" | ssh -p "$SSH_PORT" -o StrictHostKeyChecking=ask -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive -o ConnectTimeout=7 "$TARGET" 'umask 077; mkdir -p "$HOME/.ssh"; touch "$HOME/.ssh/authorized_keys"; key=$(cat); grep -qxF "$key" "$HOME/.ssh/authorized_keys" || printf "%s\n" "$key" >> "$HOME/.ssh/authorized_keys"; chmod 700 "$HOME/.ssh"; chmod 600 "$HOME/.ssh/authorized_keys"'
         fi
     fi
 
-    ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=7 "$TARGET" 'command -v python3 >/dev/null && command -v git >/dev/null && command -v bash >/dev/null && mkdir -p "$HOME/compute-handoff-work"' || fail "worker setup is incomplete; run ./setup.sh worker on Mint, then rerun this command."
-    write_config "$TARGET" "$KEY"
+    ssh -p "$SSH_PORT" -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=7 "$TARGET" 'command -v python3 >/dev/null && command -v git >/dev/null && command -v bash >/dev/null && mkdir -p "$HOME/compute-handoff-work"' || fail "worker setup is incomplete; run the matching worker setup on the device, then rerun this command."
+    if [ "$TERMUX_WORKER" -eq 1 ]; then
+        ssh -p "$SSH_PORT" -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=7 "$TARGET" 'printf "Port 8022\nPubkeyAuthentication yes\nPasswordAuthentication no\nPermitRootLogin no\n" > "$PREFIX/etc/ssh/sshd_config.d/compute-relay.conf" && sshd -t && kill -HUP "$(cat "$HOME/.cache/compute-relay/sshd.pid")"' || fail "could not harden and reload Termux sshd."
+    fi
+    write_config "$TARGET" "$KEY" "$SSH_PORT"
     BROWSER_MODE=
-    if ssh -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=7 "$TARGET" 'test -f "$HOME/.local/share/compute-relay-browser/relay_browser.py"'; then
+    if [ "$TERMUX_WORKER" -eq 1 ]; then
+        printf 'Linux browser and desktop tools are unavailable on Termux.\n'
+    elif ssh -p "$SSH_PORT" -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=7 "$TARGET" 'test -f "$HOME/.local/share/compute-relay-browser/relay_browser.py"'; then
         BROWSER_MODE=browser
     else
         printf 'Linux browser bridge is not installed. Run ./setup.sh browser on Linux to enable it.\n'
@@ -250,6 +310,7 @@ setup_mac() {
 
 case "$MODE" in
     worker) setup_worker "$@" ;;
+    termux-worker) [ "$#" -eq 1 ] || fail "Termux setup takes no extra arguments."; setup_termux_worker ;;
     mac) setup_mac "$@" ;;
     browser)
         [ "$#" -eq 1 ] || fail "browser setup takes no extra arguments."

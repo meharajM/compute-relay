@@ -54,6 +54,22 @@ The agent creates a new detached worktree at HEAD, then loops: list, read, write
 
 A 3B model is slow and can loop on ambiguous tasks; the model and step budget are configurable, and the worktree is left in place for inspection.
 
+## A2A task handoff
+
+The worker also accepts [A2A](https://a2a-protocol.org) tasks at `http://<worker>:8767/a2a`. Send the shared token in the `X-Compute-Relay-Token` header (`compute-handoff a2a token` prints it). The host agent decides who runs each task: the worker's local model, the host's own model, or rejection.
+
+```sh
+compute-handoff a2a card
+compute-handoff a2a list --state TASK_STATE_SUBMITTED
+compute-handoff a2a show <task-id>
+compute-handoff a2a decide <task-id> --executor worker --model qwen2.5-coder:3b --reason "small localized fix"
+compute-handoff a2a run <task-id>
+compute-handoff a2a cancel <task-id>
+compute-handoff a2a stats
+```
+
+The same operations are available to agents as the `remote_a2a_card`, `remote_a2a_tasks`, `remote_a2a_task`, `remote_a2a_decide`, and `remote_a2a_run` MCP tools. The worker runs a delegated task in its own worktree and returns a proposed diff; it never commits, merges, or pushes. Verify the diff and the stated test command yourself before using the result. Decisions and observed outcomes append to `~/.config/compute-handoff/delegations.jsonl`, and `a2a stats` summarizes success rate and past failures to guide future routing.
+
 ## What Codex can do on Linux
 
 Setup registers these MCP tools in Codex's shared configuration on the Mac:
@@ -67,6 +83,11 @@ Setup registers these MCP tools in Codex's shared configuration on the Mac:
 | `remote_project_setup` | Clone a Git repository into the Linux workspace, or verify an existing clean checkout. |
 | `remote_worktree_create` | Create an isolated Linux worktree for a delegated task at a committed revision. |
 | `remote_local_agent` | Run one task with the worker's own Ollama model inside a fresh worktree; returns the summary and diff. |
+| `remote_a2a_card` | Read the worker's A2A capabilities, installed models, devices, and limits. |
+| `remote_a2a_tasks` | List A2A tasks, filterable by state or assigned executor. |
+| `remote_a2a_task` | Read one A2A task with artifacts and diff. |
+| `remote_a2a_decide` | Record an A2A routing decision: worker, host, or reject. |
+| `remote_a2a_run` | Run an A2A task with the worker's local model and return the proposed diff. |
 | `remote_desktop` | Inspect accessible Linux apps, perform verified actions, and take screenshots. |
 | `remote_exec` | Run a Bash login-shell command on Linux as the configured SSH user. |
 
@@ -102,6 +123,30 @@ cd compute-relay
 ```
 
 The worker setup installs Python 3, Git, OpenSSH server, and Linux accessibility dependencies, enables the `ssh` service, creates `~/compute-handoff-work`, and runs the worker doctor. If Firefox is available it also installs the browser bridge and npm when required; the private browser runtime uses several hundred MiB of disk. Note the worker address and local SSH fingerprint it prints. Package installation uses `sudo`. No Codex installation is needed on Linux.
+
+### Android Termux worker
+
+Compute Relay supports Android as a user-started Termux worker. This uses the existing SSH worker protocol and does not require root or a separate Android APK. Termux commands run inside the Termux app sandbox; this is not a full Linux desktop and Android may stop background work.
+
+Install [Termux](https://github.com/termux/termux-app#installation) and the [Termux:API](https://github.com/termux/termux-api) companion app from the same distribution source. In Termux:
+
+```sh
+git clone https://github.com/meharajM/compute-relay.git
+cd compute-relay
+./setup.sh termux-worker
+passwd
+./termux/worker.sh
+```
+
+Keep the worker session active when you want the phone available. It holds a wake lock, starts the SSH server on Termux's standard port `8022`, and broadcasts the worker on the LAN. The Android worker page runs locally at `http://127.0.0.1:8766`; it shows the address and SSH fingerprint. Android manufacturers can still stop background processes, so this is an explicit available session, not an always-on guarantee.
+
+On the Mac, compare the fingerprint shown on Android with the preflight fingerprint, then pair the device:
+
+```sh
+./setup.sh mac --termux TERMUX_USER@ANDROID_IP
+```
+
+Pairing adds the Mac SSH key, disables Termux password login, and stores port `8022` in the host config. After pairing, future connections use key authentication. Install `Termux:API` and `pkg install termux-api` for battery-aware resource gating; without battery data, Android jobs fail closed when the configured battery reserve is enabled. The worker supports command-line tasks, Git, and builds compatible with Android's ARM userland; it does not provide Linux desktop control, system services, or CUDA GPU support.
 
 If UFW blocks SSH, the Mac doctor below prints a command that permits only the Mac's current IP. You can also rerun worker setup with that address to add the same rule:
 

@@ -1,5 +1,6 @@
 {
   "ssh_host": "dell",
+  "ssh_port": 22,
   "remote_workdir": "~/compute-handoff-work",
   "limits": {
     "min_available_mib": 1536,

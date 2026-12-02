@@ -33,6 +33,7 @@ class BrowserBridgeTests(unittest.TestCase):
             self.assertIn("memory", relay_browser.resource_problem("/tmp"))
             disk.assert_not_called()
 
+    @unittest.skipUnless(sys.platform == "linux", "the browser bridge only runs on Linux")
     def test_profile_symlink_is_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "managed"
@@ -44,6 +45,7 @@ class BrowserBridgeTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "profile is a symlink"):
                     relay_browser.serve()
 
+    @unittest.skipUnless(sys.platform == "linux", "the browser bridge only runs on Linux")
     def test_nested_firefox_profile_symlink_is_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "managed"
@@ -56,6 +58,7 @@ class BrowserBridgeTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Firefox MCP profile is a symlink"):
                     relay_browser.serve()
 
+    @unittest.skipUnless(sys.platform == "linux", "the browser bridge only runs on Linux")
     def test_stdio_server_preserves_protocol_and_closes_on_eof(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "managed"
