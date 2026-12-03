@@ -9,8 +9,12 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import pathlib
 import re
+import stat
 import sys
+import types
 import uuid
 from typing import Any, BinaryIO, TextIO
 
@@ -237,21 +241,50 @@ def _credential_id_from_argv(argv: list[str]) -> str | None:
     return value
 
 
-def _load_credential(credential_id: str | None) -> dict[str, Any] | None:
+def _load_worker_credentials(app_dir: pathlib.Path, *, owner_uid: int = 0):
+    app_dir = pathlib.Path(app_dir)
+    install_root = app_dir.parent
+    paths = ((install_root, True), (app_dir, True),
+             (app_dir / "worker_protocol.py", False), (app_dir / "worker_credentials.py", False))
+    for path, directory in paths:
+        info = path.lstat()
+        if (stat.S_ISLNK(info.st_mode) or info.st_uid != owner_uid or info.st_mode & 0o022 or
+                (directory and not stat.S_ISDIR(info.st_mode)) or
+                (not directory and not stat.S_ISREG(info.st_mode))):
+            raise RuntimeError("Worker credential source is not trusted.")
+    source_path = app_dir / "worker_credentials.py"
+    fd = os.open(source_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != owner_uid or info.st_mode & 0o022:
+            raise RuntimeError("Worker credential source is not trusted.")
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    module = types.ModuleType("_compute_relay_worker_credentials")
+    module.__file__ = str(source_path)
+    module.__package__ = ""
+    exec(compile(b"".join(chunks), str(source_path), "exec"), module.__dict__)
+    return module
+
+
+def _load_credential(credential_id: str | None, *, owner_uid: int = 0) -> dict[str, Any] | None:
     if credential_id is None:
         return None
     try:
         import grp
-        import os
         import pwd
-        try:
-            from .worker_credentials import CredentialStore
-        except ImportError:
-            from worker_credentials import CredentialStore
         group = grp.getgrnam("compute-relay")
         user = pwd.getpwnam("compute-relay")
         if (user.pw_uid <= 0 or user.pw_gid != group.gr_gid or os.geteuid() != user.pw_uid):
             return None
+        credentials = _load_worker_credentials(pathlib.Path(__file__).parent, owner_uid=owner_uid)
+        CredentialStore = credentials.CredentialStore
         store = CredentialStore(root="/", root_uid=0, root_gid=0, service_gid=group.gr_gid)
         store.validate_identity_marker(user.pw_uid, group.gr_gid)
         return store.load_credential(credential_id)

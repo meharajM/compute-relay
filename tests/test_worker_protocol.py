@@ -1,11 +1,21 @@
 from __future__ import annotations
 
 import io
+import importlib.machinery
+import importlib.util
 import json
+import grp
 import os
+import pathlib
+import pwd
+import py_compile
 import subprocess
+import sys
+import tempfile
 import unittest
 import uuid
+import struct
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from app import worker_protocol as protocol
@@ -138,6 +148,93 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertIsNone(protocol._credential_id_from_argv([]))
         self.assertIsNone(protocol._credential_id_from_argv(["--credential-id", "../escape"]))
         self.assertIsNone(protocol._credential_id_from_argv(["--credential-id", str(uuid.uuid1())]))
+
+    def test_credential_auth_ignores_poisoned_pyc_and_conflicting_import_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            install = pathlib.Path(root) / "install"
+            app = install / "app"
+            app.mkdir(parents=True)
+            dispatcher = app / "worker_protocol.py"
+            dispatcher.write_text("# forced dispatcher\n", encoding="utf-8")
+            source = app / "worker_credentials.py"
+            trusted_source = (
+                "class CredentialStore:\n"
+                "    def __init__(self, **kwargs): pass\n"
+                "    def validate_identity_marker(self, uid, gid): pass\n"
+                "    def load_credential(self, credential_id): return {'grants': ['worker.status']}\n"
+            )
+            poison_source = "raise RuntimeError('poisoned bytecode executed')\n"
+            source_size = max(len(poison_source.encode("utf-8")), len(trusted_source.encode("utf-8")))
+            poison_source = poison_source.ljust(source_size)
+            trusted_source = trusted_source.ljust(source_size)
+            source.write_text(poison_source, encoding="utf-8")
+            timestamp = int(source.stat().st_mtime)
+            py_compile.compile(str(source), doraise=True,
+                               invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+            pyc = pathlib.Path(importlib.util.cache_from_source(str(source)))
+            source.write_text(trusted_source, encoding="utf-8")
+            os.utime(source, (timestamp, timestamp))
+            trusted_bytes = trusted_source.encode("utf-8")
+            self.assertEqual(len(trusted_bytes), len(poison_source.encode("utf-8")))
+            self.assertEqual(source.stat().st_size, len(trusted_bytes))
+            cache_header = pyc.read_bytes()[:16]
+            self.assertEqual(cache_header[:4], importlib.util.MAGIC_NUMBER)
+            self.assertEqual(struct.unpack("<I", cache_header[4:8])[0], 0)
+            self.assertEqual(struct.unpack("<II", cache_header[8:16]),
+                             (int(source.stat().st_mtime), source.stat().st_size))
+            self.assertTrue(pyc.is_file())
+            poisoned_spec = importlib.machinery.PathFinder.find_spec("worker_credentials", [str(app)])
+            self.assertEqual(pathlib.Path(poisoned_spec.cached), pyc)
+
+            conflict_root = pathlib.Path(root) / "conflict"
+            conflict = conflict_root / "app"
+            conflict.mkdir(parents=True)
+            (conflict / "__init__.py").write_text("# conflicting regular package\n", encoding="utf-8")
+            (conflict / "worker_credentials.py").write_text(
+                "raise RuntimeError('conflicting module executed')\n", encoding="utf-8",
+            )
+            credential_id = str(uuid.uuid4())
+            group = SimpleNamespace(gr_gid=os.getgid())
+            user = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+            saved_path = sys.path[:]
+            saved_modules = {name: module for name, module in sys.modules.items()
+                             if name == "app" or name.startswith("app.") or name == "worker_credentials"}
+            try:
+                path_cases = (
+                    [str(app)],
+                    [str(conflict_root), str(install)],
+                    [str(install), str(conflict_root)],
+                )
+                for index, search_path in enumerate(path_cases):
+                    for name in saved_modules:
+                        sys.modules.pop(name, None)
+                    sys.path[:] = search_path
+                    if index in (1, 2):
+                        package_spec = importlib.machinery.PathFinder.find_spec("app", sys.path)
+                        self.assertEqual(pathlib.Path(package_spec.origin), conflict / "__init__.py")
+                    with patch.object(protocol, "__file__", str(dispatcher)), \
+                         patch.object(protocol, "__package__", ""), \
+                         patch.object(grp, "getgrnam", return_value=group), \
+                         patch.object(pwd, "getpwnam", return_value=user), \
+                         patch.object(os, "geteuid", return_value=user.pw_uid):
+                        credential = protocol._load_credential(credential_id, owner_uid=os.getuid())
+                        self.assertEqual(credential, {"grants": ["worker.status"]})
+                        self.assertNotIn("app", sys.modules)
+                        self.assertNotIn("worker_credentials", sys.modules)
+                        stdout, stderr = io.BytesIO(), io.StringIO()
+                        protocol.main(io.BytesIO(request_frame()), stdout, stderr,
+                                      credential_id=credential_id,
+                                      credential_loader=lambda value: protocol._load_credential(
+                                          value, owner_uid=os.getuid()))
+                        response = json.loads(stdout.getvalue())
+                        self.assertEqual(response["error"]["code"], "capability_unavailable")
+                        self.assertEqual(stderr.getvalue(), "")
+            finally:
+                for name in tuple(sys.modules):
+                    if name == "app" or name.startswith("app.") or name == "worker_credentials":
+                        del sys.modules[name]
+                sys.modules.update(saved_modules)
+                sys.path[:] = saved_path
 
     def test_malformed_request_returns_one_bounded_error_and_generic_stderr(self):
         stdout, stderr = io.BytesIO(), io.StringIO()
