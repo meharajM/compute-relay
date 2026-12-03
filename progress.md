@@ -9,7 +9,7 @@
 ## Current source, sync, and build
 
 - Merged `codex/no-terminal-desktop` into `main`; pushed merge commit `54c8834`. The package metadata and lockfile now report version `0.2.0`.
-- Linux checkout `/home/meharaj/compute-handoff-work/compute-relay-latest` pulled `main` at `54c8834`. Its prior tree was clean; no Linux source commits needed pushing.
+- Mac workspace and Linux checkout `/home/meharaj/compute-handoff-work/compute-relay-latest` are both on clean `main` checkouts. Linux had no source commits to push; Linux project operations in this session used the Compute Relay worker.
 - Excluded `codex/worker-connection` wholesale: it predates the current no-terminal app and removes the current sandbox/IPC controls, Linux helper, and runtime packaging. Its terminal-only SSH setup also conflicts with the product requirement. Its old icon/version edits are superseded by the current SVG and `0.2.0` metadata.
 - Linux Mint 22.2 x86_64 test suite at `main`: 91 tests, 90 passed, 1 macOS-only skip.
 - Linux DEB rebuilt from `main` using Node 22.12.0, Electron 45.6.0, and electron-builder 26.18.1. CPython 3.13.18 relocation check passed. Artifact: `/home/meharaj/compute-handoff-work/compute-relay-latest/desktop-app/dist/compute-relay-desktop_0.2.0_amd64.deb`; SHA-256 `c4985999c9bc49b6d4554c7355fc1e3194dd97df41247613f9ee7076c03e9c6f`.
@@ -45,4 +45,4 @@
 - Linux Mint’s graphical package installer is unresponsive for this DEB; the user opted to install through `apt` in a terminal. The new app still needs Start/Stop verification after installation.
 - The macOS DMG is unsigned and may trigger Gatekeeper warnings when opened.
 - If macOS Remote Login is off, Relay opens System Settings for the user to enable it. Pairing still depends on the Worker’s existing SSH account authentication; unrelated SSH policy and keys remain unchanged.
-- `graphify-out/` in the Mac checkout is untracked local output and must stay out of commits.
+- Generated `graphify-out/` was preserved outside the repo at `/private/tmp/compute-relay-graphify-out-backup-20261203` so the Mac workspace could safely switch to `main`; it is not part of project source.
