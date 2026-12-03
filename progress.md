@@ -21,7 +21,7 @@
 ## Current source, sync, and build
 
 - Merged `codex/no-terminal-desktop` into `main`; pushed merge commit `54c8834`. The package metadata and lockfile now report version `0.2.0`.
-- Mac workspace and Linux checkout `/home/meharaj/compute-handoff-work/compute-relay-latest` are both on clean `main` checkouts. Linux had no source commits to push; Linux project operations in this session used the Compute Relay worker.
+- At the latest verification, Mac and Linux source checkouts are both on `main` at `217e699202b6a8baeef6464866a7e7f3ef0b4c7f`; Linux is clean. The Mac workspace has only generated `graphify-out/` analysis files uncommitted; they were excluded from the push. Linux project operations and sync used the Compute Relay Worker.
 - Excluded `codex/worker-connection` wholesale: it predates the current no-terminal app and removes the current sandbox/IPC controls, Linux helper, and runtime packaging. Its terminal-only SSH setup also conflicts with the product requirement. Its old icon/version edits are superseded by the current SVG and `0.2.0` metadata.
 - Linux Mint 22.2 x86_64 test suite at `main`: 91 tests, 90 passed, 1 macOS-only skip.
 - Linux DEB rebuilt from `main` using Node 22.12.0, Electron 45.6.0, and electron-builder 26.18.1. CPython 3.13.18 relocation check passed. Artifact: `/home/meharaj/compute-handoff-work/compute-relay-latest/desktop-app/dist/compute-relay-desktop_0.2.0_amd64.deb`; SHA-256 `c4985999c9bc49b6d4554c7355fc1e3194dd97df41247613f9ee7076c03e9c6f`.
