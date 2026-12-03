@@ -61,6 +61,8 @@ Separate lifecycle/setup from task execution. No remote task may supply executab
 
 Primary areas: `compute_handoff.py`, `app/pairing.py`, `app/lifecycle.py`, `packaging/linux/worker_helper.py`, `app/relay_app.py`, CLI/setup paths.
 
+The proposed v1 framing, operation matrix, exact limits, route mapping, and capability gates are documented in [Worker protocol v1](docs/worker-protocol.md). This document is a design contract only; current request paths remain unrestricted until the clean-install cutover gate passes.
+
 - [ ] Create a dedicated unprivileged Relay service identity, private state, and task storage with no sudo membership or access to the owner's home.
 - [ ] Replace SSH execution of Host-supplied Python with a fixed, installed, versioned dispatcher. If SSH remains the transport, enforce its command at the server boundary; disable shell, PTY, forwarding, user startup scripts, and arbitrary subsystem execution.
 - [ ] Generate Relay-specific keys during clean pairing. Do not reuse the owner's general-purpose SSH identity. Compare Worker fingerprints locally; do not trust unauthenticated LAN advertisements.
