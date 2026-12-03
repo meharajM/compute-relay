@@ -9,9 +9,10 @@
 - Mac and Linux `0.2.5` artifacts and test suites correspond to source commit `f3368547b4f14df71da95e784515262d972a3002`; follow-up docs and skill updates are pushed to `main` and synced to Linux. Mac and Linux suites each ran 100 tests (7 Mac platform skips; 1 Mac-only Linux skip). The Linux `0.2.5` DEB SHA-256 is `998f669ed7933eb99f15fbb24e1c29a2db51c5e84dba949d90175426994f3104`; its package metadata is `0.2.5`, and the archive contains no Python bytecode.
 - Mac arm64 `0.2.5` DMG and ZIP were built from `f336854`: DMG SHA-256 `00703b71306eb7712294671c97cf3017de33344255b3b3e38452784e0dbbec3f`; ZIP SHA-256 `142703e127ef1f980f3b794e9a363895587a434f408dfd356fcc143651ba0672`.
 - Finder replaced `/Applications/Compute Relay.app` with the `0.2.5` app. The installed bundle plist and visible UI both report `0.2.5`; the running process path is `/Applications/Compute Relay.app`. Deep-strict signature verification passed before and after launch, and the installed bundle still contains zero `__pycache__`, `.pyc`, or `.pyo` files. Host Start changed to Stop Host. Old mounted Compute Relay images were ejected to prevent launching stale copies.
-- Linux still has package `0.2.2`; the app directory chain remains `0775` and the helper is `0644`, so the protected-helper check is expected to reject it until upgrade. The user is unlocked and the GNOME Terminal titled `Compute Relay 0.2.5 install` visibly shows the matching DEB hash and sudo prompt; install completion is pending the user's direct terminal entry.
+- Linux `0.2.5` DEB install completed through the user-visible terminal. `dpkg-query` reports `install ok installed 0.2.5`; `/opt/Compute Relay`, `resources`, and `relay` are `0755 root:root`, and `linux_worker_helper.py` is `0644 root:root`. The installed runtime's `app.lifecycle._trusted_linux_helper()` returns trusted. The terminal's “rejected” result was a false negative: that check ran from the user-owned project checkout, whose helper correctly fails the root-ownership check. OpenSSH is active and port 22 is reachable; `compute-relay-worker@meharaj.service` is inactive and not enabled until Start Worker runs.
+- The initial Linux app process predates the package upgrade (started at 10:40, before installed files stamped 12:18) and ran the replaced executable. A fresh launch from the installed package now visibly reports `v0.2.5` and shows Start Worker. The Worker service is inactive; Start/Stop and connection checks remain pending. The desktop locked during refresh; the user has since unlocked it.
 - A lock-resilience audit found no Worker code defect: Linux runs `compute-relay-worker@USER.service` as a systemd system service, independent of desktop lock/logout while the laptop is awake. First install and Start/Stop use interactive `pkexec`; suspend pauses CPU/network and is a separate power-policy decision.
-- Remaining: complete the user-authorized Linux package install; verify installed version, repaired helper permissions/trust, Worker Start/Stop and service health; then verify Mac-to-Linux connection and one real work handoff if pairing state permits. Mac Host is running and currently reports no available Worker.
+- Remaining: relaunch Linux `0.2.5`; verify Worker Start/Stop, service health across screen lock while awake, and Mac-to-Linux connection plus one real work handoff if pairing state permits. Mac Host is running and currently reports no available Worker.
 
 **Plan** — [Implementation and acceptance plan](plans/no-terminal-desktop-setup.md) · **Updated** 2026-12-03
 
@@ -50,7 +51,7 @@
 | Area | Status |
 |---|---|
 | Linux DEB build and unit suite | `0.2.5` built from `f336854`; 100 tests, 99 passed, 1 macOS-only skip; archive modes and no-bytecode contents validated. |
-| Linux install and Start/Stop UI | `0.2.2` remains installed; `0.2.5` install terminal was launched but not confirmed visible because remote screenshot still showed Cinnamon's idle/lock screen. Verify version, repaired modes, helper trust, Start/Stop, service state, and launcher after unlock. |
+| Linux install and Start/Stop UI | `0.2.5` installed; helper permissions/trust and OpenSSH:22 verified. Fresh UI visibly reports `v0.2.5` and Start Worker. Worker Start/Stop and service health await the UI action and OS authorization if prompted. |
 | Old Linux AppImage cleanup | Pending latest-app verification; preserve config, SSH keys, and workspaces |
 | Fresh-account pairing, retries, rollback, existing-key preservation | Unit checked; cross-machine check pending |
 | Host MCP startup/list and live paired Worker operation | Protocol checked locally; paired live operation pending |
@@ -74,8 +75,8 @@
 
 ## Risks and constraints
 
-- Linux graphical install is blocked by Mint installer/session behavior and recurring desktop auto-lock; a DEB build does not verify PolicyKit authorization or systemd lifecycle.
-- Linux Mint’s graphical package installer is unresponsive for this DEB; the user opted to install through `apt` in a terminal. The new app still needs Start/Stop verification after installation.
+- Mint's graphical package installer remains unresponsive for this DEB; user-visible terminal install succeeded. Linux `0.2.5` Worker Start/Stop and systemd lifecycle still need GUI verification.
+- Linux auto-lock can interrupt GUI testing; it does not stop the system Worker service while the laptop remains awake. AC idle-lock setting is under review; suspend still pauses CPU/network work.
 - macOS build is signed with an Apple Development identity but not notarized; Gatekeeper may still warn on another machine.
 - If macOS Remote Login is off, Relay opens System Settings for the user to enable it. Pairing still depends on the Worker’s existing SSH account authentication; unrelated SSH policy and keys remain unchanged.
 - Generated `graphify-out/` was preserved outside the repo at `/private/tmp/compute-relay-graphify-out-backup-20261203` so the Mac workspace could safely switch to `main`; it is not part of project source.
