@@ -19,7 +19,7 @@
 ## Real-app checks
 
 - Mac app built and installed through Finder from the no-terminal source. Host Start and Stop changed the dashboard state. A brief dashboard/config mismatch occurred during testing; clean persistence across restart remains unchecked. The current `0.2.0` DMG is built but has not yet replaced the installed bundle.
-- Linux package install is now in progress in a visible GNOME Terminal at the user's request. The command targets `/home/meharaj/compute-handoff-work/compute-relay-latest/desktop-app/dist/compute-relay-desktop_0.2.0_amd64.deb`; the user enters sudo authorization directly. Do not mark installed until the terminal result and `dpkg-query` confirm it. The previous launcher pointed to `/home/meharaj/compute-handoff-work/compute-relay/desktop-app/dist/Compute Relay-0.1.0.AppImage`, whose UI lacks Start/Stop.
+- Linux install attempt used a visible GNOME Terminal and the verified `0.2.0` DEB, but the command timed out after 20 minutes with no apt output. The desktop auto-locked while it waited. Read-only `dpkg-query` confirms the package is not installed; the old `0.1.0` AppImage remains. Wait for the user to unlock Linux before reopening a visible install prompt.
 - Linux APT validates the rebuilt DEB (`check=True`, no missing dependencies or extra package changes). Mint’s Package Installer opens the package, but its Install Package button remains gray/unresponsive while the installer process consumes CPU. Starting the installed MATE PolicyKit agent did not produce an authorization prompt.
 - A graphical PolicyKit `dpkg` install was opened as a fallback, but the Linux desktop locked before showing the prompt. No package was installed or old app removed. Existing Worker, user config, SSH keys, and workspaces remain untouched.
 
@@ -50,7 +50,7 @@
 
 ## Risks and constraints
 
-- Linux graphical install is blocked by the Mint installer/session behavior; a DEB build does not verify PolicyKit authorization or systemd lifecycle.
+- Linux graphical install is blocked by Mint installer/session behavior and recurring desktop auto-lock; a DEB build does not verify PolicyKit authorization or systemd lifecycle.
 - Linux Mint’s graphical package installer is unresponsive for this DEB; the user opted to install through `apt` in a terminal. The new app still needs Start/Stop verification after installation.
 - The macOS DMG is unsigned and may trigger Gatekeeper warnings when opened.
 - If macOS Remote Login is off, Relay opens System Settings for the user to enable it. Pairing still depends on the Worker’s existing SSH account authentication; unrelated SSH policy and keys remain unchanged.

@@ -53,11 +53,12 @@ In this work, a stale `codex/worker-connection` branch was not merged wholesale 
 - Linux DEB `compute-relay-desktop_0.2.0_amd64.deb` was built from that source commit. Its SHA-256 is `c4985999c9bc49b6d4554c7355fc1e3194dd97df41247613f9ee7076c03e9c6f`; APT metadata checks passed.
 - Linux tests previously passed 90/91 with one macOS-only skip. The DEB has not yet been confirmed installed; the prior Mint Package Installer remained unresponsive and its authorization prompt did not appear.
 - The Linux Worker ran the Linux build and test suite; native Codex subagents handled the broader read-only product/workflow synthesis and code audit. No A2A model task was executed: the task list was empty, and the card request failed.
-- A new visible GNOME Terminal install using that exact DEB was started at the user's request. The user is entering sudo authorization directly. **Install result: pending.**
+- A new visible GNOME Terminal install using that exact DEB was started at the user's request, but the Linux desktop auto-locked while it was waiting. The remote command timed out after 20 minutes without apt output. `dpkg-query` confirms `compute-relay-desktop` is still not installed; the old `0.1.0` AppImage remains. **Install result: not completed.**
 - A2A task history returned “No tasks.” The A2A card request returned “Remote operation failed”; this does not prove there was no task history. Resource status and the clean Linux checkout were independently readable over SSH.
 - The previous Linux launcher still pointed at the `0.1.0` AppImage. This supports verifying installed version and launcher path before judging the new UI.
 - The Mac app's Host Start/Stop was previously exercised. Clean persistence after restart and full Linux Start/Stop/service behavior remain unverified.
 - Mint's installer failure may belong to the desktop package-manager/authorization flow rather than the DEB. APT validation alone cannot establish which; the visible terminal install will provide the next evidence.
+- A visible terminal does not make installation unattended-safe if the desktop locks before the user enters authorization. Keep the prompt user-controlled, but pause/notify on lock and retry only after the desktop is available.
 
 ## Follow-up findings not fixed here
 
