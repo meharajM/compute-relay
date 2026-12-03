@@ -45,7 +45,8 @@
 - App/MCP/skill improvements are committed and pushed as `be84686` and `fb4093a` (progress checkpoint `989e3b2`): show the running desktop app version; replace an unavailable “Repair” instruction with a real reinstall recovery path; distinguish a stopped Worker service from SSH transport failures; make blank MCP errors actionable; report the A2A card's loopback URL accurately; explain that failed A2A reads are not an empty task list; document SSH-stdio A2A; and require exact commit/dirty-state checks for source sync.
 - App package version advanced to `0.2.1` for these code changes. Linux build/install and Mac DMG must use the same committed source; Linux build remains on the Worker.
 - A2A history check returned no tasks; A2A card returned `Remote operation failed`. Treat card failure as unavailable history, not an empty ledger.
-- Linux source checkout was independently confirmed clean on `main` at `883a9a54b38213cdb9261de314e9b113e2f13c4a`. Mac `main` now has pushed commit `fb4093a`; Linux pull/build is pending the active package-install session.
+- Linux source checkout was independently confirmed clean on `main` at `883a9a54b38213cdb9261de314e9b113e2f13c4a`. Mac `main` has the pushed learning/app fixes through `9737a6b`; Linux pull/build is pending the active package-install session.
+- Follow-up gaps recorded in the operating model: in-app package progress, Host scanner bind health, post-update Worker restart, build commit stamping, and binary artifact transfer.
 
 ## Risks and constraints
 

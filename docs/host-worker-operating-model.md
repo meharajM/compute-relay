@@ -59,6 +59,14 @@ In this work, a stale `codex/worker-connection` branch was not merged wholesale 
 - The Mac app's Host Start/Stop was previously exercised. Clean persistence after restart and full Linux Start/Stop/service behavior remain unverified.
 - Mint's installer failure may belong to the desktop package-manager/authorization flow rather than the DEB. APT validation alone cannot establish which; the visible terminal install will provide the next evidence.
 
+## Follow-up findings not fixed here
+
+- Linux in-app package setup buffers helper output until completion, so the UI does not yet show apt progress or granular authorization/package stages.
+- Host discovery startup can be reported as running before its UDP socket bind succeeds. Keep Host/manual SSH readiness distinct from LAN discovery health.
+- Replacing installed Linux app files may leave an already running Worker service on old code. Define and verify a safe service refresh after updates without dropping pairings or interrupting jobs unexpectedly.
+- App-visible release version identifies the package but not its source commit. Add a build revision stamp if users need the UI to prove that Mac, Linux, and an installer contain identical source.
+- The remote MCP file tools handle text only; a Linux-built binary cannot currently be downloaded to the Mac through this bridge. Build/install Linux artifacts on the Worker unless cross-machine delivery becomes a requirement.
+
 ## Acceptance checklist
 
 - [ ] Fresh install and upgrade on macOS and Linux; installed version and launched path are visible.
