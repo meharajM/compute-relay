@@ -83,6 +83,7 @@ Decisions and observed outcomes append to `~/.config/compute-handoff/delegations
 - Normal end-user setup stays inside Compute Relay and uses graphical OS authorization for Linux system changes. A user-requested terminal install is a one-time recovery path, not the product setup flow.
 - Treat package metadata validation, package installation, and successful app launch as separate checks. Confirm the installed package version and actual launcher path before concluding that a UI control is missing. Keep the previous app until the new build launches and its version is visible; preserve config, SSH keys, and workspaces.
 - If Worker Start shows a generic local `fetch failed`, inspect the app lifecycle/backend exception before diagnosing SSH or network reachability; confirm the packaged Start response after fixing the local failure.
+- If Linux says the protected Worker helper is missing while the package is installed, inspect the helper and every parent directory under `/opt/Compute Relay`: keep them root-owned, with no group/world write bits. Rebuild package permissions instead of weakening the trust check.
 - Never claim an install, service start, restart, or old-app removal succeeded without checking resulting system state. Do not read or enter the user's password.
 
 ## Guardrails

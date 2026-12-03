@@ -25,14 +25,15 @@
 ## Real-app checks
 
 - Mac `/Applications/Compute Relay.app` now visibly reports `0.2.1`. Host Stop and Start changed the dashboard state as expected. Worker Start in the packaged app showed `TypeError: fetch failed`; direct source reproduction before the fix raised `NameError: worker_ssh_port is not defined` in `_write_launch_agent`. The source now imports that helper and has a regression test for the configured SSH port; a fixed packaged Worker-start check is pending.
-- Linux `remote_status` and read-only remote commands work. After the user approved sudo, `dpkg-query` now reports `install ok installed 0.2.0`; the old `0.1.0` AppImage remains. The desktop is unlocked now, but no Linux app window is open. The `0.2.2` package is not built yet.
+- Linux `remote_status` and read-only remote commands work. After the user approved sudo, `dpkg-query` reports `install ok installed 0.2.0`; the old `0.1.0` AppImage remains. I launched the Linux app: Start Worker is visible and SSH:22 is reachable, but it says the protected helper is missing. The helper exists root:root mode `0664`; the app root, `resources`, and `relay` directories are `0775`, so the trust check correctly rejects the group-writable paths.
 - Linux `apt-get -s install` validates the `0.2.1` DEB (`check=True`, one new package, zero removals). Mint’s Package Installer opens the package, but its Install Package button remains gray/unresponsive while the installer process consumes CPU. Starting the installed MATE PolicyKit agent did not produce an authorization prompt.
 - An earlier graphical PolicyKit `dpkg` install was opened as a fallback, but the Linux desktop locked before showing the prompt. The user later approved the `0.2.0` APT install; package state now reports installed. The Worker service is inactive, and the old AppImage still needs cleanup after the replacement is launched and verified.
 
 ### Worker-start fix and next build
 
 - Added `from app.discovery import worker_ssh_port` to `app/lifecycle.py`. The focused `test_lifecycle.py` suite passes on macOS (2 tests); the new regression test checks that a configured port reaches the macOS SSH readiness check.
-- Bumped the desktop package to `0.2.2`. Mac DMG/ZIP and Linux DEB builds from the fixed commit are pending; Linux tests/build must run on the Compute Relay Worker.
+- Added an electron-builder `afterPack` hook that secures the Linux helper (0644) and its parent directories inside the app bundle (0755), with a permission assertion. Updated the Linux helper error copy to distinguish an unsafe/missing helper from an absent package.
+- Bumped the desktop package to `0.2.2`. Mac DMG/ZIP and Linux DEB builds from the fixed commit are pending; Linux tests/build must run on the Compute Relay Worker. Verify extracted DEB modes and real Worker Start before treating the Linux fix as complete.
 - The Mac app is restored to Host mode and running. The previous app bundle is preserved at `/tmp/Compute Relay-0.1.0.app-backup` until `0.2.2` launches successfully.
 
 ## Remaining acceptance work
@@ -40,7 +41,7 @@
 | Area | Status |
 |---|---|
 | Linux DEB build and unit suite | `0.2.2` pending; Linux Worker is reachable for CLI work |
-| Linux install and Start/Stop UI | `0.2.0` package is installed; `0.2.2` install and GUI check pending |
+| Linux install and Start/Stop UI | `0.2.0` app is installed and launched; Start Worker fails its helper trust check due `0664`/`0775` package modes. Verify `0.2.2` modes and controls after install. |
 | Old Linux AppImage cleanup | Pending latest-app verification; preserve config, SSH keys, and workspaces |
 | Fresh-account pairing, retries, rollback, existing-key preservation | Unit checked; cross-machine check pending |
 | Host MCP startup/list and live paired Worker operation | Protocol checked locally; paired live operation pending |

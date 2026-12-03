@@ -129,7 +129,10 @@ def _trusted_linux_helper() -> bool:
 
 def _linux_helper(action: str, timeout: int = 300) -> tuple[bool, str]:
     if not _trusted_linux_helper():
-        return False, "Install the Compute Relay Debian package to add its protected worker helper."
+        return False, (
+            "The protected Worker helper is missing or has unsafe permissions. "
+            "Reinstall Compute Relay and retry."
+        )
     if not shutil.which("pkexec"):
         return False, "This Linux desktop does not provide a graphical authorization service."
     try:

@@ -13,8 +13,8 @@
     "start": "electron .",
     "stage:runtime:mac": "COMPUTE_RELAY_TARGET=mac bash ../scripts/stage-python-runtime.sh",
     "stage:runtime:linux": "COMPUTE_RELAY_TARGET=linux bash ../scripts/stage-python-runtime.sh",
-    "build:mac": "npm run stage:runtime:mac && electron-builder --mac dmg zip",
-    "build:linux": "npm run stage:runtime:linux && electron-builder --linux deb"
+    "build:mac": "npm run stage:runtime:mac && electron-builder --config electron-builder.config.js --mac dmg zip",
+    "build:linux": "npm run stage:runtime:linux && electron-builder --config electron-builder.config.js --linux deb"
   },
   "devDependencies": {
     "electron": "45.6.0",

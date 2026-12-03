@@ -60,7 +60,8 @@ In this work, a stale `codex/worker-connection` branch was not merged wholesale 
 - A2A task history returned “No tasks.” The A2A card request returned “Remote operation failed”; this does not prove there was no task history. Resource status and the clean Linux checkout were independently readable over SSH.
 - The previous Linux launcher still pointed at the `0.1.0` AppImage. This supports verifying installed version and launcher path before judging the new UI.
 - On macOS, the installed `0.2.1` app visibly reported its version; Host Stop and Start both changed the UI state as expected. Worker Start showed `TypeError: fetch failed`. A direct source reproduction raised `NameError: worker_ssh_port is not defined` in `_write_launch_agent`; source now imports the helper and a regression test verifies the configured SSH port reaches the readiness check. The fixed packaged Worker path still needs a new-build GUI check.
-- Linux `remote_status` and read-only remote commands worked while the desktop was locked. The user reported approving sudo for `0.2.0`; `dpkg-query` later reported `install ok installed 0.2.0`. The desktop is now unlocked, but the old `0.1.0` AppImage remains and no Linux app window has been verified.
+- Linux `remote_status` and read-only remote commands worked while the desktop was locked. After the user approved sudo, `dpkg-query` reported `install ok installed 0.2.0`; the old `0.1.0` AppImage remains.
+- The installed Linux `0.2.0` app was launched on the physical desktop. Start Worker is visible and SSH is reachable on port 22, but readiness says the protected helper is missing. The helper exists at `/opt/Compute Relay/resources/relay/linux_worker_helper.py` as root:root mode `0664`; its app root, `resources`, and `relay` parents are root:root mode `0775`. `_trusted_linux_helper` correctly rejects these group-writable paths. A `0.2.2` `afterPack` hook now forces helper mode `0644` and its parent chain inside the app bundle to `0755`, with an assertion; packaged DEB modes and actual Worker Start are still pending verification.
 - Clean persistence after restart and complete Linux Start/Stop/service behavior remain unverified.
 - Mint's installer failure may belong to the desktop package-manager/authorization flow rather than the DEB. APT validation alone cannot establish which; the visible terminal install will provide the next evidence.
 - A visible terminal does not make installation unattended-safe if the desktop locks before the user enters authorization. Keep the prompt user-controlled, but pause/notify on lock and retry only after the desktop is available.
@@ -76,7 +77,7 @@ In this work, a stale `codex/worker-connection` branch was not merged wholesale 
 ## Acceptance checklist
 
 - [ ] Fresh install and upgrade on macOS and Linux; installed version and launched path are visible.
-- [ ] Start/Stop Host and Worker on each OS; macOS Host Start/Stop passed on `0.2.1`, but macOS Worker Start needs confirmation with the fixed package. State must match actual scanner/service health after close, reopen, and reboot.
+- [ ] Start/Stop Host and Worker on each OS; macOS Host Start/Stop passed on `0.2.1`, macOS Worker Start needs a fixed-package check, and Linux Worker Start awaits secure DEB permission verification. State must match actual scanner/service health after close, reopen, and reboot.
 - [ ] Pair over LAN and existing VPN; verify fingerprint approval, retry, rollback, and preservation of unrelated SSH keys/settings.
 - [ ] Confirm Worker service restart after an app update and safely stop active Relay jobs.
 - [ ] Verify repair/uninstall preserves user data and removes only Relay-owned service/key material.

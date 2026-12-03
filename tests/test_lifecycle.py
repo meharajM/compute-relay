@@ -12,6 +12,17 @@ import compute_relay_worker
 
 
 class WorkerLifecycleTests(unittest.TestCase):
+    def test_untrusted_linux_helper_reports_reinstall_recovery(self):
+        with patch.object(lifecycle, "_trusted_linux_helper", return_value=False):
+            self.assertEqual(
+                lifecycle._linux_helper("start"),
+                (
+                    False,
+                    "The protected Worker helper is missing or has unsafe permissions. "
+                    "Reinstall Compute Relay and retry.",
+                ),
+            )
+
     def test_launch_agent_checks_configured_ssh_port_before_macos_setup(self):
         with patch.dict(os.environ, {"COMPUTE_RELAY_SSH_PORT": "2222"}):
             with patch.object(lifecycle, "ssh_server_ready", return_value=False) as ssh_ready:
