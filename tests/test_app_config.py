@@ -101,7 +101,7 @@ class AgentConfigTests(unittest.TestCase):
             relay_config = home / ".config" / "compute-handoff" / "config.json"
             relay_config.parent.mkdir(parents=True)
             relay_config.write_text(json.dumps({"ssh_host": "dev@192.0.2.8", "remote_workdir": "~/work"}))
-            config = home / ".gemini" / "antigravity" / "mcp_config.json"
+            config = home / ".gemini" / "config" / "mcp_config.json"
             config.parent.mkdir(parents=True)
             config.write_text(json.dumps({"mcpServers": {"other": {"args": ["keep"]}, "compute_relay": {"env": {"keep": "yes"}}}}))
             with patch.dict(os.environ, {"HOME": str(home)}), patch.object(relay_app, "CONFIG_PATH", relay_config), patch.object(relay_app, "AGY_MCP_PATH", config):
@@ -110,10 +110,80 @@ class AgentConfigTests(unittest.TestCase):
             self.assertIn("MCP server verified", message)
             data = json.loads(config.read_text(encoding="utf-8"))
             entry = data["mcpServers"]["compute_relay"]
-            self.assertEqual(entry["args"], [str(relay_app.ROOT / "compute_handoff.py"), "--config", str(relay_config), "mcp"])
+            self.assertEqual(entry["args"], ["-B", str(relay_app.ROOT / "compute_handoff.py"), "--config", str(relay_config), "mcp"])
             self.assertEqual(entry["command"], relay_app.sys.executable)
             self.assertEqual(entry["env"], {"keep": "yes"})
             self.assertEqual(data["mcpServers"]["other"], {"args": ["keep"]})
+            skill = home / ".gemini" / "config" / "skills" / "compute-handoff" / "SKILL.md"
+            self.assertEqual(skill.read_text(encoding="utf-8"), (relay_app.ROOT / "skills" / "compute-handoff" / "SKILL.md").read_text(encoding="utf-8"))
+
+    def test_antigravity_updates_user_owned_symlink_target_and_keeps_link(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            relay_config = home / ".config" / "compute-handoff" / "config.json"
+            relay_config.parent.mkdir(parents=True)
+            relay_config.write_text(json.dumps({"ssh_host": "dev@192.0.2.8", "remote_workdir": "~/work"}))
+            target = home / ".gemini" / "config" / "mcp_config.json"
+            target.parent.mkdir(parents=True)
+            target.write_text(json.dumps({"mcpServers": {"other": {"keep": True}}}))
+            config_link = home / ".gemini" / "antigravity" / "mcp_config.json"
+            config_link.parent.mkdir(parents=True)
+            config_link.symlink_to(target)
+            with patch.dict(os.environ, {"HOME": str(home)}), patch.object(relay_app, "CONFIG_PATH", relay_config), patch.object(relay_app, "AGY_MCP_PATH", config_link):
+                ok, _ = relay_app.integrate_agent("antigravity")
+            self.assertTrue(ok)
+            self.assertTrue(config_link.is_symlink())
+            data = json.loads(target.read_text(encoding="utf-8"))
+            self.assertEqual(data["mcpServers"]["other"], {"keep": True})
+            self.assertIn("compute_relay", data["mcpServers"])
+
+    def test_antigravity_rejects_symlink_target_outside_user_home(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as outside:
+            home, outside = Path(directory), Path(outside)
+            relay_config = home / ".config" / "compute-handoff" / "config.json"
+            relay_config.parent.mkdir(parents=True)
+            relay_config.write_text(json.dumps({"ssh_host": "dev@192.0.2.8", "remote_workdir": "~/work"}))
+            target = outside / "mcp_config.json"
+            target.write_text('{"preserve": true}')
+            config_link = home / ".gemini" / "antigravity" / "mcp_config.json"
+            config_link.parent.mkdir(parents=True)
+            config_link.symlink_to(target)
+            with patch.dict(os.environ, {"HOME": str(home)}), patch.object(relay_app, "CONFIG_PATH", relay_config), patch.object(relay_app, "AGY_MCP_PATH", config_link):
+                with self.assertRaisesRegex(ValueError, "outside the user home"):
+                    relay_app.integrate_agent("antigravity")
+            self.assertEqual(target.read_text(encoding="utf-8"), '{"preserve": true}')
+
+    def test_opencode_skill_symlink_updates_shared_user_skill(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            relay_config = home / ".config" / "compute-handoff" / "config.json"
+            relay_config.parent.mkdir(parents=True)
+            relay_config.write_text(json.dumps({"ssh_host": "dev@192.0.2.8", "remote_workdir": "~/work"}))
+            shared_skill = home / ".codex" / "skills" / "compute-handoff"
+            shared_skill.mkdir(parents=True)
+            (shared_skill / "SKILL.md").write_text("old skill", encoding="utf-8")
+            opencode_skill = home / ".config" / "opencode" / "skills" / "compute-handoff"
+            opencode_skill.parent.mkdir(parents=True)
+            opencode_skill.symlink_to(shared_skill)
+            opencode_config = home / ".config" / "opencode" / "opencode.json"
+            opencode_config.parent.mkdir(parents=True, exist_ok=True)
+            opencode_config.write_text(json.dumps({"mcp": {
+                "compute_relay": {"command": ["old"], "enabled": True},
+                "other": {"command": ["other"]}, "timeout": 30000,
+            }}))
+            with patch.dict(os.environ, {"HOME": str(home)}), patch.object(relay_app, "CONFIG_PATH", relay_config):
+                ok, _ = relay_app.integrate_agent("opencode")
+            self.assertTrue(ok)
+            self.assertTrue(opencode_skill.is_symlink())
+            self.assertEqual((shared_skill / "SKILL.md").read_text(encoding="utf-8"), (relay_app.ROOT / "skills" / "compute-handoff" / "SKILL.md").read_text(encoding="utf-8"))
+            config = json.loads(opencode_config.read_text(encoding="utf-8"))
+            relay = config["mcp"]["servers"]["compute_relay"]
+            self.assertEqual(relay["type"], "local")
+            self.assertEqual(relay["command"], [relay_app.sys.executable, "-B", str(relay_app.ROOT / "compute_handoff.py"), "--config", str(relay_config), "mcp"])
+            self.assertFalse(relay["disabled"])
+            self.assertNotIn("enabled", relay)
+            self.assertEqual(config["mcp"]["servers"]["other"], {"command": ["other"]})
+            self.assertEqual(config["mcp"]["timeout"], 30000)
 
     @unittest.skipIf(tomllib is None, "Codex config editing uses the bundled Python 3.11+ runtime")
     def test_codex_toml_repair_preserves_other_settings_and_sections(self):
@@ -135,7 +205,7 @@ class AgentConfigTests(unittest.TestCase):
             parsed = tomllib.loads(config.read_text(encoding="utf-8"))
             entry = parsed["mcp_servers"]["compute_relay"]
             self.assertEqual(entry["command"], relay_app.sys.executable)
-            self.assertEqual(entry["args"], [str(relay_app.ROOT / "compute_handoff.py"), "--config", str(relay_config), "mcp"])
+            self.assertEqual(entry["args"], ["-B", str(relay_app.ROOT / "compute_handoff.py"), "--config", str(relay_config), "mcp"])
             self.assertEqual(entry["startup_timeout_sec"], 30)
             self.assertEqual(parsed["mcp_servers"]["other"]["args"], ["keep"])
 
@@ -145,13 +215,36 @@ class AgentConfigTests(unittest.TestCase):
             relay_config = home / ".config" / "compute-handoff" / "config.json"
             relay_config.parent.mkdir(parents=True)
             relay_config.write_text(json.dumps({"ssh_host": "dev@192.0.2.8", "remote_workdir": "~/work"}))
-            config = home / ".gemini" / "antigravity" / "mcp_config.json"
+            config = home / ".gemini" / "config" / "mcp_config.json"
             config.parent.mkdir(parents=True)
             config.write_text("{broken", encoding="utf-8")
             with patch.dict(os.environ, {"HOME": str(home)}), patch.object(relay_app, "CONFIG_PATH", relay_config), patch.object(relay_app, "AGY_MCP_PATH", config):
                 with self.assertRaises(ValueError):
                     relay_app.integrate_agent("antigravity")
             self.assertEqual(config.read_text(encoding="utf-8"), "{broken")
+
+    def test_vscode_copilot_config_uses_portable_global_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            relay_config = home / ".config" / "compute-handoff" / "config.json"
+            relay_config.parent.mkdir(parents=True)
+            relay_config.write_text(json.dumps({"ssh_host": "dev@192.0.2.8", "remote_workdir": "~/work"}))
+            copilot_home = home / "copilot-home"
+            config = copilot_home / "mcp-config.json"
+            config.parent.mkdir(parents=True)
+            config.write_text(json.dumps({"mcpServers": {"other": {"command": "keep"}}, "custom": []}))
+            with patch.dict(os.environ, {"HOME": str(home), "COPILOT_HOME": str(copilot_home)}), patch.object(relay_app, "CONFIG_PATH", relay_config), patch.object(relay_app.platform, "system", return_value="Linux"):
+                ok, _ = relay_app.integrate_agent("vscode")
+            self.assertTrue(ok)
+            skill = copilot_home / "skills" / "compute-handoff" / "SKILL.md"
+            self.assertEqual(skill.read_text(encoding="utf-8"), (relay_app.ROOT / "skills" / "compute-handoff" / "SKILL.md").read_text(encoding="utf-8"))
+            data = json.loads(config.read_text(encoding="utf-8"))
+            entry = data["mcpServers"]["compute_relay"]
+            self.assertEqual(entry["type"], "stdio")
+            self.assertEqual(entry["args"], ["-B", str(relay_app.ROOT / "compute_handoff.py"), "--config", str(relay_config), "mcp"])
+            self.assertEqual(data["mcpServers"]["other"], {"command": "keep"})
+            self.assertEqual(data["custom"], [])
+            self.assertFalse((home / ".config" / "Code" / "User" / "mcp.json").exists())
 
 
 if __name__ == "__main__":

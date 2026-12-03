@@ -291,6 +291,10 @@ class ComputeRelayTests(unittest.TestCase):
             self.assertEqual((source / "tracked.txt").read_text(encoding="utf-8"), "unsaved user change\\n")
             another = worker.create_worktree(request, str(workspace), worker.sample(str(workspace)))
             self.assertNotEqual(another["worktree"]["path"], info["path"])
+            branched = worker.create_worktree_locked({**request, "task_name": "coding"}, str(workspace), worker.sample(str(workspace)), branch=True)
+            self.assertTrue(branched["ok"], branched)
+            branch_name = subprocess.run(["git", "-C", branched["worktree"]["path"], "branch", "--show-current"], check=True, capture_output=True, text=True).stdout.strip()
+            self.assertEqual(branch_name, branched["worktree"]["branch"])
             with self.assertRaisesRegex(ValueError, "task_name"):
                 worker.create_worktree({**request, "task_name": "../escape"}, str(workspace), worker.sample(str(workspace)))
             with self.assertRaisesRegex(ValueError, "full Git commit"):
@@ -536,6 +540,59 @@ class ComputeRelayTests(unittest.TestCase):
         self.assertEqual(payload["op"], "local_agent")
         self.assertEqual(payload["project_path"], "project")
         self.assertIn("done", result["content"][0]["text"])
+
+    def test_local_agent_fetch_creates_host_worktree_from_worker_branch(self):
+        real_run = subprocess.run
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            worker_project = root / "worker-project"
+            host_project = root / "host-project"
+            worker_project.mkdir()
+            real_run(["git", "init", "--initial-branch=main", str(worker_project)], check=True, capture_output=True)
+            real_run(["git", "-C", str(worker_project), "config", "user.name", "Compute Relay Test"], check=True)
+            real_run(["git", "-C", str(worker_project), "config", "user.email", "test@example.invalid"], check=True)
+            readme = worker_project / "README.md"
+            readme.write_text("before\n", encoding="utf-8")
+            real_run(["git", "-C", str(worker_project), "add", "README.md"], check=True)
+            real_run(["git", "-C", str(worker_project), "commit", "-m", "initial"], check=True, capture_output=True)
+            base_commit = real_run(
+                ["git", "-C", str(worker_project), "rev-parse", "HEAD"], check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            real_run(["git", "clone", str(worker_project), str(host_project)], check=True, capture_output=True)
+            real_run(["git", "-C", str(worker_project), "checkout", "-b", "compute-relay/coding-abc123"], check=True, capture_output=True)
+            readme.write_text("after\n", encoding="utf-8")
+            real_run(["git", "-C", str(worker_project), "commit", "-am", "completed task"], check=True, capture_output=True)
+            commit = real_run(
+                ["git", "-C", str(worker_project), "rev-parse", "HEAD"], check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            def fetch_worker_branch(command, **kwargs):
+                if len(command) > 4 and command[3] == "fetch":
+                    name = "coding-abc123"
+                    return real_run(
+                        ["git", "-C", str(host_project), "fetch", "--no-tags", str(worker_project),
+                         f"refs/heads/compute-relay/{name}:refs/remotes/compute-relay/{name}"],
+                        capture_output=True, text=True, check=False,
+                    )
+                return real_run(command, **kwargs)
+
+            with patch.object(compute_handoff.subprocess, "run", side_effect=fetch_worker_branch):
+                result = compute_handoff.fetch_local_agent_branch(
+                    compute_handoff.default_config(), str(host_project),
+                    {"branch": "compute-relay/coding-abc123", "commit": commit,
+                     "base_commit": base_commit, "project_path": "/worker/project"},
+                )
+
+            worktree = Path(result["worktree"])
+            self.assertEqual(result["local_branch"], "relay/coding-abc123")
+            self.assertEqual((worktree / "README.md").read_text(encoding="utf-8"), "after\n")
+            branch = real_run(
+                ["git", "-C", str(worktree), "branch", "--show-current"], check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            self.assertEqual(branch, "relay/coding-abc123")
+            self.assertEqual(
+                real_run(["git", "-C", str(host_project), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip(),
+                base_commit,
+            )
 
 
 if __name__ == "__main__":

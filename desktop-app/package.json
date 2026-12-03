@@ -1,6 +1,6 @@
 {
   "name": "compute-relay-desktop",
-  "version": "0.2.6",
+  "version": "0.2.10",
   "description": "Compute Relay Host & Worker Desktop App",
   "homepage": "https://github.com/meharajM/compute-relay",
   "author": {
@@ -103,12 +103,17 @@
     "mac": {
       "category": "public.app-category.developer-tools",
       "icon": "build/icon.svg",
-      "target": ["dmg", "zip"]
+      "target": [
+        "dmg",
+        "zip"
+      ]
     },
     "linux": {
       "category": "Development",
       "icon": "build/icon.svg",
-      "target": ["deb"],
+      "target": [
+        "deb"
+      ],
       "extraResources": [
         {
           "from": "../packaging/linux/worker_helper.py",
@@ -117,7 +122,12 @@
       ]
     },
     "deb": {
-      "depends": ["git", "openssh-client", "policykit-1", "python3"],
+      "depends": [
+        "git",
+        "openssh-client",
+        "policykit-1",
+        "python3"
+      ],
       "afterInstall": "../packaging/linux/after-install.sh"
     }
   }

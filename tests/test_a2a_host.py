@@ -29,6 +29,15 @@ def make_task(**overrides):
     return task
 
 
+def make_agent_card():
+    return {
+        "name": "Compute Relay Worker",
+        "supportedInterfaces": [{"url": "http://127.0.0.1:8767/", "protocolBinding": "JSONRPC"}],
+        "skills": [],
+        "metadata": {"models": [{"name": "qwen2.5-coder:1.5b"}]},
+    }
+
+
 class A2AHostTests(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.TemporaryDirectory()
@@ -112,6 +121,19 @@ class A2AHostTests(unittest.TestCase):
             result = compute_handoff.mcp_tool_call("remote_a2a_task", {"task_id": "x"}, config)
         self.assertEqual(request.call_args.args[1], {"op": "a2a_get", "task_id": "x"})
         self.assertIn("fix-tests", result["content"][0]["text"])
+
+    def test_mcp_card_accepts_a2a_agent_card_without_ok_envelope(self):
+        card = make_agent_card()
+        with patch.object(compute_handoff, "request_worker", return_value=card):
+            result = compute_handoff.mcp_tool_call("remote_a2a_card", {}, compute_handoff.default_config())
+        self.assertNotIn("isError", result)
+        self.assertEqual(json.loads(result["content"][0]["text"]), card)
+
+    def test_cli_a2a_response_accepts_agent_card_without_ok_envelope(self):
+        card = make_agent_card()
+        with patch.object(compute_handoff, "request_worker", return_value=card):
+            result = compute_handoff.a2a_response(compute_handoff.default_config(), {"op": "a2a_card"})
+        self.assertEqual(result, card)
 
     def test_mcp_decide_records_ledger(self):
         config = compute_handoff.default_config()

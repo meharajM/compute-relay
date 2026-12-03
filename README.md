@@ -1,31 +1,33 @@
 # Compute Relay
 
-**Keep the Codex app on your Mac. Let it work on a Linux laptop over SSH.** Compute Relay gives Codex remote file, Git-project, and command tools for a connected Linux machine, so project inspection, edits, builds, and other command-line work can use that machine's CPU, RAM, storage, environment, and installed software.
+**Keep your AI client on the Host. Connect it to a Linux Worker over SSH.** Compute Relay gives supported clients remote file, Git-project, and command tools. An optional Worker-local model can also take suitable coding and public-research tasks.
 
-The Mac runs the Codex app, its subagents, and the tool bridge. Model inference runs wherever the configured provider runs; Compute Relay does not move inference onto the Linux worker or pool memory between devices. Linux does not need a Codex installation or login.
+The Host app and client run on macOS or Linux. Supported client integrations include Codex, Claude, VS Code Copilot, OpenCode, and Antigravity; native subagent visibility depends on each client's agent support. By default, the client's configured provider runs inference. When you choose Worker-local delegation, Ollama runs inference on the Linux Worker. Compute Relay does not pool memory between devices. Linux does not need a Codex installation or login.
 
 ## How it works
 
 ```mermaid
 flowchart LR
-    A[Codex app and main agent<br/>Mac] --> F[Codex subagent<br/>Mac]
-    A -->|model requests| E[Configured model provider]
-    F -->|model requests| E
-    F -->|MCP tool calls| B[Compute Relay bridge<br/>Mac]
-    B -->|SSH over Wi-Fi, Ethernet, or VPN| C[Linux laptop]
-    C --> D[Files, Git worktrees, commands,<br/>builds, apps and browser]
-    D -->|results and changes| C
+    A[Main agent<br/>Host] -->|visible dispatch| F[Native subagent<br/>dispatcher]
+    A -->|default model requests| E[Configured provider]
+    F -->|routing and result summary| E
+    F -->|MCP call| B[Compute Relay bridge<br/>Host]
+    B -->|SSH| C[Worker service<br/>Linux]
+    C -->|local inference| D[Ollama model]
+    C --> W[Worker branch and worktree]
+    D --> C
+    W -->|Git branch result| C
     C -->|SSH response| B
     B --> F
-    F -->|summary| A
+    F -->|result summary| A
 ```
 
-Codex connects to a local stdio MCP server. The bridge sends each request to the Linux worker over SSH and returns its result. There is no persistent Compute Relay daemon on Linux; the regular SSH service starts at boot, and the worker process exits after each request.
+The Host client connects to a local stdio MCP server. Compute Relay manages a Linux systemd Worker service that stays available for SSH-backed requests while the machine is awake. The Worker can use its installed Ollama model for delegated tasks or run remote workspace commands through the SSH tool bridge.
 
 
 ## Delegating to the Linux worker
 
-When a task has independent work and Codex permits delegation, the main agent can assign it to a Codex subagent. The subagent remains part of the Mac session and uses Compute Relay for Linux file and command operations. The model may run at a remote provider. For project edits, the agent creates a separate Linux Git worktree and reports its path, base commit, changed files and test results. The worktree starts from a committed revision; uncommitted or untracked changes in either checkout are not copied.
+For regular remote-workspace tasks, the main agent or its subagent can use Compute Relay's Linux file and command tools. This path uses the client’s configured model provider; project files and commands run on Linux. The agent creates a separate Linux Git worktree and reports its path, base commit, changed files, and test results. The worktree starts from a committed revision; uncommitted or untracked changes in either checkout are not copied.
 
 For example, ask Codex: “Delegate the tests and implementation to the Linux worker in its own worktree, then report the changes and test results.” To create one manually after cloning a project:
 
@@ -36,11 +38,13 @@ compute-handoff worktree '~/compute-handoff-work/PROJECT' my-task
 
 Optional `--base-commit FULL_COMMIT_HASH` pins a commit already present in the Linux clone. Each invocation creates a new detached worktree under `~/compute-handoff-work/.compute-relay-worktrees/`. Nothing is automatically merged into the Mac checkout; inspect the reported worktree and explicitly choose how to bring the changes back.
 
-Codex subagents share the host's available tools; the relay's instructions guide their tool choices but do not technically prevent use of Mac tools or force delegation. Compute Relay serializes its resource-intensive Linux commands, so simultaneous subagents may need to retry when another job is running. If the worker is unavailable, the skill tells Codex to report the issue rather than silently do project work on the Mac.
+Subagents share the host's available tools; instructions guide their choices but cannot force delegation or prevent use of Host tools. Compute Relay serializes resource-intensive Linux commands, so simultaneous jobs may need to retry. If the Worker is unavailable, the skill tells the agent to report the issue instead of silently moving Linux-only work to the Host.
 
 ## Worker-local model agent
 
-The worker can also run a task with its own model, without sending project files to a cloud provider. Install [Ollama](https://ollama.com) on Linux, pull a coding model (`ollama pull qwen2.5-coder:3b`), and keep `ollama serve` running. Compute Relay lists whatever models that Ollama instance has, and the host app and MCP clients can pick one.
+For Worker-local delegation, a native subagent acts as a visible dispatcher: at the start of a conversation it checks `remote_a2a_card`, sends suitable tasks to the Worker's Ollama model, then returns the result. The dispatcher should not do the delegated task itself. The card reports installed models and device limits, not measured speed or guaranteed task quality; use prior outcomes when available and keep an unbenchmarked model's first task narrow. At the first workspace task in a chat, the agent asks once before sending the workspace path and coding task. Model inference and task execution happen on the Worker; the main agent may still use its provider to route the task and read the result.
+
+Install [Ollama](https://ollama.com) on Linux, pull a coding model such as `qwen2.5-coder:3b`, and ensure Ollama's local service is running (`ollama serve` if it is not already managed by your system). Compute Relay reports installed models so the host agent can choose a suitable one and starts inference when a delegated task arrives.
 
 Start it from the **Worker Local Model Agent** card in the host app, from the CLI, or with the `remote_local_agent` MCP tool:
 
@@ -50,13 +54,17 @@ compute-handoff local-agent '~/compute-handoff-work/PROJECT' fix-tests \
   --prompt 'Read the failing test, fix the code, run the test suite, then send final.'
 ```
 
-The agent creates a new detached worktree at HEAD, then loops: list, read, write, and run commands inside that worktree. It returns a summary, the changed files, the diff, and each step. It does **not** commit, push, open a PR, or use `sudo`; those bootstrap or privileged commands are refused. Changes exist only in the reported worktree, so review the diff before deciding how to bring it back. The whole task is bounded by `--max-steps` (default 12) and `--timeout-seconds` (default 1800), runs under the usual RAM/disk/battery gates, and is serialized with other Compute Relay jobs.
+The agent creates a branch and worktree at the selected commit, then lists, reads, edits, and runs commands inside it. Completed changes are committed to that Worker-local branch. If the matching Host checkout is supplied, Relay fetches the branch over SSH and creates a separate Host worktree; Git transfers and verifies repository objects. No central remote is pushed to, and nothing is merged automatically. Review the returned worktree before using its changes. A failed or timed-out task does not create a Host worktree; inspect the Worker base and any retained task worktree before retrying, and change the scope, model, or time budget. Tasks are bounded by `--max-steps` (default 12) and `--timeout-seconds` (default 1800), run under the usual resource gates, and serialize with other resource-intensive Relay jobs.
 
 A 3B model is slow and can loop on ambiguous tasks; the model and step budget are configurable, and the worktree is left in place for inspection.
 
+Without a matching Host checkout, review the Worker branch and diff directly.
+
+For public research that needs no workspace files, `remote_local_research` delegates to the Worker model with public web search. Search terms leave the Worker over HTTPS; the model gets public search results and returns source URLs with a synthesized answer. This path cannot read project files, run shell commands, or write files. Keep private and workspace details out of research prompts.
+
 ## A2A task handoff
 
-The worker also accepts [A2A](https://a2a-protocol.org) tasks at `http://<worker>:8767/a2a`. Send the shared token in the `X-Compute-Relay-Token` header (`compute-handoff a2a token` prints it). The host agent decides who runs each task: the worker's local model, the host's own model, or rejection.
+Compute Relay also supports [A2A](https://a2a-protocol.org) tasks through the `remote_a2a_*` MCP tools and CLI. The normal Host-to-Worker route uses SSH stdio. The optional token-authenticated HTTP endpoint binds to `127.0.0.1:8767` on the Worker, so `http://<worker>:8767/a2a` is not reachable over the LAN. The host agent decides whether the Worker model, host model, or no executor should handle each task.
 
 ```sh
 compute-handoff a2a card
@@ -68,9 +76,9 @@ compute-handoff a2a cancel <task-id>
 compute-handoff a2a stats
 ```
 
-The same operations are available to agents as the `remote_a2a_card`, `remote_a2a_tasks`, `remote_a2a_task`, `remote_a2a_decide`, and `remote_a2a_run` MCP tools. The worker runs a delegated task in its own worktree and returns a proposed diff; it never commits, merges, or pushes. Verify the diff and the stated test command yourself before using the result. Decisions and observed outcomes append to `~/.config/compute-handoff/delegations.jsonl`, and `a2a stats` summarizes success rate and past failures to guide future routing.
+The same operations are available to agents as the `remote_a2a_card`, `remote_a2a_tasks`, `remote_a2a_task`, `remote_a2a_decide`, and `remote_a2a_run` MCP tools. The Worker runs a delegated task in its own branch and worktree, commits completed changes to that branch, and returns the branch and proposed diff. It never pushes to a central remote or merges. Verify the diff and stated test command yourself before using the result. Decisions and observed outcomes append to `~/.config/compute-handoff/delegations.jsonl`, and `a2a stats` summarizes success rate and past failures to guide future routing.
 
-## What Codex can do on Linux
+## What supported AI clients can do on Linux
 
 Setup registers these MCP tools in Codex's shared configuration on the Mac:
 
@@ -82,18 +90,19 @@ Setup registers these MCP tools in Codex's shared configuration on the Mac:
 | `remote_write_file` | Create or replace a UTF-8 text file on Linux. |
 | `remote_project_setup` | Clone a Git repository into the Linux workspace, or verify an existing clean checkout. |
 | `remote_worktree_create` | Create an isolated Linux worktree for a delegated task at a committed revision. |
-| `remote_local_agent` | Run one task with the worker's own Ollama model inside a fresh worktree; returns the summary and diff. |
+| `remote_local_agent` | Run one coding task with the Worker's Ollama model on a unique branch; optionally fetch it over SSH into a separate host worktree. |
+| `remote_local_research` | Run a no-workspace research task with the Worker's Ollama model and public web search. |
 | `remote_a2a_card` | Read the worker's A2A capabilities, installed models, devices, and limits. |
 | `remote_a2a_tasks` | List A2A tasks, filterable by state or assigned executor. |
 | `remote_a2a_task` | Read one A2A task with artifacts and diff. |
 | `remote_a2a_decide` | Record an A2A routing decision: worker, host, or reject. |
-| `remote_a2a_run` | Run an A2A task with the worker's local model and return the proposed diff. |
+| `remote_a2a_run` | Run an A2A task with the worker's local model and return its Worker-local branch, commit, and proposed diff. |
 | `remote_desktop` | Inspect accessible Linux apps, perform verified actions, and take screenshots. |
 | `remote_exec` | Run a Bash login-shell command on Linux as the configured SSH user. |
 
 `remote_exec` can run normal Linux development tools, such as Git, compilers, test runners, data-processing tools, and software installed for local inference. It is not limited to small helper scripts. MCP clients that provide a progress token receive live output snippets and running updates while a command runs. Codex can use the remote file tools to inspect and edit code between command runs; project files remain on Linux across turns.
 
-The server instructions direct Codex to use these tools for project files and commands. Restart Codex after setup so it loads the MCP server. In a new task, provide the Git URL and branch if needed; Codex can use `remote_project_setup` to clone a missing project, then inspect and work on that returned Linux path. A dirty or mismatched existing checkout is left untouched and reported.
+The shared Compute Handoff skill guides configured clients to use these tools for project files and commands. Restart the selected client after setup so it loads the MCP server and skill. In a new task, provide the Git URL and branch if needed; the client can use `remote_project_setup` to clone a missing project, then inspect and work on that returned Linux path. A dirty or mismatched existing checkout is left untouched and reported.
 
 The tool instructions guide Codex but cannot disable its other Mac tools. For Linux-only project work, tell Codex to stop and report if the remote tools are unavailable.
 
@@ -114,17 +123,21 @@ Download the desktop installer for your machine from the [latest Compute Relay r
 
 #### macOS (Apple silicon)
 
-Download `Compute Relay-0.2.6-arm64.dmg`, open it, and drag **Compute Relay** into **Applications**. Quit an older copy before replacing it, then open **Applications → Compute Relay**. The app can run as either Host or Worker.
+Download the current Apple silicon `.dmg` from the latest release, open it, and drag **Compute Relay** into **Applications**. Quit an older copy before replacing it, then open **Applications → Compute Relay**. The app can run as either Host or Worker.
 
 #### Linux (Debian/Ubuntu, amd64)
 
-Download `compute-relay-desktop_0.2.6_amd64.deb`, then install it from the download directory:
+Download the current amd64 `.deb` from the latest release, then install it from the download directory:
 
 ```sh
-sudo apt install ./compute-relay-desktop_0.2.6_amd64.deb
+sudo apt install ./compute-relay-desktop_VERSION_amd64.deb
 ```
 
+Replace `VERSION` with the version in the downloaded filename.
+
 Open **Compute Relay** from the applications menu. The package installs its required system dependencies and supports either Host or Worker mode. To upgrade, install the newer `.deb` the same way.
+
+If Worker was active during an upgrade, restart it from the app after any running tasks finish. The systemd service can keep its old process until restarted, even though the installed files have been updated.
 
 The public repository is [github.com/meharajM/compute-relay](https://github.com/meharajM/compute-relay). Run one setup command from the repository on each machine.
 
@@ -188,11 +201,21 @@ Setup first checks reachability and shows the network SSH fingerprint. Compare i
 
 Setup links `compute-handoff` into `~/.local/bin`, installs or updates the Codex skill, creates or reuses an SSH key, adds its **public** key to the Linux account, creates the remote workspace, writes the worker config, and registers the MCP server in `~/.codex/config.toml`. The private key remains on the Mac. Supplying a new worker address updates the saved target after SSH succeeds while preserving recipes and limits.
 
-Restart Codex after setup. The [Codex desktop app, CLI, and IDE extension share this MCP configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=app). If `~/.local/bin` is not on your shell's `PATH`, use `~/.local/bin/compute-handoff` for the CLI.
+The desktop app's **AI Agent Integrations** card installs the shared Compute Handoff skill and configures the MCP server for Codex, Claude, VS Code Copilot, OpenCode, or Antigravity. It preserves existing client settings and verifies the MCP server; restart the selected client to load the changes. The app writes to each client's global configuration locations on both macOS and Linux:
+
+- Codex: `~/.codex/skills/compute-handoff` and `~/.codex/config.toml`
+- Claude Code: `~/.claude/skills/compute-handoff` and `~/.claude.json`
+- VS Code Copilot: `$COPILOT_HOME/skills/compute-handoff` and `$COPILOT_HOME/mcp-config.json` (`~/.copilot` when `COPILOT_HOME` is unset)
+- OpenCode: `~/.config/opencode/skills/compute-handoff` and `~/.config/opencode/opencode.json`
+- Antigravity: `~/.gemini/config/skills/compute-handoff` and `~/.gemini/config/mcp_config.json`
+
+Native subagent dispatch depends on the client's support and configuration.
+
+Restart Codex after CLI setup. The [Codex desktop app, CLI, and IDE extension share this MCP configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=app). If `~/.local/bin` is not on your shell's `PATH`, use `~/.local/bin/compute-handoff` for the CLI.
 
 For an existing Linux installation, pull the latest repository and run `./setup.sh browser` on Linux to install the browser bridge. Then rerun Mac setup with the worker address so it registers the browser MCP server, and restart Codex. `./doctor.py worker` reports whether browser and accessibility prerequisites are present.
 
-Keep the Mac clone at the same path because `~/.local/bin/compute-handoff` links to it. To upgrade an existing install, pull the latest repo and rerun `./setup.sh mac your-linux-user@DELL-LAN-IP`, then restart Codex. The Linux machine runs the worker code sent through SSH, so it has no Compute Relay daemon to update.
+Keep the Mac clone at the same path because `~/.local/bin/compute-handoff` links to it. To upgrade the CLI bridge and skill, pull the latest repo and rerun `./setup.sh mac your-linux-user@DELL-LAN-IP`, then restart Codex. Upgrade the desktop app's Linux Worker service separately by installing the newer Linux package and restarting Worker in the app after active tasks finish.
 
 The Mac needs Python 3.10+, Git, and the OpenSSH client. The worker needs Python 3, Git, Bash, and OpenSSH server. The tools use the worker's Bash login environment, environment variables, Git credentials, and `PATH`.
 

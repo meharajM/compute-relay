@@ -31,7 +31,7 @@ from app import lifecycle
 from app import pairing
 
 CONFIG_PATH = pathlib.Path.home() / ".config" / "compute-handoff" / "config.json"
-AGY_MCP_PATH = pathlib.Path.home() / ".gemini" / "antigravity" / "mcp_config.json"
+AGY_MCP_PATH = pathlib.Path.home() / ".gemini" / "config" / "mcp_config.json"
 
 STATE = {
     "mode": "host" if platform.system() == "Darwin" else "worker",
@@ -228,9 +228,11 @@ HTML = """<!doctype html>
     </div>
     <div class="card">
       <h2>Worker Local Model Agent</h2>
-      <div class="muted">Runs a task with Ollama on the worker inside a fresh Git worktree. It never commits, pushes, or opens a PR.</div>
+      <div class="muted">Worker model commits completed changes on a new branch. Relay fetches that branch into a separate worktree beside your host checkout.</div>
       <label for="agentProject">Project path on worker</label>
       <input id="agentProject" placeholder="~/compute-handoff-work/PROJECT" />
+      <label for="agentLocalProject">Matching Git checkout on this host</label>
+      <input id="agentLocalProject" placeholder="/Users/you/Developer/PROJECT" />
       <label for="agentTask">Task name</label>
       <input id="agentTask" placeholder="fix-tests" />
       <label for="agentModel">Model</label>
@@ -497,6 +499,7 @@ async function runLocalAgent() {
   const out = document.getElementById('agentOut');
   const body = {
     project_path: document.getElementById('agentProject').value.trim(),
+    local_project_path: document.getElementById('agentLocalProject').value.trim(),
     task_name: document.getElementById('agentTask').value.trim(),
     model: document.getElementById('agentModel').value,
     prompt: document.getElementById('agentPrompt').value
@@ -1061,6 +1064,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             cmd = [sys.executable, str(ROOT / "compute_handoff.py"), "local-agent", project, task,
                    "--prompt", prompt, "--max-steps", str(max_steps), "--timeout-seconds", str(timeout)]
+            local_project = str(payload.get("local_project_path") or "").strip()
+            if local_project:
+                cmd.extend(["--local-project-path", local_project])
             model = str(payload.get("model") or "").strip()
             if model:
                 cmd.extend(["--model", model])
@@ -1315,9 +1321,9 @@ def load_saved_role() -> None:
 
 
 def integrate_agent(agent: str) -> tuple[bool, str]:
-    """Install compute-handoff skill (when applicable) and register compute_relay MCP server."""
+    """Install the Compute Handoff skill and register the compute_relay MCP server."""
     handoff_script = str(ROOT / "compute_handoff.py")
-    mcp_args = [handoff_script, "--config", str(CONFIG_PATH), "mcp"]
+    mcp_args = ["-B", handoff_script, "--config", str(CONFIG_PATH), "mcp"]
     skill_src = ROOT / "skills" / "compute-handoff" / "SKILL.md"
     home = pathlib.Path.home()
 
@@ -1414,7 +1420,7 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
         if not skill_src.exists():
             return f"skill source missing at {skill_src}"
         if dest_dir.is_symlink():
-            raise ValueError(f"Refusing to install into symlinked skill directory: {dest_dir}")
+            dest_dir = _resolve_user_symlink(dest_dir, directory=True)
         dest_dir.mkdir(parents=True, exist_ok=True)
         target = dest_dir / "SKILL.md"
         if target.is_symlink():
@@ -1430,6 +1436,17 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
         atomic_write_text(target, source)
         return f"skill -> {target}"
 
+    def _resolve_user_symlink(path: pathlib.Path, *, directory: bool) -> pathlib.Path:
+        target = path.resolve(strict=True)
+        try:
+            target.relative_to(home.resolve())
+        except ValueError as error:
+            raise ValueError(f"Refusing to follow a link outside the user home: {path}") from error
+        info = target.stat()
+        if info.st_uid != os.getuid() or not (target.is_dir() if directory else target.is_file()):
+            raise ValueError(f"Refusing to follow an unsafe user configuration link: {path}")
+        return target
+
     def _update_json(cfg_path: pathlib.Path, key: str, entry: dict) -> str:
         with config_lock(cfg_path):
             data = read_json_object(cfg_path)
@@ -1440,6 +1457,27 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
             if not isinstance(previous, dict):
                 raise ValueError(f"compute_relay entry must be an object in {cfg_path}")
             section["compute_relay"] = {**previous, **entry}
+            atomic_write_json(cfg_path, data)
+        return f"mcp -> {cfg_path}"
+
+    def _update_opencode(cfg_path: pathlib.Path) -> str:
+        with config_lock(cfg_path):
+            data = read_json_object(cfg_path)
+            mcp = data.setdefault("mcp", {})
+            if not isinstance(mcp, dict):
+                raise ValueError(f"mcp must be a JSON object in {cfg_path}")
+            servers = mcp.setdefault("servers", {})
+            if not isinstance(servers, dict):
+                raise ValueError(f"mcp.servers must be a JSON object in {cfg_path}")
+            for name in list(mcp):
+                if name not in ("servers", "timeout"):
+                    servers.setdefault(name, mcp.pop(name))
+            previous = servers.get("compute_relay", {})
+            if not isinstance(previous, dict):
+                raise ValueError(f"compute_relay entry must be an object in {cfg_path}")
+            entry = {**previous, "type": "local", "command": [sys.executable, *mcp_args], "disabled": False}
+            entry.pop("enabled", None)
+            servers["compute_relay"] = entry
             atomic_write_json(cfg_path, data)
         return f"mcp -> {cfg_path}"
 
@@ -1519,9 +1557,12 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
             atomic_write_text(cfg_path, candidate)
 
     if agent == "antigravity":
-        s_msg = _copy_skill(home / ".agents" / "skills" / "compute-handoff")
+        s_msg = _copy_skill(home / ".gemini" / "config" / "skills" / "compute-handoff")
+        antigravity_config = AGY_MCP_PATH
+        if antigravity_config.is_symlink():
+            antigravity_config = _resolve_user_symlink(antigravity_config, directory=False)
         m_msg = _update_json(
-            AGY_MCP_PATH,
+            antigravity_config,
             "mcpServers",
             {"command": sys.executable, "args": mcp_args},
         )
@@ -1543,24 +1584,19 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
         return True, f"Claude configured ({s_msg}; {m_msg}; {verification_message})"
 
     if agent == "vscode":
-        if platform.system() == "Darwin":
-            vscode_mcp = home / "Library" / "Application Support" / "Code" / "User" / "mcp.json"
-        else:
-            vscode_mcp = home / ".config" / "Code" / "User" / "mcp.json"
+        copilot_home = pathlib.Path(os.environ.get("COPILOT_HOME") or home / ".copilot").expanduser()
+        s_msg = _copy_skill(copilot_home / "skills" / "compute-handoff")
+        copilot_mcp = copilot_home / "mcp-config.json"
         m_msg = _update_json(
-            vscode_mcp,
-            "servers",
+            copilot_mcp,
+            "mcpServers",
             {"type": "stdio", "command": sys.executable, "args": mcp_args},
         )
-        return True, f"VS Code Copilot configured ({m_msg}; {verification_message})"
+        return True, f"VS Code Copilot configured ({s_msg}; {m_msg}; {verification_message})"
 
     if agent == "opencode":
         s_msg = _copy_skill(home / ".config" / "opencode" / "skills" / "compute-handoff")
-        m_msg = _update_json(
-            home / ".config" / "opencode" / "opencode.json",
-            "mcp",
-            {"type": "local", "command": [sys.executable, *mcp_args], "enabled": True},
-        )
+        m_msg = _update_opencode(home / ".config" / "opencode" / "opencode.json")
         return True, f"OpenCode configured ({s_msg}; {m_msg}; {verification_message})"
 
     return False, f"Unknown agent: {agent}"

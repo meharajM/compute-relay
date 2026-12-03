@@ -145,7 +145,7 @@ def request_worker(
     ssh_cmd.extend(ssh_port_options(config))
     ssh_cmd.extend(ssh_identity_options(config))
     ssh_cmd.extend([config["ssh_host"], remote_cmd])
-    if payload.get("op") in ("run", "exec", "local_agent"):
+    if payload.get("op") in ("run", "exec", "local_agent", "local_research"):
         timeout = int(payload.get("timeout_seconds", 3600)) + 120
     elif payload.get("op") == "a2a_run":
         timeout = int(payload.get("timeout_seconds", 7200)) + 120
@@ -264,9 +264,13 @@ def request_worker(
 
 
 MCP_INSTRUCTIONS = (
-    "The Codex app and its subagents run on the Mac; model inference runs wherever the configured provider runs. "
-    "When suitable and delegation is allowed, delegate independent tasks to a Codex subagent and explicitly "
-    "instruct it to use these Linux tools for project files and commands. No Codex process is needed on Linux. "
+    "Use the host application's native subagent for visible delegation: that subagent is a thin dispatcher and "
+    "must send suitable independent tasks to the Worker's local model, then return its result without doing the task itself. "
+    "At the start of a new conversation, call remote_a2a_card to discover the live local model, hardware, and limits. "
+    "Use the Worker model for suitable coding tasks. Before any workspace task, ask the user once in this conversation for permission to pass the current workspace path and project task to Relay; remember the answer for the conversation. "
+    "For research that does not need workspace files, call remote_local_research; its Worker tool only searches public web results and cannot read or write project files. "
+    "For coding, pass the current host checkout path to remote_local_agent so Relay can fetch the completed branch over SSH "
+    "and create a separate host worktree. "
     "Use the Linux worker as the project machine by default. Unless the user requests another machine, "
     "run remote_status before substantial work and use remote_project_setup when a Git repository must "
     "be cloned. For delegated project edits, create a separate remote_worktree_create worktree at the "
@@ -301,16 +305,34 @@ def format_local_agent(result: dict[str, Any]) -> str:
         "Files changed:",
     ]
     lines.extend("  " + line for line in result.get("files_changed") or ["(none)"])
+    if worktree.get("source_dirty"):
+        lines.append("Warning: the Worker's source checkout was dirty; its uncommitted files were not included.")
     if result.get("diff_stat"):
         lines.extend(["", result["diff_stat"]])
     if result.get("diff"):
         lines.extend(["", "Diff:", result["diff"] + ("\n...(diff truncated)" if result.get("diff_truncated") else "")])
+    handoff = result.get("local_handoff") or result.get("handoff")
+    if handoff:
+        lines.extend(["", f"Worker branch: {handoff.get('branch')}", f"Worker commit: {handoff.get('commit')}"])
+        if handoff.get("worktree"):
+            lines.append(f"Local worktree: {handoff['worktree']}")
+        if handoff.get("fetch_error"):
+            lines.append("Local checkout was not created: " + handoff["fetch_error"])
+    elif result.get("local_project_path"):
+        lines.extend(["", "No completed Worker commit was available to fetch."])
     if result.get("note"):
         lines.append("\n" + result["note"])
     lines.append("\nSteps:")
     for step in result.get("steps", []):
         detail = step.get("detail")
         lines.append(f"  {step.get('step')}. {step.get('action')}" + (f" — {detail}" if detail else ""))
+    return "\n".join(lines)
+
+
+def format_local_research(result: dict[str, Any]) -> str:
+    lines = [f"Local model: {result.get('model', '?')} ({result.get('duration_seconds', '?')}s)",
+             "Research result:", result.get("summary", "(none)"), "", "Steps:"]
+    lines.extend(f"  {step.get('step')}. {step.get('action')}: {step.get('detail', '')}" for step in result.get("steps", []))
     return "\n".join(lines)
 
 
@@ -410,11 +432,12 @@ MCP_TOOLS = [
     },
     {
         "name": "remote_local_agent",
-        "description": "Delegate one coding task to a local Ollama model running on the Linux worker. Creates a fresh detached Git worktree, lets the model list, read, write files and run commands inside it, and returns the change summary and diff. It never commits, pushes, opens a PR, or uses sudo.",
+        "description": "Delegate one coding task to the Worker's local Ollama model. The Worker creates a fresh branch and worktree, runs the task, commits completed changes to that branch, then the host fetches the Git branch over SSH and creates a separate local worktree when local_project_path is provided. No central Git remote is pushed to.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_path": {"type": "string", "description": "Root of a Git checkout inside the Linux workspace."},
+                "local_project_path": {"type": "string", "description": "Optional root of the matching Git checkout on this host. When provided, fetches the completed Worker branch over SSH and creates a separate local worktree beside this checkout."},
                 "task_name": {"type": "string", "description": "Short task name using letters, digits, dots, underscores or hyphens."},
                 "prompt": {"type": "string", "description": "The task for the worker's local model (maximum 8000 characters)."},
                 "model": {"type": "string", "description": "Installed Ollama model name on Linux. Defaults to qwen2.5-coder:3b."},
@@ -425,6 +448,22 @@ MCP_TOOLS = [
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "remote_local_research",
+        "description": "Delegate a non-workspace research task to the Worker's local Ollama model. It gets public search result snippets and URLs over HTTPS, not full page contents, and has no project-file, shell, or write tools. Search terms leave the Worker; do not include private or workspace content.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "Research question or task (maximum 8000 characters). Keep private or workspace details out."},
+                "model": {"type": "string", "description": "Installed Ollama model name on Linux. Defaults to qwen2.5-coder:3b."},
+                "max_steps": {"type": "integer", "minimum": 1, "maximum": 40, "default": 8},
+                "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 7200, "default": 900},
+            },
+            "required": ["prompt"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
     },
     {
         "name": "remote_exec",
@@ -491,7 +530,7 @@ MCP_TOOLS = [
     },
     {
         "name": "remote_a2a_run",
-        "description": "Run an A2A task with the Linux worker's local model in a fresh worktree. May take up to two hours. Returns the proposed diff and test output; it never commits or merges. Verify the diff yourself.",
+        "description": "Run an A2A task with the Worker's local model in a fresh branch and worktree. Completed changes are committed on the Worker only; no central remote is pushed to and nothing is merged. Verify the returned diff.",
         "inputSchema": {
             "type": "object",
             "properties": {"task_id": {"type": "string", "description": "A2A task id previously assigned to worker."}},
@@ -501,6 +540,16 @@ MCP_TOOLS = [
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
     },
 ]
+
+
+def is_a2a_agent_card(response: Any) -> bool:
+    return (
+        isinstance(response, dict)
+        and isinstance(response.get("name"), str)
+        and isinstance(response.get("supportedInterfaces"), list)
+        and isinstance(response.get("skills"), list)
+        and isinstance(response.get("metadata"), dict)
+    )
 
 
 def mcp_tool_call(
@@ -547,6 +596,17 @@ def mcp_tool_call(
             "model": arguments.get("model"),
             "max_steps": arguments.get("max_steps", 12),
             "timeout_seconds": arguments.get("timeout_seconds", 1800),
+            "include_diff": not bool(arguments.get("local_project_path")),
+            "limits": config["limits"],
+            "job_token": job_token,
+        }
+    elif name == "remote_local_research":
+        payload = {
+            "op": "local_research",
+            "prompt": arguments.get("prompt"),
+            "model": arguments.get("model"),
+            "max_steps": arguments.get("max_steps", 8),
+            "timeout_seconds": arguments.get("timeout_seconds", 900),
             "limits": config["limits"],
             "job_token": job_token,
         }
@@ -605,6 +665,8 @@ def mcp_tool_call(
         if name in ("remote_a2a_card", "remote_a2a_tasks"):
             detail += "\nA2A task data was not read; this error is not evidence that the task list is empty. Check Worker service and SSH reachability."
         return {"content": [{"type": "text", "text": detail}], "isError": True}
+    if name == "remote_a2a_card" and is_a2a_agent_card(result):
+        return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}]}
     if not result.get("ok"):
         detail = result.get("error")
         if not isinstance(detail, str) or not detail.strip():
@@ -615,6 +677,16 @@ def mcp_tool_call(
         if snapshot:
             detail += "\n" + format_status(snapshot)
         return {"content": [{"type": "text", "text": detail}], "isError": True}
+    if name == "remote_local_agent" and arguments.get("local_project_path"):
+        try:
+            result["local_handoff"] = fetch_local_agent_branch(
+                config, arguments["local_project_path"], result.get("handoff"),
+            )
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            result["local_handoff"] = {
+                **(result.get("handoff") or {}), "fetch_error": str(error),
+            }
+        result["local_project_path"] = arguments["local_project_path"]
     if name == "remote_a2a_decide" and isinstance(result.get("task"), dict):
         a2a_record_decision(result["task"], str(arguments.get("executor") or ""), arguments.get("model"), arguments.get("reason"))
     if name in ("remote_a2a_run", "remote_a2a_task") and isinstance(result.get("task"), dict):
@@ -644,6 +716,8 @@ def mcp_tool_call(
         text = format_status(result["status"])
     elif name == "remote_local_agent":
         text = format_local_agent(result)
+    elif name == "remote_local_research":
+        text = format_local_research(result)
     elif name == "remote_read_file":
         text = result["content"]
     elif name == "remote_a2a_card":
@@ -657,6 +731,66 @@ def mcp_tool_call(
     else:
         text = json.dumps(result, ensure_ascii=False, indent=2)
     return {"content": [{"type": "text", "text": text}]}
+
+
+def fetch_local_agent_branch(config: dict[str, Any], local_project_path: str,
+                             handoff: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(handoff, dict):
+        raise ValueError("Worker did not produce a completed branch commit.")
+    branch, commit = handoff.get("branch"), handoff.get("commit")
+    remote_project = handoff.get("project_path")
+    base_commit = handoff.get("base_commit")
+    if (not isinstance(branch, str) or not re.fullmatch(r"compute-relay/[A-Za-z0-9._-]{1,80}", branch)
+            or not isinstance(commit, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit)
+            or not isinstance(base_commit, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", base_commit)
+            or not isinstance(remote_project, str) or not remote_project.startswith("/")):
+        raise ValueError("Worker returned invalid Git handoff metadata.")
+    provided = Path(local_project_path).expanduser()
+    if provided.is_symlink() or not provided.is_dir():
+        raise ValueError("local_project_path must be an existing, non-symlink Git checkout.")
+    project = provided.resolve()
+    def git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        result = subprocess.run(["git", "-C", str(project), *args], capture_output=True, text=True, check=False, timeout=600)
+        if check and result.returncode:
+            raise RuntimeError((result.stderr or result.stdout).strip() or "Local Git operation failed.")
+        return result
+    root = Path(git("rev-parse", "--show-toplevel").stdout.strip()).resolve()
+    if root != project:
+        raise ValueError("local_project_path must be the root of its Git checkout.")
+    ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=7",
+           "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
+    ssh.extend(ssh_port_options(config))
+    ssh.extend(ssh_identity_options(config))
+    env = os.environ.copy()
+    env["GIT_SSH_COMMAND"] = shlex.join(ssh)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    tracking_ref = "refs/remotes/compute-relay/" + branch.split("/", 1)[1]
+    if git("show-ref", "--verify", "--quiet", tracking_ref, check=False).returncode == 0:
+        raise ValueError("Worker branch already exists in the local tracking namespace; left it untouched.")
+    fetch = subprocess.run(
+        ["git", "-C", str(project), "fetch", "--no-tags", config["ssh_host"] + ":" + remote_project,
+         "refs/heads/" + branch + ":" + tracking_ref],
+        capture_output=True, text=True, check=False, timeout=600, env=env,
+    )
+    if fetch.returncode:
+        raise RuntimeError((fetch.stderr or fetch.stdout).strip() or "Could not fetch Worker branch over SSH.")
+    fetched_commit = git("rev-parse", "--verify", tracking_ref + "^{commit}").stdout.strip()
+    if fetched_commit != commit:
+        raise RuntimeError("Fetched Worker branch does not match the reported commit.")
+    ancestry = git("merge-base", "--is-ancestor", base_commit, fetched_commit, check=False)
+    if ancestry.returncode:
+        raise RuntimeError("Worker branch does not contain its reported base commit.")
+    name = branch.split("/", 1)[1]
+    local_branch = "relay/" + name
+    managed_root = project.parent / ".compute-relay-worktrees"
+    if managed_root.is_symlink():
+        raise ValueError("Local managed worktree directory is a symlink; left it untouched.")
+    managed_root.mkdir(exist_ok=True)
+    target = managed_root / name
+    if target.exists() or target.is_symlink():
+        raise ValueError("Local worktree target already exists; left it untouched: " + str(target))
+    git("worktree", "add", "-b", local_branch, str(target), tracking_ref)
+    return {"branch": branch, "commit": commit, "worktree": str(target), "local_branch": local_branch}
 
 
 def host_role_ready(config_path: Path | None) -> bool:
@@ -828,7 +962,7 @@ def mcp_server(config: dict[str, Any], config_path: Path | None = None) -> int:
                 if not isinstance(name, str) or not isinstance(arguments, dict):
                     send({"jsonrpc": "2.0", "id": request_id, "result": {"content": [{"type": "text", "text": "tools/call requires a tool name and object arguments"}], "isError": True}})
                     continue
-                token = uuid.uuid4().hex if name in ("remote_exec", "remote_project_setup", "remote_worktree_create", "remote_desktop", "remote_local_agent", "remote_a2a_run") else None
+                token = uuid.uuid4().hex if name in ("remote_exec", "remote_project_setup", "remote_worktree_create", "remote_desktop", "remote_local_agent", "remote_local_research", "remote_a2a_run") else None
                 metadata = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
                 progress_token = metadata.get("progressToken")
                 if isinstance(progress_token, bool) or not isinstance(progress_token, (str, int)):
@@ -1269,7 +1403,8 @@ def cmd_gpu(config: dict[str, Any]) -> int:
 
 
 def cmd_local_agent(config: dict[str, Any], project_path: str, task_name: str, prompt: str,
-                     model: str | None, max_steps: int, timeout: int) -> int:
+                     model: str | None, max_steps: int, timeout: int,
+                     local_project_path: str | None = None) -> int:
     if not 1 <= max_steps <= 40:
         print("--max-steps must be between 1 and 40.", file=sys.stderr)
         return 2
@@ -1293,13 +1428,18 @@ def cmd_local_agent(config: dict[str, Any], project_path: str, task_name: str, p
         if response.get("status"):
             print(format_status(response["status"]), file=sys.stderr)
         return 1
+    if local_project_path:
+        try:
+            response["local_handoff"] = fetch_local_agent_branch(config, local_project_path, response.get("handoff"))
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            response["local_handoff"] = {**(response.get("handoff") or {}), "fetch_error": str(error)}
     print(format_local_agent(response))
     return 0
 
 
 def a2a_response(config: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any] | None:
     response = request_worker(config, payload)
-    if not response.get("ok"):
+    if not response.get("ok") and not is_a2a_agent_card(response):
         print(response.get("error", "A2A request failed."), file=sys.stderr)
         return None
     return response
@@ -1527,13 +1667,14 @@ def main() -> int:
     project.add_argument("--path", help="optional project directory under the remote workspace")
     sub.add_parser("models", help="list Ollama models installed on the Linux worker")
     sub.add_parser("gpu", help="print GPU devices and Ollama model placement as JSON")
-    agent = sub.add_parser("local-agent", help="run one task with the worker's own local Ollama model in a fresh worktree")
+    agent = sub.add_parser("local-agent", help="run one coding task with the worker's own Ollama model on a fresh branch")
     agent.add_argument("project_path", help="root of a Git checkout inside the remote workspace")
     agent.add_argument("task_name", help="short name for the delegated task")
     agent.add_argument("--prompt", required=True, help="task text for the local model (maximum 8000 characters)")
     agent.add_argument("--model", help="installed Ollama model (default: qwen2.5-coder:3b)")
     agent.add_argument("--max-steps", type=int, default=12, help="maximum model/tool turns (1-40)")
     agent.add_argument("--timeout-seconds", type=int, default=1800, help="wall-clock budget (1-7200 seconds)")
+    agent.add_argument("--local-project-path", help="matching Git checkout on this host; fetch the Worker branch into a separate local worktree")
     a2a = sub.add_parser("a2a", help="work with A2A tasks exposed by the Linux worker")
     a2a_sub = a2a.add_subparsers(dest="a2a_command", required=True)
     a2a_sub.add_parser("card", help="show the worker's A2A agent card")
@@ -1610,7 +1751,7 @@ def main() -> int:
         return cmd_gpu(config)
     if args.command == "local-agent":
         return cmd_local_agent(config, args.project_path, args.task_name, args.prompt,
-                               args.model, args.max_steps, args.timeout_seconds)
+                               args.model, args.max_steps, args.timeout_seconds, args.local_project_path)
     if args.command == "a2a":
         return cmd_a2a_dispatch(config, args)
     return cmd_run(config, args.recipe, args.yes, args.project)
