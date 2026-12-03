@@ -12,8 +12,8 @@ Scope: new application and clean installations. No legacy migration, compatibili
 - Preserve coding, builds, tests, public research, local inference, and browser/desktop automation within the sandbox.
 - Owner home files, credentials, unrelated projects, personal browser profiles, and the actual desktop session are outside task scope.
 - The user confirmed that data recovery is not required and authorized development/testing on the Worker. SSH access has been restored.
-- Source baseline: `f3c58c27011281bbd2e4e9600627082de0d496c5`. The Bubblewrap primitive in `app/sandbox_runtime.py` is NOT connected to normal app execution.
-- Physical Worker baseline: five sandbox primitive tests passed; full suite ran 133 tests with one platform skip. These results do not establish end-to-end isolation.
+- Plan baseline: `f3c58c27011281bbd2e4e9600627082de0d496c5`. Follow-up commits `93b57c5`, `e9d4152`, `86ccbba`, and `d501e65` bound the standalone Bubblewrap primitive's input/output and cleanup, and updated fail-closed launch coverage. The primitive is still NOT connected to normal app execution.
+- Physical Worker evidence: the original primitive had five passing isolation tests and the full suite ran 133 tests with one platform skip. After runner hardening, the focused suite passed 11/11 on Bubblewrap 0.9.0. Neither result establishes end-to-end isolation.
 - Existing installed app behavior remains unrestricted. Do not describe it as protected by this plan.
 
 Security acceptance is based on the checks below, not a promised numerical score.
@@ -84,7 +84,8 @@ Primary areas: `app/sandbox_runtime.py`, `compute_relay_worker.py`, lifecycle an
 - [ ] Clear inherited environment and descriptors. Provide sandbox-owned HOME, configuration, cache, temporary paths, passwd/group data, and deterministic working directory.
 - [ ] Apply a reviewed syscall policy and restrict unnecessary device access. Keep owner /proc, /sys, /run, session bus, SSH agent, and display sockets inaccessible.
 - [ ] Add hard per-task CPU, memory, process, disk/inode, output, artifact, and wall-clock bounds. Sampling/low priority alone is not sufficient.
-- [ ] Replace unbounded output capture in the current primitive. Stop the full task process group/cgroup on timeout, cancellation, disconnect policy, or resource breach.
+- [x] Replace unbounded output capture in the standalone primitive with bounded per-stream capture and truncation indicators. This does not enable or protect normal app task routes.
+- [ ] Stop the full task process group/cgroup on timeout, cancellation, disconnect policy, or resource breach. The standalone primitive now kills and reaps its Bubblewrap process group on wall-timeout or supervision errors; cancellation, disconnect, resource-breach integration, and normal Worker routes remain open.
 - [ ] Implement explicit retention and safe garbage collection for Relay-owned task directories. Use task IDs and verified directory handles; never derive cleanup targets from HOME or shell expansion.
 
 Acceptance: synthetic files outside the sandbox cannot be read, changed, or deleted through normal paths, traversal, links, descriptors, /proc, or subprocesses. Exhaustion and cancellation tests leave owner data intact and no task processes running.
