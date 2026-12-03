@@ -24,9 +24,9 @@
 
 ## Real-app checks
 
-- Mac app built and installed through Finder from the no-terminal source. Host Start and Stop changed the dashboard state. A brief dashboard/config mismatch occurred during testing; clean persistence across restart remains unchecked. The current `0.2.0` DMG is built but has not yet replaced the installed bundle.
+- Mac app built and installed through Finder from the no-terminal source. Host Start and Stop changed the dashboard state. A brief dashboard/config mismatch occurred during testing; clean persistence across restart remains unchecked. The updated `0.2.1` DMG is built, but the installed bundle version has not yet been rechecked.
 - Linux install attempt used a visible GNOME Terminal and the verified `0.2.0` DEB, but the command timed out after 20 minutes with no apt output. The desktop auto-locked while it waited. Read-only `dpkg-query` confirms no DEB is installed; the old `0.1.0` AppImage remains. The `0.2.1` DEB is ready but not installed. Wait for the user to unlock Linux before reopening a visible install prompt.
-- Linux APT validates the rebuilt DEB (`check=True`, no missing dependencies or extra package changes). Mint’s Package Installer opens the package, but its Install Package button remains gray/unresponsive while the installer process consumes CPU. Starting the installed MATE PolicyKit agent did not produce an authorization prompt.
+- Linux `apt-get -s install` validates the `0.2.1` DEB (`check=True`, one new package, zero removals). Mint’s Package Installer opens the package, but its Install Package button remains gray/unresponsive while the installer process consumes CPU. Starting the installed MATE PolicyKit agent did not produce an authorization prompt.
 - A graphical PolicyKit `dpkg` install was opened as a fallback, but the Linux desktop locked before showing the prompt. No package was installed or old app removed. Existing Worker, user config, SSH keys, and workspaces remain untouched.
 
 ## Remaining acceptance work
@@ -51,7 +51,7 @@
 - App/MCP/skill improvements are committed and pushed as `be84686` and `fb4093a` (progress checkpoint `989e3b2`): show the running desktop app version; replace an unavailable “Repair” instruction with a real reinstall recovery path; distinguish a stopped Worker service from SSH transport failures; make blank MCP errors actionable; report the A2A card's loopback URL accurately; explain that failed A2A reads are not an empty task list; document SSH-stdio A2A; and require exact commit/dirty-state checks for source sync.
 - App package version advanced to `0.2.1` for these code changes. Linux build/install and Mac DMG must use the same committed source; Linux build remains on the Worker.
 - A2A history check returned no tasks; A2A card returned `Remote operation failed`. Treat card failure as unavailable history, not an empty ledger.
-- Linux source checkout was independently confirmed clean on `main` at `883a9a54b38213cdb9261de314e9b113e2f13c4a`. Mac `main` has the pushed learning/app fixes through `9737a6b`; Linux pull/build is pending the active package-install session.
+- Mac and Linux workspaces are both clean on `main` at `6647d503d5cae2891d2fcfdaa7c94c70821c0b61`. The `0.2.1` app artifacts were built from code commit `52d7ec31f53d6d4ca69fb4faf3766f9b9acd3d86`; the later commit only updated the learning/progress record.
 - Follow-up gaps recorded in the operating model: in-app package progress, Host scanner bind health, post-update Worker restart, build commit stamping, and binary artifact transfer.
 - Compute Handoff skill now treats a locked Linux desktop as a pause point for GUI work; don't leave `remote_exec` waiting for user authorization.
 
