@@ -17,6 +17,8 @@ The local-model coding path prepares a Worker-local branch in a dedicated worktr
 
 At the beginning of a conversation, the host agent reads `remote_a2a_card` and routes suitable coding or public-research work through the native subagent as a visible dispatcher. The Worker card reports installed models and hardware/resource inventory, not measured inference speed or guaranteed task quality; use prior outcomes and narrow initial tasks when capability is unproven. The A2A agent card is a valid response without the Host's usual `ok: true` wrapper, so Host MCP must validate the card shape before applying generic error-envelope handling. Client MCP registrations launch Python with `-B` so the interpreter does not write bytecode into the signed application bundle. If local inference fails or times out, no Host worktree is created; check the Worker base and retained task worktree before changing model, scope, or budget and retrying.
 
+Source fixes now report incomplete Worker-model tasks as failures while retaining recovery details. Host imports require the Worker's base commit to be reachable locally before fetch, and use a temporary Git ref so failed imports can be retried without overwriting existing refs. These behaviors have local regression coverage; a live SSH handoff using the fixes remains unverified.
+
 | Role | What the app reports | What it does |
 |---|---|---|
 | Host | Running/Scanning, or Stopped | Discovers Workers on the LAN, supports a manually entered LAN/VPN address, verifies SSH and the host fingerprint, and sends MCP requests over SSH stdio. |
@@ -97,7 +99,7 @@ In this work, a stale `codex/worker-connection` branch was not merged wholesale 
 
 - Native subagent visibility is client-harness behavior. The MCP server can guide a native subagent to act as a thin dispatcher, but it cannot create or display native subagents on behalf of Codex, Claude, VS Code Copilot, OpenCode, or Antigravity. Verify each client's configured native-agent workflow.
 - The non-workspace research path uses public search result snippets and URLs only; it does not fetch full source pages. Validate its usefulness for market research and add source-page retrieval only if snippets are insufficient.
-- Host local-worktree creation requires the client to supply its local checkout path. Verify clean and dirty local checkout behavior, SSH fetch authentication, Git branch integrity, and safe retry after partial fetch/worktree creation.
+- Host local-worktree creation requires the client to supply its local checkout path. Verify clean and dirty local checkout behavior and SSH fetch authentication against a live Worker; partial-fetch retry and Git ref preservation have local regression coverage.
 
 - Linux in-app package setup buffers helper output until completion, so the UI does not yet show apt progress or granular authorization/package stages.
 - Host discovery startup can be reported as running before its UDP socket bind succeeds. Keep Host/manual SSH readiness distinct from LAN discovery health.

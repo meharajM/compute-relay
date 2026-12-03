@@ -567,10 +567,9 @@ class ComputeRelayTests(unittest.TestCase):
             ).stdout.strip()
             def fetch_worker_branch(command, **kwargs):
                 if len(command) > 4 and command[3] == "fetch":
-                    name = "coding-abc123"
                     return real_run(
                         ["git", "-C", str(host_project), "fetch", "--no-tags", str(worker_project),
-                         f"refs/heads/compute-relay/{name}:refs/remotes/compute-relay/{name}"],
+                         command[-1]],
                         capture_output=True, text=True, check=False,
                     )
                 return real_run(command, **kwargs)

@@ -673,6 +673,14 @@ def mcp_tool_call(
             detail = "Remote operation failed without a diagnostic. Check that the Worker is running and SSH is reachable."
         if name in ("remote_a2a_card", "remote_a2a_tasks"):
             detail += "\nA2A task data was not read; this error is not evidence that the task list is empty."
+        if name == "remote_local_agent" and (result.get("worktree") or result.get("steps")):
+            detail += "\n" + format_local_agent(result)
+        if name == "remote_a2a_run":
+            if isinstance(result.get("task"), dict):
+                a2a_record_outcome(result["task"])
+                detail += "\n" + format_task(result["task"])
+            if isinstance(result.get("result"), dict):
+                detail += "\n" + format_local_agent(result["result"])
         snapshot = result.get("status") or result.get("status_before")
         if snapshot:
             detail += "\n" + format_status(snapshot)
@@ -757,6 +765,11 @@ def fetch_local_agent_branch(config: dict[str, Any], local_project_path: str,
     root = Path(git("rev-parse", "--show-toplevel").stdout.strip()).resolve()
     if root != project:
         raise ValueError("local_project_path must be the root of its Git checkout.")
+    if git("cat-file", "-e", base_commit + "^{commit}", check=False).returncode:
+        raise ValueError("Worker base commit is not present in the local checkout; no branch was fetched.")
+    reachable = git("merge-base", "--is-ancestor", base_commit, "HEAD", check=False).returncode == 0
+    if not reachable and not git("for-each-ref", "--contains=" + base_commit, "--count=1", "--format=%(refname)").stdout.strip():
+        raise ValueError("Worker base commit is not reachable from a local ref; no branch was fetched.")
     ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=7",
            "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
     ssh.extend(ssh_port_options(config))
@@ -767,30 +780,45 @@ def fetch_local_agent_branch(config: dict[str, Any], local_project_path: str,
     tracking_ref = "refs/remotes/compute-relay/" + branch.split("/", 1)[1]
     if git("show-ref", "--verify", "--quiet", tracking_ref, check=False).returncode == 0:
         raise ValueError("Worker branch already exists in the local tracking namespace; left it untouched.")
-    fetch = subprocess.run(
-        ["git", "-C", str(project), "fetch", "--no-tags", config["ssh_host"] + ":" + remote_project,
-         "refs/heads/" + branch + ":" + tracking_ref],
-        capture_output=True, text=True, check=False, timeout=600, env=env,
-    )
-    if fetch.returncode:
-        raise RuntimeError((fetch.stderr or fetch.stdout).strip() or "Could not fetch Worker branch over SSH.")
-    fetched_commit = git("rev-parse", "--verify", tracking_ref + "^{commit}").stdout.strip()
-    if fetched_commit != commit:
-        raise RuntimeError("Fetched Worker branch does not match the reported commit.")
-    ancestry = git("merge-base", "--is-ancestor", base_commit, fetched_commit, check=False)
-    if ancestry.returncode:
-        raise RuntimeError("Worker branch does not contain its reported base commit.")
-    name = branch.split("/", 1)[1]
-    local_branch = "relay/" + name
-    managed_root = project.parent / ".compute-relay-worktrees"
-    if managed_root.is_symlink():
-        raise ValueError("Local managed worktree directory is a symlink; left it untouched.")
-    managed_root.mkdir(exist_ok=True)
-    target = managed_root / name
-    if target.exists() or target.is_symlink():
-        raise ValueError("Local worktree target already exists; left it untouched: " + str(target))
-    git("worktree", "add", "-b", local_branch, str(target), tracking_ref)
-    return {"branch": branch, "commit": commit, "worktree": str(target), "local_branch": local_branch}
+    temp_ref = "refs/compute-relay/import/" + uuid.uuid4().hex
+    git("update-ref", temp_ref, base_commit, "0" * len(base_commit))
+    completed = False
+    tracking_created = False
+    try:
+        fetch = subprocess.run(
+            ["git", "-C", str(project), "fetch", "--no-tags", config["ssh_host"] + ":" + remote_project,
+             "refs/heads/" + branch + ":" + temp_ref],
+            capture_output=True, text=True, check=False, timeout=600, env=env,
+        )
+        if fetch.returncode:
+            raise RuntimeError((fetch.stderr or fetch.stdout).strip() or "Could not fetch Worker branch over SSH.")
+        fetched_commit = git("rev-parse", "--verify", temp_ref + "^{commit}").stdout.strip()
+        if fetched_commit != commit:
+            raise RuntimeError("Fetched Worker branch does not match the reported commit.")
+        ancestry = git("merge-base", "--is-ancestor", base_commit, fetched_commit, check=False)
+        if ancestry.returncode:
+            raise RuntimeError("Worker branch does not contain its reported base commit.")
+        name = branch.split("/", 1)[1]
+        local_branch = "relay/" + name
+        managed_root = project.parent / ".compute-relay-worktrees"
+        if managed_root.is_symlink():
+            raise ValueError("Local managed worktree directory is a symlink; left it untouched.")
+        managed_root.mkdir(exist_ok=True)
+        target = managed_root / name
+        if target.exists() or target.is_symlink():
+            raise ValueError("Local worktree target already exists; left it untouched: " + str(target))
+        if git("update-ref", tracking_ref, commit, "0" * len(commit), check=False).returncode:
+            raise ValueError("Worker branch already exists in the local tracking namespace; left it untouched.")
+        tracking_created = True
+        git("worktree", "add", "-b", local_branch, str(target), tracking_ref)
+        completed = True
+        return {"branch": branch, "commit": commit, "worktree": str(target), "local_branch": local_branch}
+    finally:
+        if not completed and tracking_created:
+            git("update-ref", "-d", tracking_ref, commit, check=False)
+        current = git("rev-parse", "--verify", temp_ref + "^{commit}", check=False)
+        if current.returncode == 0 and current.stdout.strip() in (base_commit, commit):
+            git("update-ref", "-d", temp_ref, current.stdout.strip(), check=False)
 
 
 def host_role_ready(config_path: Path | None) -> bool:
@@ -1427,6 +1455,8 @@ def cmd_local_agent(config: dict[str, Any], project_path: str, task_name: str, p
         print(response.get("error", "The worker's local model could not run this task."), file=sys.stderr)
         if response.get("status"):
             print(format_status(response["status"]), file=sys.stderr)
+        if response.get("worktree") or response.get("steps"):
+            print(format_local_agent(response), file=sys.stderr)
         return 1
     if local_project_path:
         try:
@@ -1441,6 +1471,12 @@ def a2a_response(config: dict[str, Any], payload: dict[str, Any]) -> dict[str, A
     response = request_worker(config, payload)
     if not response.get("ok") and not is_a2a_agent_card(response):
         print(response.get("error", "A2A request failed."), file=sys.stderr)
+        if payload.get("op") == "a2a_run":
+            if isinstance(response.get("task"), dict):
+                a2a_record_outcome(response["task"])
+                print(format_task(response["task"]), file=sys.stderr)
+            if isinstance(response.get("result"), dict):
+                print(format_local_agent(response["result"]), file=sys.stderr)
         return None
     return response
 

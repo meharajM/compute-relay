@@ -1351,6 +1351,7 @@ def agent_execute(request, workspace, snapshot):
     deadline = time.monotonic() + timeout
     started = time.monotonic()
     steps = []
+    worktree_info = None
     try:
         created = create_worktree_locked(request, workspace, snapshot, branch=True)
         if not created.get("ok"):
@@ -1364,23 +1365,29 @@ def agent_execute(request, workspace, snapshot):
              + "\n\nWorktree files:\n" + ("\n".join(listing) or "(none)")},
         ]
         summary = ""
+        failure = None
         for index in range(max_steps):
             if cancelled():
-                steps.append({"step": index + 1, "action": "stop", "detail": "job was cancelled"})
+                failure = "job was cancelled"
+                steps.append({"step": index + 1, "action": "stop", "detail": failure})
                 break
             if time.monotonic() >= deadline:
-                steps.append({"step": index + 1, "action": "stop", "detail": "time budget exhausted"})
+                failure = "time budget exhausted"
+                steps.append({"step": index + 1, "action": "stop", "detail": failure})
                 break
             try:
                 content = ollama_chat(model, messages, deadline, cancelled)
                 action = parse_agent_action(content)
             except (OSError, RuntimeError, ValueError, TimeoutError) as error:
-                steps.append({"step": index + 1, "action": "error", "detail": str(error)[:500]})
+                failure = str(error)[:500] or "local model failed"
+                steps.append({"step": index + 1, "action": "error", "detail": failure})
                 break
             action_name = action.get("action")
             steps.append({"step": index + 1, "action": action_name})
             if action_name == "final":
-                summary = str(action.get("summary") or "")[:4000]
+                summary = str(action.get("summary") or "").strip()[:4000]
+                if not summary:
+                    failure = "local model returned an empty final summary"
                 break
             messages.append({"role": "assistant", "content": json.dumps(action, ensure_ascii=False)})
             try:
@@ -1389,15 +1396,29 @@ def agent_execute(request, workspace, snapshot):
                 detail = "ERROR: " + str(error)
             steps[-1]["detail"] = detail[:300]
             messages.append({"role": "user", "content": "RESULT:\n" + detail[:AGENT_RESULT_CHARS]})
+        else:
+            failure = "step budget exhausted before the local model completed"
 
+        if cancelled():
+            failure = "job was cancelled"
+        elif time.monotonic() >= deadline:
+            failure = "time budget exhausted"
+
+        changed, diff, diff_files, commit = "", "", "", None
         try:
             changed = git_output(worktree, "status", "--porcelain", "--untracked-files=all")
             diff = git_output(worktree, "diff", "--no-color")
             diff_files = git_output(worktree, "diff", "--stat", "--no-color")
-            commit = None
-            if summary and changed:
+            if not failure and changed:
                 git_output(worktree, "add", "--all")
-                if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=str(worktree), check=False).returncode:
+                staged = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=str(worktree), check=False).returncode
+                if staged not in (0, 1):
+                    raise RuntimeError("Could not check staged changes.")
+                if cancelled():
+                    failure = "job was cancelled"
+                elif time.monotonic() >= deadline:
+                    failure = "time budget exhausted"
+                elif staged == 1:
                     git_output(
                         worktree, "-c", "user.name=Compute Relay",
                         "-c", "user.email=compute-relay@localhost", "commit", "-m",
@@ -1408,11 +1429,15 @@ def agent_execute(request, workspace, snapshot):
                     if include_diff:
                         diff = git_output(worktree, "diff", "--no-color", worktree_info["base_commit"], commit)
         except (OSError, RuntimeError) as error:
-            changed, diff, diff_files = "", "", ""
-            commit = None
-            steps.append({"step": "git", "action": "error", "detail": str(error)[:300]})
+            failure = "Git operation failed: " + str(error)[:300]
+            steps.append({"step": "git", "action": "error", "detail": failure})
+        if cancelled():
+            failure = "job was cancelled"
+        elif time.monotonic() >= deadline:
+            failure = "time budget exhausted"
         return {
-            "ok": True,
+            "ok": failure is None,
+            "error": failure,
             "summary": summary or "(the local model did not send a final summary)",
             "model": model,
             "worktree": worktree_info,
@@ -1422,13 +1447,16 @@ def agent_execute(request, workspace, snapshot):
             "diff_stat": diff_files[-4000:],
             "handoff": {"branch": worktree_info["branch"], "commit": commit,
                         "base_commit": worktree_info["base_commit"],
-                        "project_path": worktree_info["project_path"]} if commit else None,
+                        "project_path": worktree_info["project_path"]} if commit and not failure else None,
             "diff": diff[-AGENT_DIFF_CHARS:] if include_diff else "",
             "diff_truncated": len(diff) > AGENT_DIFF_CHARS if include_diff else False,
-            "note": "Completed changes are committed on the Worker branch; no central remote was pushed.",
+            "note": ("Task incomplete; inspect the retained Worker worktree and branch." if failure else
+                     "Completed changes are committed on the Worker branch; no central remote was pushed." if commit else
+                     "No changes to commit; no central remote was pushed."),
         }
     except (OSError, RuntimeError, ValueError) as error:
-        return {"ok": False, "error": str(error), "status": snapshot, "steps": steps}
+        return {"ok": False, "error": str(error), "status": snapshot, "steps": steps,
+                "worktree": worktree_info, "model": model}
 
 
 def run_local_agent(request, workspace, snapshot):
@@ -1730,6 +1758,8 @@ def a2a_decide(request):
 def a2a_finish(task_id, state, text, artifact=None):
     def mutate(task):
         if task["status"]["state"] in A2A_TERMINAL:
+            if task["status"]["state"] == "TASK_STATE_CANCELED" and artifact is not None:
+                task.setdefault("artifacts", []).append(artifact)
             return
         message = a2a_message("ROLE_AGENT", text[:8000])
         task["status"] = {"state": state, "message": message}
@@ -1785,13 +1815,18 @@ def a2a_run(request, workspace):
                 result = agent_execute(agent_request, workspace, snapshot)
                 cancel_marker = job_paths(token)[1]
                 if cancel_marker.exists():
-                    state, text, artifact = "TASK_STATE_CANCELED", "Task was canceled.", None
+                    state, text = "TASK_STATE_CANCELED", "Task was canceled."
                 elif result.get("ok"):
+                    state, text = "TASK_STATE_COMPLETED", result["summary"]
+                else:
+                    state, text = "TASK_STATE_FAILED", result.get("error") or "Task failed."
+                artifact = None
+                if result.get("worktree"):
                     artifact = {
                         "artifactId": uuid.uuid4().hex,
                         "name": "result",
                         "parts": [
-                            {"text": result["summary"]},
+                            {"text": result.get("summary") if result.get("ok") else text},
                             {"data": {
                                 "files_changed": result.get("files_changed", []),
                                 "diff_stat": result.get("diff_stat", ""),
@@ -1805,11 +1840,8 @@ def a2a_run(request, workspace):
                             }},
                         ],
                     }
-                    state, text = "TASK_STATE_COMPLETED", result["summary"]
-                else:
-                    state, text, artifact = "TASK_STATE_FAILED", result.get("error") or "Task failed.", None
                 task = a2a_finish(task_id, state, text, artifact)
-                return {"ok": state == "TASK_STATE_COMPLETED", "task": task, "result": result}
+                return {"ok": bool(task and task["status"]["state"] == "TASK_STATE_COMPLETED"), "task": task, "result": result}
         except RuntimeError as error:
             return {"ok": False, "error": str(error), "task": task}
     finally:
