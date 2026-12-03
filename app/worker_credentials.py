@@ -193,7 +193,9 @@ class CredentialStore:
         self._check_parent_chain(path)
         parent = path.parent
         parent_info = parent.lstat()
-        expected_parent = (self.root_uid, self.service_gid, 0o750) if parent == self.config_dir else (self.root_uid, self.root_gid, 0o700)
+        expected_parent = ((self.root_uid, self.service_gid, 0o750) if parent == self.config_dir else
+                           (self.root_uid, self.service_gid, 0o710) if parent == self.ssh_dir else
+                           (self.root_uid, self.root_gid, 0o700))
         if (parent_info.st_uid, parent_info.st_gid, stat.S_IMODE(parent_info.st_mode)) != expected_parent:
             raise CredentialError("Relay state directory ownership or mode is unsafe.")
         dir_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
@@ -226,7 +228,9 @@ class CredentialStore:
         self._check_parent_chain(path)
         parent = path.parent
         parent_info = parent.lstat()
-        expected_parent = (self.root_uid, self.service_gid, 0o750) if parent == self.config_dir else (self.root_uid, self.root_gid, 0o700)
+        expected_parent = ((self.root_uid, self.service_gid, 0o750) if parent == self.config_dir else
+                           (self.root_uid, self.service_gid, 0o710) if parent == self.ssh_dir else
+                           (self.root_uid, self.root_gid, 0o700))
         if (parent_info.st_uid, parent_info.st_gid, stat.S_IMODE(parent_info.st_mode)) != expected_parent:
             raise CredentialError("Relay state directory ownership or mode is unsafe.")
         info = self._lstat(path)
@@ -270,20 +274,25 @@ class CredentialStore:
                 pass
             os.close(dir_fd)
 
-    def ensure_layout(self) -> None:
+    def initialize_layout(self) -> None:
+        self.assert_clean()
         self._create_dir(self.root / "var", self.root_uid, self.root_gid, 0o755)
         self._create_dir(self.root / "var/lib", self.root_uid, self.root_gid, 0o755)
         self._create_dir(self.home, self.root_uid, self.service_gid, 0o750)
-        self._create_dir(self.ssh_dir, self.root_uid, self.root_gid, 0o700)
+        self._create_dir(self.ssh_dir, self.root_uid, self.service_gid, 0o710)
         self._create_dir(self.root / "etc", self.root_uid, self.root_gid, 0o755)
         self._create_dir(self.config_dir, self.root_uid, self.service_gid, 0o750)
         self._create_file_if_missing(self.authorized_keys, b"", gid=self.root_gid, mode=0o600,
-                                     parent_gid=self.root_gid, parent_mode=0o700)
+                                     parent_gid=self.service_gid, parent_mode=0o710)
         self._create_file_if_missing(self.credentials_file, b'{"version":1,"credentials":{}}\n',
                                      gid=self.service_gid, mode=0o640,
                                      parent_gid=self.service_gid, parent_mode=0o750)
         self._create_file_if_missing(self.lock_file, b"", gid=self.root_gid, mode=0o600,
                                      parent_gid=self.service_gid, parent_mode=0o750)
+
+    def assert_clean(self) -> None:
+        if self._lstat(self.home) is not None or self._lstat(self.config_dir) is not None:
+            raise CredentialError("Unmarked Relay state already exists; initialization refused.")
 
     def validate_identity_marker(self, service_uid: int, service_gid: int) -> None:
         raw = self._check_file(self.identity_file, gid=self.service_gid, mode=0o640, max_bytes=4096)
@@ -334,13 +343,15 @@ class CredentialStore:
 
     def validate_layout(self) -> None:
         self._check_directory(self.home, gid=self.service_gid, mode=0o750)
-        self._check_directory(self.ssh_dir, gid=self.root_gid, mode=0o700)
+        self._check_directory(self.ssh_dir, gid=self.service_gid, mode=0o710)
         self._check_directory(self.config_dir, gid=self.service_gid, mode=0o750)
         # The service identity must verify key-file metadata without being able to read its contents.
         self._check_file_metadata(self.authorized_keys, gid=self.root_gid, mode=0o600,
                                   max_bytes=MAX_CREDENTIALS_BYTES)
         self._check_file(self.credentials_file, gid=self.service_gid, mode=0o640,
                          max_bytes=MAX_CREDENTIALS_BYTES)
+        self._check_file_metadata(self.lock_file, gid=self.root_gid, mode=0o600, max_bytes=0)
+        self._check_file_metadata(self.identity_file, gid=self.service_gid, mode=0o640, max_bytes=4096)
 
     @contextmanager
     def _mutation_lock(self):
@@ -439,14 +450,18 @@ class CredentialStore:
                     dispatcher: str) -> dict[str, Any]:
         registry = self._read_registry()
         keys = self._read_keys()
-        self._assert_keys_match_registry(keys, registry, runtime, dispatcher)
         for existing_id, existing in registry["credentials"].items():
             if existing["fingerprint"] == fingerprint:
                 expected = forced_key_line(existing["public_key"], existing_id, runtime, dispatcher)
-                if normalized == existing["public_key"] and expected in keys:
-                    return {"credential_id": existing_id, "host_id": existing["host_id"],
-                            "fingerprint": fingerprint, "grants": existing["grants"], "created": False}
-                raise CredentialError("Public key conflicts with existing Relay credential state.")
+                if normalized != existing["public_key"]:
+                    raise CredentialError("Public key conflicts with existing Relay credential state.")
+                self._assert_keys_match_registry(keys, registry, runtime, dispatcher,
+                                                 allow_missing_id=existing_id)
+                if expected not in keys:
+                    self._write_keys([*keys, expected])
+                return {"credential_id": existing_id, "host_id": existing["host_id"],
+                        "fingerprint": fingerprint, "grants": existing["grants"], "created": False}
+        self._assert_keys_match_registry(keys, registry, runtime, dispatcher)
         credential_id = str(uuid.uuid4())
         host_id = str(uuid.uuid4())
         if (credential_id in registry["credentials"] or
@@ -457,17 +472,19 @@ class CredentialStore:
             raise CredentialError("Public key collision in Relay authorization state.")
         record = {"host_id": host_id, "fingerprint": fingerprint,
                   "public_key": normalized, "grants": list(INITIAL_GRANTS)}
-        old_registry = json.dumps(registry, separators=(",", ":"), sort_keys=True).encode("utf-8") + b"\n"
+        old_registry = self._registry_bytes(registry)
         new_registry = dict(registry)
         new_registry["credentials"] = dict(registry["credentials"])
         new_registry["credentials"][credential_id] = record
-        new_bytes = json.dumps(new_registry, separators=(",", ":"), sort_keys=True).encode("utf-8") + b"\n"
+        new_bytes = self._registry_bytes(new_registry)
+        new_keys = [*keys, line]
+        keys_bytes = self._keys_bytes(new_keys)
         # Registry first: a key is never usable unless its server-issued ID exists.
         self._atomic_write(self.credentials_file, new_bytes, gid=self.service_gid, mode=0o640,
                            parent_gid=self.service_gid, parent_mode=0o750)
         try:
-            keys.append(line)
-            self._write_keys(keys)
+            self._atomic_write(self.authorized_keys, keys_bytes, gid=self.root_gid, mode=0o600,
+                               parent_gid=self.service_gid, parent_mode=0o710)
         except Exception:
             self._atomic_write(self.credentials_file, old_registry, gid=self.service_gid, mode=0o640,
                                parent_gid=self.service_gid, parent_mode=0o750)
@@ -476,9 +493,23 @@ class CredentialStore:
                 "fingerprint": fingerprint, "grants": list(INITIAL_GRANTS), "created": True}
 
     def _write_keys(self, keys: list[str]) -> None:
-        data = ("\n".join(keys) + ("\n" if keys else "")).encode("utf-8")
+        data = self._keys_bytes(keys)
         self._atomic_write(self.authorized_keys, data, gid=self.root_gid, mode=0o600,
-                           parent_gid=self.root_gid, parent_mode=0o700)
+                           parent_gid=self.service_gid, parent_mode=0o710)
+
+    @staticmethod
+    def _keys_bytes(keys: list[str]) -> bytes:
+        data = ("\n".join(keys) + ("\n" if keys else "")).encode("utf-8")
+        if len(data) > MAX_CREDENTIALS_BYTES:
+            raise CredentialError("Relay authorized_keys exceeds its size limit.")
+        return data
+
+    @staticmethod
+    def _registry_bytes(registry: dict[str, Any]) -> bytes:
+        data = json.dumps(registry, separators=(",", ":"), sort_keys=True).encode("utf-8") + b"\n"
+        if len(data) > MAX_CREDENTIALS_BYTES:
+            raise CredentialError("Credential registry exceeds its size limit.")
+        return data
 
     def revoke_credential(self, credential_id: str, *, runtime: str,
                           dispatcher: str) -> dict[str, Any]:
@@ -493,14 +524,24 @@ class CredentialStore:
         record = registry["credentials"].get(credential_id)
         keys = self._read_keys()
         if record is None:
-            orphan = [line for line in keys if line.split()[-1] == "compute-relay:" + credential_id]
+            orphan = [line for line in keys if credential_id in line]
             if orphan:
-                if (len(orphan) != 1 or not orphan[0].startswith('restrict,command="') or
-                        "--credential-id " + credential_id not in orphan[0] or
-                        " ssh-ed25519 " not in orphan[0]):
+                key_match = (re.search(r" ssh-ed25519 ([A-Za-z0-9+/]+={0,2}) compute-relay:" +
+                                       re.escape(credential_id) + r"\Z", orphan[0])
+                             if len(orphan) == 1 else None)
+                try:
+                    orphan_key, fingerprint = validate_ed25519_public_key("ssh-ed25519 " + key_match.group(1)) if key_match else (None, None)
+                except CredentialError:
+                    orphan_key, fingerprint = None, None
+                if (len(orphan) != 1 or orphan_key is None or
+                        any(record["fingerprint"] == fingerprint for record in registry["credentials"].values()) or
+                        orphan[0] != forced_key_line(orphan_key, credential_id, runtime, dispatcher)):
                     raise CredentialError("Orphaned credential key is malformed; revoke refused.")
-                self._write_keys([line for line in keys if line != orphan[0]])
+                remaining = [line for line in keys if line != orphan[0]]
+                self._assert_keys_match_registry(remaining, registry, runtime, dispatcher)
+                self._write_keys(remaining)
                 return {"credential_id": credential_id, "revoked": True}
+            self._assert_keys_match_registry(keys, registry, runtime, dispatcher)
             return {"credential_id": credential_id, "revoked": False}
         self._assert_keys_match_registry(keys, registry, runtime, dispatcher, allow_missing_id=credential_id)
         marker = "compute-relay:" + credential_id
@@ -511,7 +552,7 @@ class CredentialStore:
         updated = dict(registry)
         updated["credentials"] = dict(registry["credentials"])
         del updated["credentials"][credential_id]
-        data = json.dumps(updated, separators=(",", ":"), sort_keys=True).encode("utf-8") + b"\n"
+        data = self._registry_bytes(updated)
         self._atomic_write(self.credentials_file, data, gid=self.service_gid, mode=0o640,
                            parent_gid=self.service_gid, parent_mode=0o750)
         if matching:

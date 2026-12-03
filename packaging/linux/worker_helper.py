@@ -46,19 +46,70 @@ def trusted_install():
     if source.is_symlink():
         raise RuntimeError("The worker setup helper must not be a symlink.")
     path = source.resolve()
-    info = path.stat()
+    info = path.lstat()
     if info.st_uid != 0 or not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022:
         raise RuntimeError("The worker setup helper must come from the root-owned Compute Relay package.")
     for parent in path.parents:
-        parent_info = parent.stat()
-        if parent_info.st_uid != 0 or parent_info.st_mode & 0o022:
+        parent_info = parent.lstat()
+        if stat.S_ISLNK(parent_info.st_mode) or not stat.S_ISDIR(parent_info.st_mode) or parent_info.st_uid != 0 or parent_info.st_mode & 0o022:
             raise RuntimeError("The installed worker setup path is writable by an unprivileged account.")
     root = path.parent
-    runtime = (root / "runtime" / "bin" / "python3").resolve()
-    app = (root / "app" / "relay_app.py").resolve()
-    if not runtime.is_file() or not app.is_file() or root not in runtime.parents or root not in app.parents:
-        raise RuntimeError("The installed Compute Relay runtime is incomplete. Repair the desktop package.")
+    runtime = _validate_install_resource(root, root / "runtime" / "bin" / "python3")
+    app = _validate_install_resource(root, root / "app" / "relay_app.py")
     return runtime, app
+
+
+def _validate_install_resource(root, resource, *, directory=False, owner_uid=0):
+    root = pathlib.Path(root)
+    resource = pathlib.Path(resource)
+    try:
+        parts = resource.relative_to(root).parts
+    except ValueError as error:
+        raise RuntimeError("The installed Compute Relay resource is outside its trusted root.") from error
+    if any(part in (".", "..") for part in parts):
+        raise RuntimeError("The installed Compute Relay resource escapes its trusted root.")
+    current = root
+    for index, part in enumerate(("",) + parts):
+        if part:
+            current /= part
+        info = current.lstat()
+        final = index == len(parts)
+        expected_directory = not final or directory
+        if (stat.S_ISLNK(info.st_mode) or info.st_uid != owner_uid or info.st_mode & 0o022 or
+                (expected_directory and not stat.S_ISDIR(info.st_mode)) or
+                (final and not directory and not stat.S_ISREG(info.st_mode))):
+            raise RuntimeError("The installed Compute Relay resource is not root-owned trusted state.")
+    return resource
+
+
+def validate_worker_credentials_import(install_root, *, owner_uid=0):
+    root = pathlib.Path(install_root)
+    app_dir = _validate_install_resource(root, root / "app", directory=True, owner_uid=owner_uid)
+    for name in ("relay_app.py", "worker_protocol.py", "worker_credentials.py"):
+        _validate_install_resource(root, app_dir / name, owner_uid=owner_uid)
+    initializer = app_dir / "__init__.py"
+    try:
+        initializer.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        _validate_install_resource(root, initializer, owner_uid=owner_uid)
+    cache = app_dir / "__pycache__"
+    try:
+        cache.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        _validate_install_resource(root, cache, directory=True, owner_uid=owner_uid)
+        for bytecode in cache.iterdir():
+            _validate_install_resource(root, bytecode, owner_uid=owner_uid)
+    for bytecode in (app_dir / "__init__.pyc", app_dir / "worker_credentials.pyc"):
+        try:
+            bytecode.lstat()
+        except FileNotFoundError:
+            continue
+        _validate_install_resource(root, bytecode, owner_uid=owner_uid)
+    return root
 
 
 def supported_linux():
@@ -221,9 +272,10 @@ def _relay_user(group, *, create=True):
     return user
 
 
-def relay_store(service_gid):
-    app_root = pathlib.Path(__file__).resolve().parents[2]
-    if str(app_root) not in sys.path:
+def relay_store(service_gid, dispatcher, *, owner_uid=0):
+    app_root = validate_worker_credentials_import(pathlib.Path(dispatcher).parents[1], owner_uid=owner_uid)
+    sys.dont_write_bytecode = True
+    if not sys.path or sys.path[0] != str(app_root):
         sys.path.insert(0, str(app_root))
     from app.worker_credentials import CredentialStore
     return CredentialStore(root="/", root_uid=0, root_gid=0, service_gid=service_gid)
@@ -236,44 +288,38 @@ def ensure_relay_identity(runtime, dispatcher):
     if (existing_group is None) != (existing_user is None):
         raise RuntimeError("An incomplete or unrelated compute-relay identity already exists.")
     creating = existing_group is None
+    if creating:
+        relay_store(0, dispatcher).assert_clean()
     group = _relay_group(create=creating)
     user = _relay_user(group, create=creating)
-    store = relay_store(group.gr_gid)
-    if not creating:
-        store.validate_identity_marker(user.pw_uid, group.gr_gid)
-    store.ensure_layout()
+    store = relay_store(group.gr_gid, dispatcher)
     if creating:
+        store.initialize_layout()
         store.create_identity_marker(user.pw_uid, group.gr_gid)
+    else:
+        store.validate_identity_marker(user.pw_uid, group.gr_gid)
+        store.validate_layout()
     store.validate_key_bindings(runtime=str(runtime), dispatcher=str(dispatcher))
     return user, group
 
 
 def validate_protocol_script(app):
     script = pathlib.Path(app).with_name("worker_protocol.py")
-    if script.is_symlink():
-        raise RuntimeError("The installed Worker protocol dispatcher must not be a symlink.")
-    info = script.stat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
-        raise RuntimeError("The installed Worker protocol dispatcher is not trusted.")
-    return script
+    return _validate_install_resource(script.parents[1], script)
 
 
 def validate_runtime(runtime):
     path = pathlib.Path(runtime)
-    if path.is_symlink():
-        raise RuntimeError("The installed Worker Python runtime must not be a symlink.")
-    info = path.stat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
-        raise RuntimeError("The installed Worker Python runtime is not trusted.")
-    return path
+    return _validate_install_resource(path.parents[2], path)
 
 
 def credential_action(action):
     runtime, app = trusted_install()
     runtime = validate_runtime(runtime)
     dispatcher = validate_protocol_script(app)
-    app_root = pathlib.Path(app).resolve().parent.parent
-    if str(app_root) not in sys.path:
+    app_root = validate_worker_credentials_import(pathlib.Path(dispatcher).parents[1])
+    sys.dont_write_bytecode = True
+    if not sys.path or sys.path[0] != str(app_root):
         sys.path.insert(0, str(app_root))
     from app.worker_credentials import MAX_HELPER_FRAME, parse_helper_frame
 
@@ -285,7 +331,7 @@ def credential_action(action):
         raise RuntimeError("Credential request action does not match the fixed helper action.")
     group = _relay_group(create=False)
     user = _relay_user(group, create=False)
-    store = relay_store(group.gr_gid)
+    store = relay_store(group.gr_gid, dispatcher)
     store.validate_identity_marker(user.pw_uid, group.gr_gid)
     store.validate_layout()
     if action == "credential-add":
