@@ -26,11 +26,12 @@
 - `umask 0002; python3 -B -m unittest tests.test_worker_credentials tests.test_worker_protocol tests.test_linux_worker_helper` — 40 tests passed.
 - `umask 0002; python3 -B -m unittest discover -s tests` — 177 tests passed, 18 skipped.
 - `git diff --check` — passed.
+- Physical Linux Worker `meharaj-Inspiron-15-3567`, isolated detached worktree at exact pushed commit `c60fe9a5da68bf5683914587d19721e77a776738`, with `umask 0002`: focused suite 40/40 passed; full suite 177 passed with 1 Linux-platform skip. Initial run exposed a `packaging` namespace collision and overly permissive temp-file modes in tests; the test loader and fixtures were corrected, then both suites passed. These runs used temporary files and mocks only.
 
-All tests used temporary directories and mocks. No OS user/group, `/etc`, SSH configuration, installed package, or physical Worker state was changed.
+All tests used temporary directories and mocks. No OS user/group, `/etc`, SSH configuration, installed package, or Worker system state was changed.
 
 ## Limits and remaining unverified behavior
 
 - Helper JSONL remains capped at 16 KiB including LF and nesting depth 32; public keys at 8 KiB; registry and `authorized_keys` at 1 MiB each.
-- No physical Linux ownership/access check, OpenSSH forced-command acceptance test, or package install was run. Those require the actual packaged Worker environment.
+- No physical Linux ownership/access check, OpenSSH forced-command acceptance test, or package install was run. The physical Worker verification covered source tests only; installed-artifact checks remain open.
 - Host pairing and normal Worker routes remain unintegrated; the A2A loopback still starts legacy `compute_relay_worker.py`. Package A remains incomplete.
