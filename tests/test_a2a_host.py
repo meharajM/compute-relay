@@ -166,6 +166,14 @@ class A2AHostTests(unittest.TestCase):
         self.assertIn("Worker is running", result["content"][0]["text"])
         self.assertIn("SSH is reachable", result["content"][0]["text"])
 
+    def test_mcp_transport_error_does_not_look_like_empty_a2a_history(self):
+        config = compute_handoff.default_config()
+        with patch.object(compute_handoff, "request_worker", side_effect=SystemExit("Remote operation failed")):
+            result = compute_handoff.mcp_tool_call("remote_a2a_tasks", {}, config)
+        self.assertTrue(result["isError"])
+        self.assertIn("Remote operation failed", result["content"][0]["text"])
+        self.assertIn("does not mean there are no tasks", result["content"][0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

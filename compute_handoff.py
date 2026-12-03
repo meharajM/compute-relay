@@ -601,7 +601,10 @@ def mcp_tool_call(
     try:
         result = request_worker(config, payload, progress_callback=progress_callback, cancel_event=cancel_event)
     except SystemExit as error:
-        return {"content": [{"type": "text", "text": str(error)}], "isError": True}
+        detail = str(error).strip() or "Remote request failed."
+        if name.startswith("remote_a2a_"):
+            detail += "\nA2A task history was not read; this error does not mean there are no tasks. Check Worker service and SSH reachability."
+        return {"content": [{"type": "text", "text": detail}], "isError": True}
     if not result.get("ok"):
         detail = result.get("error")
         if not isinstance(detail, str) or not detail.strip():
