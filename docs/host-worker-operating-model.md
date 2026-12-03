@@ -75,6 +75,8 @@ In this work, a stale `codex/worker-connection` branch was not merged wholesale 
 - Clean persistence after restart and complete Linux Start/Stop/service behavior remain unverified.
 - Mint's installer failure may belong to the desktop package-manager/authorization flow rather than the DEB. APT validation alone cannot establish which; the visible terminal install will provide the next evidence.
 - A visible terminal does not make installation unattended-safe if the desktop locks before the user enters authorization. Keep the prompt user-controlled, but pause/notify on lock and retry only after the desktop is available.
+- For the Mac `0.2.5` install, Finder replaced `/Applications/Compute Relay.app` from the mounted DMG. The installed bundle and running process path were verified separately; UI showed `v0.2.5`, deep-strict signature verification passed after launch, and no Python bytecode appeared. Host Start changed to Stop Host. The older mounted Compute Relay DMGs were ejected before launch to prevent LaunchServices selecting a stale copy.
+- The Linux `0.2.5` DEB is built and matches synced source commit `f3368547b4f14df71da95e784515262d972a3002` (SHA-256 `998f669ed7933eb99f15fbb24e1c29a2db51c5e84dba949d90175426994f3104`), but the installed package remains `0.2.2`. The remote screenshot still showed Cinnamon's idle/lock screen after the user changed the power setting; `loginctl` reported `LockedHint=no`, which did not prove the terminal was visible. Check the actual screenshot after unlock and before relying on a sudo prompt or its output.
 
 ## Follow-up findings not fixed here
 
@@ -87,7 +89,7 @@ In this work, a stale `codex/worker-connection` branch was not merged wholesale 
 ## Acceptance checklist
 
 - [ ] Fresh install and upgrade on macOS and Linux; installed version and launched path are visible.
-- [ ] Start/Stop Host and Worker on each OS; macOS Host Start/Stop passed on `0.2.1`, macOS Worker Start needs a fixed-package check, and Linux Worker Start awaits secure DEB permission verification. State must match actual scanner/service health after close, reopen, and reboot.
+- [ ] Start/Stop Host and Worker on each OS; macOS Host Start visibly succeeded on `0.2.5` (older `0.2.1` Start/Stop also passed), while current-build Host Stop, macOS Worker Start, and Linux Worker Start/Stop remain unverified. State must match actual scanner/service health after close, reopen, and reboot.
 - [ ] Pair over LAN and existing VPN; verify fingerprint approval, retry, rollback, and preservation of unrelated SSH keys/settings.
 - [ ] Confirm Worker service restart after an app update and safely stop active Relay jobs.
 - [ ] Verify repair/uninstall preserves user data and removes only Relay-owned service/key material.

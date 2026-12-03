@@ -6,12 +6,11 @@
 
 ## Current checkpoint — 2026-12-03
 
-- Source commit `dc3ea3fcbfce` is pushed to `main`; the Linux checkout fast-forwarded to the same commit. Linux `unittest` passed 99 tests (1 macOS-only skip), and `build:linux` produced `0.2.4` DEB SHA-256 `cf78b0f755448ffa9e95d61defae03a7dd79c32148c4300b3bd4aa82931b8dfb`.
-- Linux still has package `0.2.2`; Worker readiness says its protected helper is unavailable. The `0.2.4` DEB is built but not installed. The user disabled auto-lock while plugged in; open a visible terminal for the authorized install and let the user enter sudo.
-- Mac `0.2.4` DMG/ZIP built from `dc3ea3f`; Finder replaced `/Applications/Compute Relay.app`. Plist version is `0.2.4` and deep-strict code-sign verification passes before launch. The active app process still came from the mounted `0.2.3` image, so the installed `0.2.4` UI test is not complete.
-- Inspecting the `0.2.4` bundle found Python `__pycache__` files included at build time. `0.2.5` now adds explicit `extraResources` exclusions and a packaging-config test; verify built resources contain no caches and that code signing still passes after launch.
-- `0.2.4` also sets `PYTHONDONTWRITEBYTECODE=1` for Electron's Python backend, the macOS LaunchAgent, and Linux systemd Worker. Mac `0.2.3` Worker recovery correctly explains the Remote Login requirement; Remote Login remains off and unchanged.
-- Remaining: build and install the cache-clean `0.2.5` DMG and DEB from one commit, verify Mac Host and post-launch signature, verify Linux helper trust and Worker Start/Stop, and clean up only obsolete app artifacts after confirming the replacements.
+- Source commit `f3368547b4f14df71da95e784515262d972a3002` is pushed to `main`; the Linux project checkout is clean at the same commit. Mac and Linux suites each ran 100 tests (7 Mac platform skips; 1 Mac-only Linux skip). The Linux `0.2.5` DEB SHA-256 is `998f669ed7933eb99f15fbb24e1c29a2db51c5e84dba949d90175426994f3104`; its package metadata is `0.2.5`, and the archive contains no Python bytecode.
+- Mac arm64 `0.2.5` DMG and ZIP were built from `f336854`: DMG SHA-256 `00703b71306eb7712294671c97cf3017de33344255b3b3e38452784e0dbbec3f`; ZIP SHA-256 `142703e127ef1f980f3b794e9a363895587a434f408dfd356fcc143651ba0672`.
+- Finder replaced `/Applications/Compute Relay.app` with the `0.2.5` app. The installed bundle plist and visible UI both report `0.2.5`; the running process path is `/Applications/Compute Relay.app`. Deep-strict signature verification passed before and after launch, and the installed bundle still contains zero `__pycache__`, `.pyc`, or `.pyo` files. Host Start changed to Stop Host. Old mounted Compute Relay images were ejected to prevent launching stale copies.
+- Linux still has package `0.2.2`; the app directory chain remains `0775` and the helper is `0644`, so the protected-helper check is expected to reject it until upgrade. The `0.2.5` terminal launch command was issued, but the latest desktop screenshot still showed the Mint lock screen despite the user's power-setting change; the terminal is not yet visually confirmed. No password was read or entered. Verify the install terminal is visible after unlock before relying on its output.
+- Remaining: complete the user-authorized Linux package install; verify installed version, repaired helper permissions/trust, Worker Start/Stop and service health; then verify Mac-to-Linux connection and one real work handoff if pairing state permits. Mac Host is running and currently reports no available Worker.
 
 **Plan** — [Implementation and acceptance plan](plans/no-terminal-desktop-setup.md) · **Updated** 2026-12-03
 
@@ -49,17 +48,17 @@
 
 | Area | Status |
 |---|---|
-| Linux DEB build and unit suite | `0.2.3` built from `c766454`; 98 tests, 97 passed, 1 macOS-only skip. `0.2.4` service environment change awaits Worker restore and rebuild. |
-| Linux install and Start/Stop UI | `0.2.2` remains installed; `0.2.3` terminal install awaits unlocked desktop. Verify post-install modes, helper trust, Start/Stop, service state, and launcher. |
+| Linux DEB build and unit suite | `0.2.5` built from `f336854`; 100 tests, 99 passed, 1 macOS-only skip; archive modes and no-bytecode contents validated. |
+| Linux install and Start/Stop UI | `0.2.2` remains installed; `0.2.5` install terminal was launched but not confirmed visible because remote screenshot still showed Cinnamon's idle/lock screen. Verify version, repaired modes, helper trust, Start/Stop, service state, and launcher after unlock. |
 | Old Linux AppImage cleanup | Pending latest-app verification; preserve config, SSH keys, and workspaces |
 | Fresh-account pairing, retries, rollback, existing-key preservation | Unit checked; cross-machine check pending |
 | Host MCP startup/list and live paired Worker operation | Protocol checked locally; paired live operation pending |
 | Linux service setup, restart, stop, and reboot behavior | Not exercised on the physical desktop |
-| macOS Host Start/Stop | Passed in installed `0.2.3` app; Host restored running |
-| macOS Worker Start/Stop, SSH setup, pairing | Installed `0.2.3` shows correct recovery copy for disabled Remote Login; security toggle remains off, so Worker availability and pairing are blocked until user enables it. |
+| macOS Host Start/Stop | `0.2.5` installed app visibly changed Start Host to Stop Host and is running; current-build Stop remains unverified. Older `0.2.1`/`0.2.3` Host Start/Stop passed. |
+| macOS Worker Start/Stop, SSH setup, pairing | Current-build Worker Start/Stop unverified. Remote Login remains off; `0.2.3` opened Sharing settings and left the security toggle to the user. |
 | Keyboard/screen-reader/reduced-motion acceptance | UI updated; manual acceptance pending |
-| Clean-machine install, upgrade, repair, uninstall | Linux install pending; macOS bundle smoke test only |
-| Signing and notarization | `0.2.3` passed before launch but failed after Python bytecode writes; `0.2.4` fix awaits packaged post-launch check. Notarization skipped. |
+| Clean-machine install, upgrade, repair, uninstall | Linux upgrade pending; Mac `0.2.5` installed and smoke-launched, fresh-machine install pending |
+| Signing and notarization | Mac `0.2.5` passed deep-strict checks before and after launch with zero Python bytecode; notarization skipped. |
 | Optional A2A local SSH tunnel | Not required for current SSH-stdio MCP workflow; add only if external A2A HTTP clients enter first-release scope |
 
 ## Host/Worker learning and follow-through
