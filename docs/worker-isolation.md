@@ -1,6 +1,6 @@
 # Worker isolation requirement
 
-Status: design only. Existing releases run SSH requests as the configured Linux user and do not provide this isolation.
+Status: requirements background. The canonical clean-install implementation plan is [security-plan.md](../security-plan.md). The draft includes a tested Bubblewrap primitive, but existing app task routes remain unrestricted.
 
 The Worker must expose CPU, memory, storage allocated to Relay, and supported GPU inference without exposing the machine owner's files, credentials, desktop, or other user data. The user selected isolated project copies: import a specified committed revision into Relay-owned storage, perform work there, and return a Git branch for review on the Host. Uncommitted files are not imported implicitly.
 
@@ -18,4 +18,4 @@ The Worker must expose CPU, memory, storage allocated to Relay, and supported GP
 
 Test on disposable Linux and macOS installations before deployment. From a task, attempt absolute paths, relative traversal, symlinks, `/proc` access, inherited descriptors and environment, Unix sockets, network access, Git hooks, and desktop access. Verify owner files and credentials cannot be read, changed, or deleted, including when the sandbox runtime fails. Test CPU and available GPU inference, resource limits, cancellation, branch export, dirty Host checkout preservation, upgrade, and recovery. Verify the installed app uses the restricted endpoint and that older unrestricted credentials cannot bypass it.
 
-The prior Worker experienced accidental home-directory deletion during an unrelated smoke test. Do not use it for development or verification until its owner has addressed recovery and explicitly made it available.
+The prior Worker experienced accidental home-directory deletion during an unrelated smoke test. The owner subsequently said recovery was not needed and authorized development/testing on it; SSH access was restored. Use synthetic fixtures for security tests and never use owner data as a destructive probe target.
