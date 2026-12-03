@@ -67,29 +67,31 @@ class Sandbox:
                 if node.is_symlink() or not stat.S_ISCHR(info.st_mode) or os.major(info.st_rdev) != 226:
                     raise RuntimeError("Unexpected GPU render node")
                 command += ["--dev-bind", str(node), str(node)]
+        captured = {"stdout": bytearray(), "stderr": bytearray()}
+        truncated = {"stdout": False, "stderr": False}
+        limit = 1024 * 1024
+        selector = None
+        finished = False
         process = subprocess.Popen(
             [*command, "--", *argv], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, close_fds=True, pass_fds=(self._workspace_fd,),
             env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, start_new_session=True,
             bufsize=0,
         )
-        captured = {"stdout": bytearray(), "stderr": bytearray()}
-        truncated = {"stdout": False, "stderr": False}
-        limit = 1024 * 1024
-        selector = selectors.DefaultSelector()
-        streams = {process.stdout: "stdout", process.stderr: "stderr"}
-        for stream, name in streams.items():
-            os.set_blocking(stream.fileno(), False)
-            selector.register(stream, selectors.EVENT_READ, (name, None))
-        if input_bytes:
-            os.set_blocking(process.stdin.fileno(), False)
-            selector.register(process.stdin, selectors.EVENT_WRITE, ("stdin", input_bytes))
-        else:
-            process.stdin.close()
-
-        deadline = time.monotonic() + timeout
-        timed_out = False
         try:
+            selector = selectors.DefaultSelector()
+            streams = {process.stdout: "stdout", process.stderr: "stderr"}
+            for stream, name in streams.items():
+                os.set_blocking(stream.fileno(), False)
+                selector.register(stream, selectors.EVENT_READ, (name, None))
+            if input_bytes:
+                os.set_blocking(process.stdin.fileno(), False)
+                selector.register(process.stdin, selectors.EVENT_WRITE, ("stdin", input_bytes))
+            else:
+                process.stdin.close()
+
+            deadline = time.monotonic() + timeout
+            timed_out = False
             while selector.get_map() or process.poll() is None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -148,25 +150,34 @@ class Sandbox:
                 for key in list(selector.get_map().values()):
                     selector.unregister(key.fileobj)
                     key.fileobj.close()
+                finished = True
                 raise subprocess.TimeoutExpired(
                     [*command, "--", *argv], timeout,
                     output=bytes(captured["stdout"]).decode("utf-8", "replace"),
                     stderr=bytes(captured["stderr"]).decode("utf-8", "replace"),
                 )
+            result = subprocess.CompletedProcess(
+                [*command, "--", *argv], returncode,
+                bytes(captured["stdout"]).decode("utf-8", "replace"),
+                bytes(captured["stderr"]).decode("utf-8", "replace"),
+            )
+            result.stdout_truncated = truncated["stdout"]
+            result.stderr_truncated = truncated["stderr"]
+            result.output_truncated = any(truncated.values())
+            finished = True
+            return result
         finally:
-            selector.close()
+            if not finished:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+            if selector is not None:
+                selector.close()
             for stream in (process.stdin, process.stdout, process.stderr):
                 if stream and not stream.closed:
                     stream.close()
-        result = subprocess.CompletedProcess(
-            [*command, "--", *argv], returncode,
-            bytes(captured["stdout"]).decode("utf-8", "replace"),
-            bytes(captured["stderr"]).decode("utf-8", "replace"),
-        )
-        result.stdout_truncated = truncated["stdout"]
-        result.stderr_truncated = truncated["stderr"]
-        result.output_truncated = any(truncated.values())
-        return result
 
     def close(self):
         if self._workspace_fd is not None:

@@ -150,6 +150,22 @@ else:
         self.assertEqual(result[0].returncode, 0)
         self.assertLess(cpu_used, 0.3, f"empty-pipe wait used {cpu_used:.3f}s CPU")
 
+    def test_selector_setup_failure_kills_and_reaps_sandbox(self):
+        original_popen = subprocess.Popen
+        launched = []
+
+        def capture_process(*args, **kwargs):
+            process = original_popen(*args, **kwargs)
+            launched.append(process)
+            return process
+
+        with Sandbox() as box, patch("app.sandbox_runtime.subprocess.Popen", side_effect=capture_process):
+            with patch("app.sandbox_runtime.selectors.DefaultSelector", side_effect=OSError("synthetic selector failure")):
+                with self.assertRaisesRegex(OSError, "synthetic selector failure"):
+                    box.run(["python3", "-c", "import time; time.sleep(30)"])
+        self.assertEqual(len(launched), 1)
+        self.assertIsNotNone(launched[0].returncode)
+
     def test_timeout_kills_bubblewrap_process_group_and_descendants(self):
         original_popen = subprocess.Popen
         launched = []
