@@ -16,11 +16,17 @@
 | Role | What the app reports | What it does |
 |---|---|---|
 | Host | Running/Scanning, or Stopped | Discovers Workers on the LAN, supports a manually entered LAN/VPN address, verifies SSH and the host fingerprint, and sends MCP requests over SSH stdio. |
-| Worker | Available only after the managed service is ready; otherwise Stopped | Runs a per-user background service, advertises its LAN presence, checks resource limits, and accepts SSH-backed requests. |
+| Worker | Available only after the managed service is ready; otherwise Stopped | Runs a systemd system service as the worker user, independent of the graphical session, advertises its LAN presence, checks resource limits, and accepts SSH-backed requests. |
 
 Role selection is configuration; availability is observed runtime state. A successful `remote_status` means the Worker answered over SSH at that time. SSH transport errors mean the host could not reach it; an explicit worker-not-ready response means SSH reached the machine but its Worker service is stopped or not ready. A failed A2A request must not be reported as an empty task list.
 
 Start/Stop belong in the app. Start prepares required SSH/runtime state and waits for the background service to report ready. Stop blocks new work, cancels Relay-owned jobs, stops the Relay service, and removes only Relay-managed authorization keys. It must leave unrelated SSH configuration, keys, Remote Login, and user data alone.
+
+### Screen lock, logout, and suspend
+
+- Linux installs `compute-relay-worker@USER.service` as a systemd service running with `User=USER` and enabled for `multi-user.target`. Once active, screen lock or desktop logout does not stop the Worker while the laptop remains awake. Check systemd service state and `remote_status` instead of treating GUI visibility as Worker health.
+- First install and Worker Start/Stop use interactive `pkexec` authorization, so those setup actions need an unlocked desktop. An already-running Worker does not.
+- Suspend is different from screen lock: CPU and network pause, so in-flight work pauses too. Do not disable suspend or add a sleep inhibitor unless the user explicitly asks to keep the laptop awake; that changes power use.
 
 ## Pairing, security, and tunnels
 
@@ -89,7 +95,7 @@ In this work, a stale `codex/worker-connection` branch was not merged wholesale 
 ## Acceptance checklist
 
 - [ ] Fresh install and upgrade on macOS and Linux; installed version and launched path are visible.
-- [ ] Start/Stop Host and Worker on each OS; macOS Host Start visibly succeeded on `0.2.5` (older `0.2.1` Start/Stop also passed), while current-build Host Stop, macOS Worker Start, and Linux Worker Start/Stop remain unverified. State must match actual scanner/service health after close, reopen, and reboot.
+- [ ] Start/Stop Host and Worker on each OS; macOS Host Start visibly succeeded on `0.2.5` (older `0.2.1` Start/Stop also passed), while current-build Host Stop, macOS Worker Start, and Linux Worker Start/Stop remain unverified. Check service health after app close, desktop lock/logout while awake, reopen, and reboot; test suspend only under an explicit keep-awake policy.
 - [ ] Pair over LAN and existing VPN; verify fingerprint approval, retry, rollback, and preservation of unrelated SSH keys/settings.
 - [ ] Confirm Worker service restart after an app update and safely stop active Relay jobs.
 - [ ] Verify repair/uninstall preserves user data and removes only Relay-owned service/key material.
