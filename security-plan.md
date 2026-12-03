@@ -13,7 +13,7 @@ Scope: new application and clean installations. No legacy migration, compatibili
 - Owner home files, credentials, unrelated projects, personal browser profiles, and the actual desktop session are outside task scope.
 - The user confirmed that data recovery is not required and authorized development/testing on the Worker. SSH access has been restored.
 - Plan baseline: `f3c58c27011281bbd2e4e9600627082de0d496c5`. Follow-up commits `93b57c5`, `e9d4152`, `86ccbba`, and `d501e65` bound the standalone Bubblewrap primitive's input/output and cleanup, and updated fail-closed launch coverage. The primitive is still NOT connected to normal app execution.
-- Physical Worker evidence: the original primitive had five passing isolation tests and the full suite ran 133 tests with one platform skip. After runner hardening, the focused suite passed 11/11 on Bubblewrap 0.9.0. Neither result establishes end-to-end isolation.
+- Physical Worker evidence: the original primitive had five passing isolation tests and the full suite ran 133 tests with one platform skip. After runner hardening, focused tests passed 11/11 and the full suite passed 139 tests with one platform skip on Bubblewrap 0.9.0. Neither result establishes end-to-end isolation.
 - Existing installed app behavior remains unrestricted. Do not describe it as protected by this plan.
 
 Security acceptance is based on the checks below, not a promised numerical score.
