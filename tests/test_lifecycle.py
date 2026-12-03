@@ -4,7 +4,9 @@ import json
 import os
 import plistlib
 from pathlib import Path
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -38,6 +40,98 @@ class WorkerLifecycleTests(unittest.TestCase):
                     "Reinstall Compute Relay and retry.",
                 ),
             )
+
+    def test_linux_credential_helper_uses_fixed_pkexec_command_and_json(self):
+        response = {"ok": True, "credential_id": "c2dc2b9f-8ae6-4ffc-a648-1a273bdc0f88",
+                    "host_id": "ea81bea7-7857-4c2a-8b4e-a619b1ae30cf",
+                    "fingerprint": "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDE",
+                    "grants": ["worker.status"], "created": True}
+        request = {"action": "credential-add", "public_key": "ssh-ed25519 AAAA"}
+        with patch.object(lifecycle, "_trusted_linux_helper", return_value=True), \
+             patch.object(lifecycle, "_trusted_pkexec", return_value=True), \
+             patch.object(lifecycle, "_run_bounded_credential_helper", return_value=(
+                 0, json.dumps(response), "", None,
+             )) as run:
+            ok, result = lifecycle._linux_credential_helper("credential-add", request)
+
+        self.assertTrue(ok)
+        self.assertEqual(result, response)
+        run.assert_called_once_with(
+            ["/usr/bin/pkexec", "/usr/bin/python3", str(lifecycle.LINUX_HELPER), "credential-add"],
+            json.dumps(request, separators=(",", ":")) + "\n",
+        )
+
+    def test_linux_credential_helper_rejects_unfixed_actions_oversized_input_and_bad_json(self):
+        with patch.object(lifecycle, "_trusted_linux_helper") as trusted, \
+             patch.object(lifecycle, "_run_bounded_credential_helper") as run:
+            self.assertFalse(lifecycle._linux_credential_helper("start")[0])
+            self.assertFalse(lifecycle._linux_credential_helper(
+                "credential-add", {"action": "credential-add", "public_key": "x" * (16 * 1024)},
+            )[0])
+            trusted.assert_not_called()
+            run.assert_not_called()
+
+        response = (0, "not-json", "", None)
+        with patch.object(lifecycle, "_trusted_linux_helper", return_value=True), \
+             patch.object(lifecycle, "_trusted_pkexec", return_value=True), \
+             patch.object(lifecycle, "_run_bounded_credential_helper", return_value=response):
+            ok, result = lifecycle._linux_credential_helper("identity-ensure")
+        self.assertFalse(ok)
+        self.assertIn("invalid JSON", result)
+
+        extra_field = lifecycle.json.dumps({"ok": True, "identity_ready": True, "unexpected": 1})
+        with patch.object(lifecycle, "_trusted_linux_helper", return_value=True), \
+             patch.object(lifecycle, "_trusted_pkexec", return_value=True), \
+             patch.object(lifecycle, "_run_bounded_credential_helper", return_value=(
+                 0, extra_field, "", None,
+             )):
+            ok, result = lifecycle._linux_credential_helper("identity-ensure")
+        self.assertFalse(ok)
+        self.assertIn("invalid response", result)
+
+    def test_bounded_credential_helper_caps_captured_output(self):
+        result = lifecycle._run_bounded_credential_helper(
+            [lifecycle.sys.executable, "-c", "import sys; print(sys.stdin.read())"], "small request\n",
+        )
+        self.assertEqual(result, (0, "small request\n\n", "", None))
+
+        result = lifecycle._run_bounded_credential_helper(
+            [lifecycle.sys.executable, "-c", "print('x' * 20000)"], None, timeout=5,
+        )
+        self.assertEqual(result[0], None)
+        self.assertIn("output limit", result[3])
+
+        result = lifecycle._run_bounded_credential_helper(
+            [lifecycle.sys.executable, "-c", "import time; time.sleep(5)"], None, timeout=0.05,
+        )
+        self.assertEqual(result[0], None)
+        self.assertIn("time limit", result[3])
+
+    def test_bounded_credential_helper_kills_inherited_process_group(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = Path(temporary) / "child-finished"
+            child_code = (
+                "import pathlib,sys,time; time.sleep(.25); pathlib.Path(sys.argv[1]).touch()"
+            )
+            parent_code = (
+                "import subprocess,sys; "
+                f"subprocess.Popen([sys.executable, '-c', {child_code!r}, sys.argv[1]])"
+            )
+            result = lifecycle._run_bounded_credential_helper(
+                [sys.executable, "-c", parent_code, str(marker)], None, timeout=0.05,
+            )
+            self.assertEqual(result[0], None)
+            self.assertIn("time limit", result[3])
+            time.sleep(0.35)
+            self.assertFalse(marker.exists(), "privileged helper descendant outlived the request")
+
+    def test_worker_credential_flow_rejects_group_writable_pkexec_binary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            executable = Path(temporary) / "pkexec"
+            executable.write_text("test helper", encoding="utf-8")
+            executable.chmod(0o775)
+            with patch.object(lifecycle, "PKEXEC", executable):
+                self.assertFalse(lifecycle._trusted_pkexec())
 
     def test_launch_agent_checks_configured_ssh_port_before_macos_setup(self):
         with patch.dict(os.environ, {"COMPUTE_RELAY_SSH_PORT": "2222"}):

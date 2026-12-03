@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import plistlib
 import platform
 import re
+import selectors
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -20,6 +23,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 MAC_LABEL = "com.compute-relay.worker"
 MAC_AGENT = pathlib.Path.home() / "Library" / "LaunchAgents" / f"{MAC_LABEL}.plist"
 LINUX_HELPER = ROOT / "linux_worker_helper.py"
+PKEXEC = pathlib.Path("/usr/bin/pkexec")
+MAX_CREDENTIAL_HELPER_IO_BYTES = 16 * 1024
+
 
 def _worker_paths() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
     state_dir = pathlib.Path.home() / ".local" / "share" / "compute-relay"
@@ -127,6 +133,118 @@ def _trusted_linux_helper() -> bool:
     return stat.S_ISREG(info.st_mode)
 
 
+def _trusted_pkexec() -> bool:
+    try:
+        info = PKEXEC.lstat()
+    except OSError:
+        return False
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022 and
+            bool(info.st_mode & 0o111))
+
+
+def _run_bounded_credential_helper(
+    argv: list[str], input_text: str | None, *, timeout: float = 300,
+) -> tuple[int | None, str, str, str | None]:
+    try:
+        process = subprocess.Popen(
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    except OSError as error:
+        return None, "", "", f"Linux authorization did not complete: {error}"
+
+    stdout = bytearray()
+    stderr = bytearray()
+    selector = selectors.DefaultSelector()
+    timed_out = False
+    oversized = False
+    streams = ((process.stdout, stdout), (process.stderr, stderr))
+
+    def kill_child() -> None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            if process.poll() is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+
+    try:
+        for stream, buffer in streams:
+            os.set_blocking(stream.fileno(), False)
+            selector.register(stream, selectors.EVENT_READ, ("read", buffer))
+        input_bytes = input_text.encode("utf-8", errors="strict") if input_text is not None else b""
+        input_offset = 0
+        os.set_blocking(process.stdin.fileno(), False)
+        if input_bytes:
+            selector.register(process.stdin, selectors.EVENT_WRITE, ("write", input_bytes))
+        else:
+            process.stdin.close()
+        deadline = time.monotonic() + timeout
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                kill_child()
+                break
+            for key, _ in selector.select(min(remaining, 0.25)):
+                operation, value = key.data
+                if operation == "write":
+                    try:
+                        input_offset += os.write(
+                            key.fileobj.fileno(), value[input_offset:input_offset + 4096],
+                        )
+                    except BlockingIOError:
+                        continue
+                    except BrokenPipeError:
+                        input_offset = len(value)
+                    if input_offset == len(value):
+                        selector.unregister(key.fileobj)
+                        key.fileobj.close()
+                    continue
+                try:
+                    chunk = os.read(key.fileobj.fileno(), 4096)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    key.fileobj.close()
+                    continue
+                captured = sum(map(len, (stdout, stderr)))
+                if captured + len(chunk) > MAX_CREDENTIAL_HELPER_IO_BYTES:
+                    oversized = True
+                    kill_child()
+                elif not oversized:
+                    value.extend(chunk)
+        remaining = max(0, deadline - time.monotonic())
+        try:
+            returncode = process.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            kill_child()
+            process.wait()
+            timed_out = True
+            returncode = process.returncode
+    except (OSError, UnicodeEncodeError) as error:
+        kill_child()
+        process.wait()
+        return None, "", "", f"Linux authorization did not complete: {error}"
+    finally:
+        selector.close()
+        if process.stdin and not process.stdin.closed:
+            process.stdin.close()
+        for stream, _ in streams:
+            if not stream.closed:
+                stream.close()
+    if timed_out:
+        return None, "", "", "Linux authorization did not complete before the time limit."
+    if oversized:
+        return None, "", "", "The protected Worker helper exceeded its output limit."
+    return returncode, stdout.decode("utf-8", errors="replace"), stderr.decode("utf-8", errors="replace"), None
+
+
 def _linux_helper(action: str, timeout: int = 300) -> tuple[bool, str]:
     if not _trusted_linux_helper():
         return False, (
@@ -146,6 +264,63 @@ def _linux_helper(action: str, timeout: int = 300) -> tuple[bool, str]:
     if result.returncode:
         return False, message or "Linux setup was canceled or failed. You can retry from this screen."
     return True, message or "Worker service is ready."
+
+
+def _linux_credential_helper(action: str, request: dict | None = None) -> tuple[bool, dict | str]:
+    expected_request = {
+        "credential-add": {"action", "public_key"},
+        "credential-revoke": {"action", "credential_id"},
+    }
+    expected_response = {
+        "identity-ensure": {"ok", "identity_ready"},
+        "credential-add": {"ok", "credential_id", "host_id", "fingerprint", "grants", "created"},
+        "credential-revoke": {"ok", "credential_id", "revoked"},
+    }
+    if (not isinstance(action, str) or action not in expected_response or
+            (action == "identity-ensure") != (request is None)):
+        return False, "Unsupported Worker credential helper action."
+    if request is not None and (not isinstance(request, dict) or set(request) != expected_request[action] or
+                                request.get("action") != action):
+        return False, "Invalid Worker credential helper request."
+    try:
+        request_text = json.dumps(request, separators=(",", ":"), ensure_ascii=False) + "\n" if request is not None else None
+        if request_text is not None and len(request_text.encode("utf-8", errors="strict")) > 16 * 1024:
+            return False, "Worker credential request exceeds its size limit."
+    except (TypeError, UnicodeEncodeError):
+        return False, "Invalid Worker credential helper request."
+    if not _trusted_linux_helper():
+        return False, (
+            "The protected Worker helper is missing or has unsafe permissions. "
+            "Reinstall Compute Relay and retry."
+        )
+    if not _trusted_pkexec():
+        return False, "The trusted graphical authorization service is missing or unsafe."
+    returncode, stdout, stderr, process_error = _run_bounded_credential_helper(
+        [str(PKEXEC), "/usr/bin/python3", str(LINUX_HELPER), action], request_text,
+    )
+    if process_error:
+        return False, process_error
+    if returncode:
+        message = "\n".join(part.strip() for part in (stdout, stderr) if part and part.strip())
+        return False, message[:1000] or "Linux authorization was canceled or the Worker helper failed."
+
+    def unique_object(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("duplicate helper response field")
+            obj[key] = value
+        return obj
+
+    try:
+        response = json.loads(stdout, object_pairs_hook=unique_object)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return False, "The protected Worker helper returned invalid JSON."
+    if (not isinstance(response, dict) or set(response) != expected_response[action] or
+            response.get("ok") is not True or
+            (action == "identity-ensure" and response.get("identity_ready") is not True)):
+        return False, "The protected Worker helper returned an invalid response."
+    return True, response
 
 
 def _mac_remote_login_setup() -> tuple[bool, str]:

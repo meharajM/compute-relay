@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hmac
 import http.server
 import json
@@ -20,6 +21,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import uuid
 import webbrowser
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -29,9 +31,13 @@ from app.discovery import HostScanner, WorkerBeacon, get_local_ip, get_ssh_finge
 from app.config_io import atomic_write_json, atomic_write_text, config_lock, read_json_object
 from app import lifecycle
 from app import pairing
+from app import worker_credentials
 
 CONFIG_PATH = pathlib.Path.home() / ".config" / "compute-handoff" / "config.json"
 AGY_MCP_PATH = pathlib.Path.home() / ".gemini" / "config" / "mcp_config.json"
+WORKER_CREDENTIALS_KEY = "relay_worker_credentials"
+WORKER_CREDENTIAL_FIELDS = {"credential_id", "host_id", "fingerprint", "grants"}
+WORKER_CREDENTIAL_FINGERPRINT_RE = re.compile(r"^SHA256:[A-Za-z0-9+/]{43}$")
 
 STATE = {
     "mode": "host" if platform.system() == "Darwin" else "worker",
@@ -41,6 +47,17 @@ STATE = {
 BEACON = WorkerBeacon()
 SCANNER = HostScanner()
 GPU_CACHE: dict = {"at": 0.0, "body": None}
+WORKER_CREDENTIAL_OPERATION_LOCK = threading.Lock()
+
+
+def _unique_request_object(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Request contains a duplicate field.")
+        result[key] = value
+    return result
+
 
 HTML = """<!doctype html>
 <html lang="en">
@@ -114,6 +131,8 @@ HTML = """<!doctype html>
     display: flex; justify-content: space-between; align-items: center; gap: 10px;
     padding: 13px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-subtle); margin: 8px 0;
   }
+  .credential-row { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:12px; border:1px solid var(--border); border-radius:10px; background:var(--surface-subtle); margin:8px 0; }
+  .credential-confirm { margin:12px 0; font-weight:450; }
   .proc-item { padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-subtle); margin-bottom: 8px; }
   .proc-top { display: flex; justify-content: space-between; gap: 10px; align-items: flex-start; }
   .proc-cmd { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-word; margin-top: 6px; color: var(--muted); }
@@ -255,6 +274,19 @@ HTML = """<!doctype html>
       <pre id="workerInfo">Loading...</pre>
       <p class="setup-note">If Remote Login is off on macOS, Start Worker opens Sharing settings so you can enable it. On Linux, the graphical authorization dialog handles required packages and service setup.</p>
     </div>
+    <section class="card" id="workerCredentialsCard" aria-labelledby="workerCredentialsTitle" hidden>
+      <h2 id="workerCredentialsTitle">Approve a Host credential</h2>
+      <p class="muted">Paste the Host’s <code>ssh-ed25519</code> public key. Approval opens the Linux authorization dialog and grants only <code>worker.status</code>. The public key is sent to the fixed local helper; it is not saved in owner settings.</p>
+      <label for="hostPublicKey">Host public key</label>
+      <textarea id="hostPublicKey" rows="3" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="ssh-ed25519 AAAA… host-label"></textarea>
+      <label class="credential-confirm"><input type="checkbox" id="hostKeyConfirmation" />I checked this Host’s identity and approve this key for this Worker.</label>
+      <button type="button" class="primary" id="approveHostKeyButton" onclick="enrollWorkerCredential()">Approve Host key</button>
+      <pre id="workerCredentialStatus" role="status" aria-live="polite" style="margin-top:10px;">No Host key has been approved.</pre>
+      <h3>Approved Hosts</h3>
+      <div class="muted">Revoke any Host credential from this Worker.</div>
+      <div id="workerCredentialsList" aria-live="polite">Loading approved Hosts…</div>
+      <p class="muted" style="margin-top:12px;">The current Host connection route remains unrestricted and does not use these credential IDs. This approval is not yet the secure Host transport.</p>
+    </section>
   </div>
 </div>
 
@@ -271,6 +303,78 @@ async function api(path, opts) {
     throw new Error(body.error || body.message || `Request failed (${response.status})`);
   }
   return response.body;
+}
+function renderWorkerCredentials(records) {
+  const list = document.getElementById('workerCredentialsList');
+  list.replaceChildren();
+  if (!records.length) {
+    list.textContent = 'No Host credentials are approved.';
+    return;
+  }
+  for (const credential of records) {
+    const row = document.createElement('div');
+    row.className = 'credential-row';
+    const detail = document.createElement('div');
+    detail.className = 'muted';
+    detail.textContent = `Fingerprint: ${credential.fingerprint}\nCredential ID: ${credential.credential_id}\nHost ID: ${credential.host_id}\nGrants: ${credential.grants.join(', ')}`;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = 'Revoke';
+    button.addEventListener('click', () => revokeWorkerCredential(credential.credential_id, button));
+    row.append(detail, button);
+    list.append(row);
+  }
+}
+async function loadWorkerCredentials() {
+  const list = document.getElementById('workerCredentialsList');
+  try {
+    const response = await api('/api/worker-credentials');
+    renderWorkerCredentials(Array.isArray(response.credentials) ? response.credentials : []);
+  } catch (error) {
+    list.textContent = `Approved Hosts could not be loaded: ${error.message}`;
+  }
+}
+async function enrollWorkerCredential() {
+  const keyField = document.getElementById('hostPublicKey');
+  const confirmation = document.getElementById('hostKeyConfirmation');
+  const button = document.getElementById('approveHostKeyButton');
+  const status = document.getElementById('workerCredentialStatus');
+  if (!confirmation.checked) {
+    status.textContent = 'Check the approval box after verifying this Host key.';
+    return;
+  }
+  button.disabled = true;
+  status.textContent = 'Requesting Linux authorization and adding this Host key…';
+  try {
+    const response = await api('/api/worker-credentials/enroll', {
+      method: 'POST', body: JSON.stringify({ public_key: keyField.value, confirmed: true }),
+    });
+    const credential = response.credential;
+    keyField.value = '';
+    confirmation.checked = false;
+    status.textContent = `Host approved. Fingerprint: ${credential.fingerprint}\nCredential ID: ${credential.credential_id}\nHost ID: ${credential.host_id}\nGrants: ${credential.grants.join(', ')}`;
+    await loadWorkerCredentials();
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+async function revokeWorkerCredential(credentialId, button) {
+  if (!window.confirm(`Revoke Worker credential ${credentialId}? This Host will lose Relay access.`)) return;
+  const status = document.getElementById('workerCredentialStatus');
+  button.disabled = true;
+  status.textContent = 'Requesting Linux authorization to revoke this Host…';
+  try {
+    await api('/api/worker-credentials/revoke', {
+      method: 'POST', body: JSON.stringify({ credential_id: credentialId, confirmed: true }),
+    });
+    status.textContent = 'Host credential revoked.';
+    await loadWorkerCredentials();
+  } catch (error) {
+    status.textContent = error.message;
+    button.disabled = false;
+  }
 }
 async function setMode(mode) {
   try {
@@ -680,6 +784,9 @@ async function refresh() {
       `Beacon: ${s.beacon_running ? 'Broadcasting on LAN (UDP 45454)' : 'Stopped'}\n` +
       `Target: ${s.user}@${s.ip}:${s.ssh_port}\n` +
       `SSH Fingerprint: ${s.fingerprint}`;
+    const credentialCard = document.getElementById('workerCredentialsCard');
+    credentialCard.hidden = s.mode !== 'worker' || s.credential_enrollment_supported !== true;
+    if (!credentialCard.hidden) loadWorkerCredentials();
   }
   } finally {
     refreshing = false;
@@ -784,15 +891,289 @@ def persist_role_state(mode: str, running: bool) -> None:
         atomic_write_json(CONFIG_PATH, config, mode=0o600)
 
 
-def apply_mode(mode: str) -> tuple[bool, str]:
-    if STATE["running"] and mode != STATE["mode"]:
-        return False, "Stop the current role before switching this machine."
+def _worker_credential_mode_error() -> str | None:
+    if platform.system() != "Linux":
+        return "Relay credential enrollment is available only on a Linux Worker."
+    if STATE["mode"] != "worker":
+        return "Switch this computer to Worker mode before managing Host credentials."
+    return None
+
+
+def _is_server_uuid(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
     try:
-        persist_role_state(mode, STATE["running"])
-    except (OSError, ValueError) as error:
-        return False, f"Role preference was not saved: {error}"
-    STATE["mode"] = mode
-    return True, f"Selected {mode.title()} mode."
+        parsed = uuid.UUID(value)
+    except ValueError:
+        return False
+    return str(parsed) == value and parsed.version == 4 and parsed.variant == uuid.RFC_4122
+
+
+def _validate_worker_credential_metadata(value: object) -> dict:
+    if not isinstance(value, dict) or set(value) != WORKER_CREDENTIAL_FIELDS:
+        raise ValueError("Saved Worker credential metadata is malformed.")
+    if not _is_server_uuid(value.get("credential_id")) or not _is_server_uuid(value.get("host_id")):
+        raise ValueError("Saved Worker credential ID is malformed.")
+    fingerprint = value.get("fingerprint")
+    if not isinstance(fingerprint, str) or not WORKER_CREDENTIAL_FINGERPRINT_RE.fullmatch(fingerprint):
+        raise ValueError("Saved Worker credential fingerprint is malformed.")
+    try:
+        digest = base64.b64decode(fingerprint.removeprefix("SHA256:") + "=", validate=True)
+    except ValueError as error:
+        raise ValueError("Saved Worker credential fingerprint is malformed.") from error
+    encoded_digest = fingerprint.removeprefix("SHA256:")
+    if (len(digest) != 32 or base64.b64encode(digest).decode("ascii").rstrip("=") != encoded_digest or
+            value.get("grants") != ["worker.status"]):
+        raise ValueError("Saved Worker credential grants are invalid.")
+    return {
+        "credential_id": value["credential_id"],
+        "host_id": value["host_id"],
+        "fingerprint": fingerprint,
+        "grants": ["worker.status"],
+    }
+
+
+def _worker_credentials_from_config(config: dict) -> list[dict]:
+    records = config.get(WORKER_CREDENTIALS_KEY, [])
+    if not isinstance(records, list):
+        raise ValueError("Saved Worker credential list is malformed.")
+    validated = [_validate_worker_credential_metadata(record) for record in records]
+    ids = [record["credential_id"] for record in validated]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Saved Worker credential IDs are duplicated.")
+    return validated
+
+
+def worker_credential_list() -> list[dict]:
+    if (message := _worker_credential_mode_error()) is not None:
+        raise ValueError(message)
+    return _worker_credentials_from_config(read_json_object(CONFIG_PATH))
+
+
+def _save_worker_credential(metadata: dict) -> None:
+    metadata = _validate_worker_credential_metadata(metadata)
+    with config_lock(CONFIG_PATH):
+        config = read_json_object(CONFIG_PATH)
+        records = _worker_credentials_from_config(config)
+        for existing in records:
+            if existing["credential_id"] == metadata["credential_id"]:
+                if existing == metadata:
+                    return
+                raise ValueError("Saved credential ID conflicts with existing Worker metadata.")
+        config[WORKER_CREDENTIALS_KEY] = [*records, metadata]
+        atomic_write_json(CONFIG_PATH, config, mode=0o600)
+
+
+def _remove_worker_credential(credential_id: str) -> None:
+    with config_lock(CONFIG_PATH):
+        config = read_json_object(CONFIG_PATH)
+        records = _worker_credentials_from_config(config)
+        remaining = [record for record in records if record["credential_id"] != credential_id]
+        if len(remaining) == len(records):
+            return
+        config[WORKER_CREDENTIALS_KEY] = remaining
+        atomic_write_json(CONFIG_PATH, config, mode=0o600)
+
+
+def _normalize_host_public_key(value: object) -> tuple[str, str]:
+    if not isinstance(value, str) or "\n" in value or "\r" in value:
+        raise ValueError("Paste one ssh-ed25519 public-key line.")
+    try:
+        if len(value.encode("utf-8", errors="strict")) > worker_credentials.MAX_PUBLIC_KEY_BYTES:
+            raise ValueError("The public key exceeds the 8 KiB limit.")
+    except UnicodeEncodeError as error:
+        raise ValueError("The public key contains invalid text.") from error
+    parts = value.strip().split()
+    if len(parts) < 2 or parts[0] != "ssh-ed25519":
+        raise ValueError("Paste one ssh-ed25519 public-key line.")
+    try:
+        return worker_credentials.validate_ed25519_public_key(" ".join(parts[:2]))
+    except worker_credentials.CredentialError as error:
+        raise ValueError(str(error)) from error
+
+
+def _validate_identity_helper_response(response: object) -> None:
+    if (not isinstance(response, dict) or set(response) != {"ok", "identity_ready"} or
+            response.get("ok") is not True or response.get("identity_ready") is not True):
+        raise ValueError("The Worker identity helper returned an invalid response.")
+
+
+def _validate_add_helper_response(response: object, fingerprint: str) -> tuple[dict, bool]:
+    fields = {"ok", "credential_id", "host_id", "fingerprint", "grants", "created"}
+    if not isinstance(response, dict) or set(response) != fields or response.get("ok") is not True:
+        raise ValueError("The Worker credential helper returned an invalid response.")
+    created = response.get("created")
+    if type(created) is not bool:
+        raise ValueError("The Worker credential helper returned an invalid response.")
+    metadata = _validate_worker_credential_metadata({
+        key: response[key] for key in WORKER_CREDENTIAL_FIELDS
+    })
+    if metadata["fingerprint"] != fingerprint:
+        raise ValueError("The Worker returned a fingerprint that does not match the pasted key.")
+    return metadata, created
+
+
+def _validate_revoke_helper_response(response: object, credential_id: str) -> None:
+    if (not isinstance(response, dict) or set(response) != {"ok", "credential_id", "revoked"} or
+            response.get("ok") is not True or response.get("credential_id") != credential_id or
+            type(response.get("revoked")) is not bool):
+        raise ValueError("The Worker credential helper returned an invalid response.")
+
+
+def _rollback_worker_credential(metadata: dict) -> tuple[bool, str]:
+    ok, response = lifecycle._linux_credential_helper(
+        "credential-revoke", {"action": "credential-revoke", "credential_id": metadata["credential_id"]},
+    )
+    if not ok:
+        return False, str(response)
+    try:
+        _validate_revoke_helper_response(response, metadata["credential_id"])
+    except ValueError as error:
+        return False, str(error)
+    return True, ""
+
+
+def enroll_worker_credential(payload: dict) -> tuple[int, dict]:
+    with WORKER_CREDENTIAL_OPERATION_LOCK:
+        return _enroll_worker_credential(payload)
+
+
+def _enroll_worker_credential(payload: dict) -> tuple[int, dict]:
+    mode_error = _worker_credential_mode_error()
+    if mode_error:
+        return 409, {"ok": False, "error": mode_error}
+    if set(payload) != {"public_key", "confirmed"}:
+        return 400, {"ok": False, "error": "Only a public_key and explicit confirmation are accepted."}
+    if payload.get("confirmed") is not True:
+        return 400, {"ok": False, "error": "Confirm that you trust this Host key before approving it."}
+    try:
+        public_key, fingerprint = _normalize_host_public_key(payload.get("public_key"))
+    except ValueError as error:
+        return 400, {"ok": False, "error": str(error)}
+
+    identity_ok, identity_result = lifecycle._linux_credential_helper("identity-ensure")
+    if not identity_ok:
+        detail = str(identity_result).strip()
+        message = (
+            "Worker identity setup was canceled or failed validation. Treat a partially completed setup as "
+            "repair-required before retrying; no credential was added."
+        )
+        return 409, {"ok": False, "error": message, "detail": detail[:500]}
+    try:
+        _validate_identity_helper_response(identity_result)
+    except ValueError as error:
+        return 502, {"ok": False, "error": f"{error} No credential was added."}
+
+    added_ok, add_result = lifecycle._linux_credential_helper(
+        "credential-add", {"action": "credential-add", "public_key": public_key},
+    )
+    if not added_ok:
+        return 409, {"ok": False, "error": str(add_result)[:1000]}
+    try:
+        metadata, created = _validate_add_helper_response(add_result, fingerprint)
+    except ValueError as error:
+        if (isinstance(add_result, dict) and add_result.get("created") is True and
+                _is_server_uuid(add_result.get("credential_id"))):
+            partial_metadata = {"credential_id": add_result["credential_id"]}
+            rollback_ok, rollback_error = _rollback_worker_credential(partial_metadata)
+            detail = "The newly created credential was revoked." if rollback_ok else (
+                f"Credential {partial_metadata['credential_id']} ({fingerprint}) may remain active; "
+                f"rollback failed: {rollback_error}"
+            )
+        elif (isinstance(add_result, dict) and add_result.get("created") is False and
+              _is_server_uuid(add_result.get("credential_id"))):
+            detail = (
+                f"Existing credential {add_result['credential_id']} ({fingerprint}) may remain active; "
+                "it was not revoked."
+            )
+        else:
+            detail = "No trusted credential ID was available for rollback."
+        return 502, {"ok": False, "error": f"{error} {detail}"}
+
+    try:
+        _save_worker_credential(metadata)
+    except (OSError, TypeError, ValueError) as error:
+        if created:
+            rollback_ok, rollback_error = _rollback_worker_credential(metadata)
+            if rollback_ok:
+                try:
+                    # atomic_write_json can report a directory-sync error after replace;
+                    # remove the record if it became visible before the failure.
+                    _remove_worker_credential(metadata["credential_id"])
+                    detail = "The new credential was rolled back."
+                except (OSError, TypeError, ValueError) as cleanup_error:
+                    detail = (
+                        f"The new credential was rolled back, but its saved metadata could not be removed: "
+                        f"{cleanup_error}"
+                    )
+            else:
+                detail = (
+                    f"Credential {metadata['credential_id']} may remain active; rollback failed: {rollback_error}"
+                )
+        else:
+            detail = (
+                f"This credential already exists and remains active. Retry enrollment to save it. "
+                f"ID {metadata['credential_id']}, fingerprint {metadata['fingerprint']}."
+            )
+        return 500, {
+            "ok": False,
+            "error": f"Worker credential settings could not be saved: {error}. {detail}",
+            "credential": metadata,
+            "created": created,
+        }
+    return 200, {"ok": True, "credential": metadata, "created": created}
+
+
+def revoke_worker_credential(payload: dict) -> tuple[int, dict]:
+    with WORKER_CREDENTIAL_OPERATION_LOCK:
+        return _revoke_worker_credential(payload)
+
+
+def _revoke_worker_credential(payload: dict) -> tuple[int, dict]:
+    mode_error = _worker_credential_mode_error()
+    if mode_error:
+        return 409, {"ok": False, "error": mode_error}
+    if set(payload) != {"credential_id", "confirmed"}:
+        return 400, {"ok": False, "error": "Only a saved credential_id and explicit confirmation are accepted."}
+    credential_id = payload.get("credential_id")
+    if not _is_server_uuid(credential_id):
+        return 400, {"ok": False, "error": "Credential ID must be a server-issued UUID."}
+    if payload.get("confirmed") is not True:
+        return 400, {"ok": False, "error": "Confirm credential revocation before continuing."}
+    try:
+        records = worker_credential_list()
+    except (OSError, TypeError, ValueError) as error:
+        return 409, {"ok": False, "error": f"Saved Worker credential settings need attention: {error}"}
+    if not any(record["credential_id"] == credential_id for record in records):
+        return 404, {"ok": False, "error": "Only a saved Worker credential can be revoked here."}
+
+    ok, response = lifecycle._linux_credential_helper(
+        "credential-revoke", {"action": "credential-revoke", "credential_id": credential_id},
+    )
+    if not ok:
+        return 409, {"ok": False, "error": str(response)[:1000]}
+    try:
+        _validate_revoke_helper_response(response, credential_id)
+        _remove_worker_credential(credential_id)
+    except (OSError, TypeError, ValueError) as error:
+        return 500, {
+            "ok": False,
+            "error": f"Worker credential was revoked, but its saved metadata could not be removed: {error}",
+            "credential_id": credential_id,
+        }
+    return 200, {"ok": True, "credential_id": credential_id, "revoked": response["revoked"]}
+
+
+def apply_mode(mode: str) -> tuple[bool, str]:
+    with WORKER_CREDENTIAL_OPERATION_LOCK:
+        if STATE["running"] and mode != STATE["mode"]:
+            return False, "Stop the current role before switching this machine."
+        try:
+            persist_role_state(mode, STATE["running"])
+        except (OSError, ValueError) as error:
+            return False, f"Role preference was not saved: {error}"
+        STATE["mode"] = mode
+        return True, f"Selected {mode.title()} mode."
 
 
 def start_role() -> tuple[bool, str]:
@@ -938,6 +1319,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "beacon_running": role_running and STATE["mode"] == "worker",
                 "ssh_server_ready": lifecycle.ssh_server_ready(worker_ssh_port()),
                 "ssh_setup_port": worker_ssh_port(),
+                "credential_enrollment_supported": platform.system() == "Linux",
                 "configured_target": (cfg.get("target") or cfg.get("ssh_host") or ""),
                 "configured_ssh_port": cfg.get("ssh_port", 22),
                 "ssh_port": worker_ssh_port(),
@@ -946,6 +1328,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/workers":
             self._send_json({"workers": SCANNER.list_workers()})
+            return
+
+        if path == "/api/worker-credentials":
+            try:
+                self._send_json({"credentials": worker_credential_list()})
+            except (OSError, TypeError, ValueError) as error:
+                self._send_json({"error": f"Saved Worker credential settings need attention: {error}"}, status=409)
             return
 
         if path == "/api/status":
@@ -979,14 +1368,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if length < 0 or length > 65536:
+            credential_routes = {
+                "/api/worker-credentials/enroll", "/api/worker-credentials/revoke",
+            }
+            max_length = 16 * 1024 if path in credential_routes else 65536
+            if length < 0 or length > max_length:
                 raise ValueError("Request is too large")
             raw = self.rfile.read(length).decode("utf-8", errors="strict") if length else "{}"
-            payload = json.loads(raw or "{}")
+            parse_options = {"object_pairs_hook": _unique_request_object} if path in credential_routes else {}
+            payload = json.loads(raw or "{}", **parse_options)
             if not isinstance(payload, dict):
                 raise ValueError("Request must be a JSON object")
         except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as error:
             self._send_json({"ok": False, "error": str(error)}, status=400)
+            return
+
+        if path == "/api/worker-credentials/enroll":
+            status, response = enroll_worker_credential(payload)
+            self._send_json(response, status=status)
+            return
+
+        if path == "/api/worker-credentials/revoke":
+            status, response = revoke_worker_credential(payload)
+            self._send_json(response, status=status)
             return
 
         if path == "/api/mode":

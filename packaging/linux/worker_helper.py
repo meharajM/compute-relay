@@ -353,7 +353,7 @@ def main():
         validate_runtime(runtime)
         dispatcher = validate_protocol_script(app)
         ensure_relay_identity(runtime, dispatcher)
-        print("Dedicated Relay identity is ready.")
+        print(json.dumps({"ok": True, "identity_ready": True}, separators=(",", ":")))
         return
     if action in ("credential-add", "credential-revoke"):
         credential_action(action)

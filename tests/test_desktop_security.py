@@ -1,14 +1,25 @@
 from __future__ import annotations
 
+import base64
 import json
-from http.server import ThreadingHTTPServer
+import pathlib
+import struct
+import tempfile
 import threading
+import uuid
+from http.server import ThreadingHTTPServer
 import unittest
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from app import relay_app
+from app import worker_credentials
+
+
+def host_public_key(seed=b"h" * 32):
+    blob = struct.pack(">I", 11) + b"ssh-ed25519" + struct.pack(">I", 32) + seed
+    return "ssh-ed25519 " + base64.b64encode(blob).decode("ascii")
 
 
 class DesktopBackendSecurityTests(unittest.TestCase):
@@ -34,6 +45,20 @@ class DesktopBackendSecurityTests(unittest.TestCase):
         except HTTPError as error:
             try:
                 return error.code, error.headers, error.read()
+            finally:
+                error.close()
+
+    def post(self, path, payload, headers=None):
+        request = Request(
+            self.base + path, data=json.dumps(payload).encode(), method="POST",
+            headers={"Content-Type": "application/json", **(headers or {})},
+        )
+        try:
+            with urlopen(request, timeout=3) as response:
+                return response.status, json.loads(response.read())
+        except HTTPError as error:
+            try:
+                return error.code, json.loads(error.read())
             finally:
                 error.close()
 
@@ -63,6 +88,13 @@ class DesktopBackendSecurityTests(unittest.TestCase):
         self.assertIn("role_running", state)
         self.assertEqual(state["app_version"], "0.2.0")
 
+    def test_worker_credential_approval_is_visible_only_in_worker_mode_and_requires_checkbox(self):
+        self.assertIn('id="workerCredentialsCard"', relay_app.HTML)
+        self.assertIn('id="hostKeyConfirmation"', relay_app.HTML)
+        self.assertIn("credentialCard.hidden = s.mode !== 'worker' || s.credential_enrollment_supported !== true", relay_app.HTML)
+        self.assertIn("Check the approval box after verifying this Host key.", relay_app.HTML)
+        self.assertIn("window.confirm(`Revoke Worker credential", relay_app.HTML)
+
     def test_pair_api_requires_session_token_and_forwards_confirmation(self):
         payload = {
             "target": "dev@192.0.2.8", "ssh_port": 2222,
@@ -87,6 +119,305 @@ class DesktopBackendSecurityTests(unittest.TestCase):
         self.assertEqual(pair.call_args.args[:4], ("dev@192.0.2.8", 2222, payload["fingerprint"], True))
         self.assertEqual(pair.call_args.args[4], payload["password"])
         self.assertEqual(pair.call_args.kwargs["config_path"], relay_app.CONFIG_PATH)
+
+    def test_worker_credential_routes_require_local_session_and_same_origin(self):
+        payload = {"public_key": host_public_key(), "confirmed": True}
+        with patch.object(relay_app.lifecycle, "_linux_credential_helper") as helper:
+            status, _ = self.post("/api/worker-credentials/enroll", payload)
+            self.assertEqual(status, 403)
+            status, _ = self.post("/api/worker-credentials/enroll", payload, {
+                "X-Compute-Relay-Token": self.token,
+                "Origin": "http://attacker.invalid",
+            })
+            self.assertEqual(status, 403)
+            status, _, _ = self.request("/api/worker-credentials", {
+                "Origin": "http://attacker.invalid",
+                "X-Compute-Relay-Token": self.token,
+            })
+            self.assertEqual(status, 403)
+            status, _ = self.post("/api/worker-credentials/enroll", payload, {
+                "X-Compute-Relay-Token": self.token,
+                "Host": "attacker.invalid",
+            })
+            self.assertEqual(status, 403)
+            oversized = {"public_key": "x" * (16 * 1024), "confirmed": True}
+            status, _ = self.post("/api/worker-credentials/enroll", oversized, {
+                "X-Compute-Relay-Token": self.token,
+            })
+            self.assertEqual(status, 400)
+        helper.assert_not_called()
+
+    def test_worker_credential_enrollment_rejects_invalid_key_confirmation_and_duplicate_fields(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config_path = pathlib.Path(temporary) / "config.json"
+            with patch.object(relay_app, "CONFIG_PATH", config_path), \
+                 patch.dict(relay_app.STATE, {"mode": "worker"}), \
+                 patch.object(relay_app.platform, "system", return_value="Linux"), \
+                 patch.object(relay_app.lifecycle, "_linux_credential_helper") as helper:
+                for payload in (
+                    {"public_key": "ssh-rsa AAAA", "confirmed": True},
+                    {"public_key": host_public_key(), "confirmed": False},
+                    {"public_key": host_public_key() + "\nssh-ed25519 AAAA", "confirmed": True},
+                ):
+                    with self.subTest(payload=payload):
+                        status, _ = self.post(
+                            "/api/worker-credentials/enroll", payload,
+                            {"X-Compute-Relay-Token": self.token},
+                        )
+                        self.assertEqual(status, 400)
+                duplicate = Request(
+                    self.base + "/api/worker-credentials/enroll",
+                    data=(b'{"public_key":"ssh-ed25519 AAAA","confirmed":true,'
+                          b'"confirmed":true}'),
+                    method="POST",
+                    headers={"Content-Type": "application/json", "X-Compute-Relay-Token": self.token},
+                )
+                with self.assertRaises(HTTPError) as error:
+                    urlopen(duplicate, timeout=3)
+                self.assertEqual(error.exception.code, 400)
+            helper.assert_not_called()
+            self.assertFalse(config_path.exists())
+
+    def test_worker_credential_enrollment_is_disabled_in_host_mode(self):
+        with patch.dict(relay_app.STATE, {"mode": "host"}), \
+             patch.object(relay_app.platform, "system", return_value="Linux"), \
+             patch.object(relay_app.lifecycle, "_linux_credential_helper") as helper:
+            status, body = self.post("/api/worker-credentials/enroll", {
+                "public_key": host_public_key(), "confirmed": True,
+            }, {"X-Compute-Relay-Token": self.token})
+        self.assertEqual(status, 409)
+        self.assertIn("Worker mode", body["error"])
+        helper.assert_not_called()
+
+    def test_worker_identity_failure_is_repair_required_and_does_not_add_key(self):
+        with patch.dict(relay_app.STATE, {"mode": "worker"}), \
+             patch.object(relay_app.platform, "system", return_value="Linux"), \
+             patch.object(relay_app.lifecycle, "_linux_credential_helper", return_value=(
+                 False, "An incomplete or unrelated compute-relay identity already exists.",
+             )) as helper:
+            status, body = self.post("/api/worker-credentials/enroll", {
+                "public_key": host_public_key(), "confirmed": True,
+            }, {"X-Compute-Relay-Token": self.token})
+        self.assertEqual(status, 409)
+        self.assertIn("repair-required", body["error"])
+        self.assertIn("no credential was added", body["error"])
+        helper.assert_called_once_with("identity-ensure")
+
+    def test_worker_credential_mismatched_fingerprint_is_rolled_back(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config_path = pathlib.Path(temporary) / "config.json"
+            credential_id, host_id = str(uuid.uuid4()), str(uuid.uuid4())
+            _, submitted_fingerprint = worker_credentials.validate_ed25519_public_key(host_public_key())
+            other_key = host_public_key(b"x" * 32)
+            _, wrong_fingerprint = worker_credentials.validate_ed25519_public_key(other_key)
+            helper_metadata = {"credential_id": credential_id, "host_id": host_id,
+                               "fingerprint": wrong_fingerprint, "grants": ["worker.status"]}
+            with patch.object(relay_app, "CONFIG_PATH", config_path), \
+                 patch.dict(relay_app.STATE, {"mode": "worker"}), \
+                 patch.object(relay_app.platform, "system", return_value="Linux"), \
+                 patch.object(relay_app.lifecycle, "_linux_credential_helper", side_effect=[
+                     (True, {"ok": True, "identity_ready": True}),
+                     (True, {"ok": True, **helper_metadata, "created": True}),
+                     (True, {"ok": True, "credential_id": credential_id, "revoked": True}),
+                 ]) as helper:
+                status, body = self.post("/api/worker-credentials/enroll", {
+                    "public_key": host_public_key(), "confirmed": True,
+                }, {"X-Compute-Relay-Token": self.token})
+            self.assertEqual(status, 502)
+            self.assertIn("revoked", body["error"])
+            self.assertNotIn(submitted_fingerprint, json.dumps(body))
+            self.assertEqual([item.args[0] for item in helper.call_args_list], [
+                "identity-ensure", "credential-add", "credential-revoke",
+            ])
+
+    def test_worker_credential_revoke_requires_confirmation_and_saved_id(self):
+        credential_id = str(uuid.uuid4())
+        with patch.dict(relay_app.STATE, {"mode": "worker"}), \
+             patch.object(relay_app.platform, "system", return_value="Linux"), \
+             patch.object(relay_app.lifecycle, "_linux_credential_helper") as helper:
+            status, body = self.post("/api/worker-credentials/revoke", {
+                "credential_id": credential_id, "confirmed": False,
+            }, {"X-Compute-Relay-Token": self.token})
+            self.assertEqual(status, 400)
+            status, body = self.post("/api/worker-credentials/revoke", {
+                "credential_id": credential_id, "confirmed": True,
+            }, {"X-Compute-Relay-Token": self.token})
+            self.assertEqual(status, 404)
+        helper.assert_not_called()
+
+    def test_worker_credential_enrollment_ensures_then_adds_and_saves_only_server_metadata(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config_path = pathlib.Path(temporary) / "config.json"
+            config_path.write_text(json.dumps({"target": "host@192.0.2.9", "preserve": {"x": 1}}),
+                                   encoding="utf-8")
+            config_path.chmod(0o600)
+            credential_id, host_id = str(uuid.uuid4()), str(uuid.uuid4())
+            normalized, fingerprint = worker_credentials.validate_ed25519_public_key(host_public_key())
+            metadata = {"credential_id": credential_id, "host_id": host_id,
+                        "fingerprint": fingerprint, "grants": ["worker.status"]}
+            helper_result = {"ok": True, **metadata, "created": True}
+            with patch.object(relay_app, "CONFIG_PATH", config_path), \
+                 patch.dict(relay_app.STATE, {"mode": "worker"}), \
+                 patch.object(relay_app.platform, "system", return_value="Linux"), \
+                 patch.object(relay_app.lifecycle, "_linux_credential_helper", side_effect=[
+                     (True, {"ok": True, "identity_ready": True}), (True, helper_result),
+                 ]) as helper:
+                status, body = self.post("/api/worker-credentials/enroll", {
+                    "public_key": host_public_key() + " local-host", "confirmed": True,
+                }, {"X-Compute-Relay-Token": self.token})
+
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["credential"], metadata)
+            self.assertEqual(helper.call_args_list, [
+                call("identity-ensure"),
+                call("credential-add", {"action": "credential-add", "public_key": normalized}),
+            ])
+            saved = json.loads(config_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["target"], "host@192.0.2.9")
+            self.assertEqual(saved["preserve"], {"x": 1})
+            self.assertEqual(saved["relay_worker_credentials"], [metadata])
+            self.assertNotIn("public_key", saved["relay_worker_credentials"][0])
+
+    def test_concurrent_worker_credential_config_merges_preserve_both_records(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config_path = pathlib.Path(temporary) / "config.json"
+            config_path.write_text(json.dumps({"target": "host@192.0.2.9"}), encoding="utf-8")
+            config_path.chmod(0o600)
+            records = []
+            for seed in (b"h" * 32, b"x" * 32):
+                _, fingerprint = worker_credentials.validate_ed25519_public_key(host_public_key(seed))
+                records.append({
+                    "credential_id": str(uuid.uuid4()),
+                    "host_id": str(uuid.uuid4()),
+                    "fingerprint": fingerprint,
+                    "grants": ["worker.status"],
+                })
+            with patch.object(relay_app, "CONFIG_PATH", config_path):
+                first = threading.Thread(target=relay_app._save_worker_credential, args=(records[0],))
+                second = threading.Thread(target=relay_app._save_worker_credential, args=(records[1],))
+                first.start()
+                second.start()
+                first.join(timeout=5)
+                second.join(timeout=5)
+            self.assertFalse(first.is_alive())
+            self.assertFalse(second.is_alive())
+            saved = json.loads(config_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["target"], "host@192.0.2.9")
+            self.assertEqual(
+                {record["credential_id"] for record in saved["relay_worker_credentials"]},
+                {record["credential_id"] for record in records},
+            )
+
+    def test_worker_credential_save_failure_rolls_back_only_new_credentials(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config_path = pathlib.Path(temporary) / "config.json"
+            credential_id, host_id = str(uuid.uuid4()), str(uuid.uuid4())
+            _, fingerprint = worker_credentials.validate_ed25519_public_key(host_public_key())
+            metadata = {"credential_id": credential_id, "host_id": host_id,
+                        "fingerprint": fingerprint, "grants": ["worker.status"]}
+            with patch.object(relay_app, "CONFIG_PATH", config_path), \
+                 patch.dict(relay_app.STATE, {"mode": "worker"}), \
+                 patch.object(relay_app.platform, "system", return_value="Linux"), \
+                 patch.object(relay_app, "_save_worker_credential", side_effect=OSError("disk full")), \
+                 patch.object(relay_app.lifecycle, "_linux_credential_helper", side_effect=[
+                     (True, {"ok": True, "identity_ready": True}),
+                     (True, {"ok": True, **metadata, "created": True}),
+                     (True, {"ok": True, "credential_id": credential_id, "revoked": True}),
+                 ]) as helper:
+                status, body = self.post("/api/worker-credentials/enroll", {
+                    "public_key": host_public_key(), "confirmed": True,
+                }, {"X-Compute-Relay-Token": self.token})
+            self.assertEqual(status, 500)
+            self.assertIn("new credential was rolled back", body["error"])
+            self.assertEqual([item.args[0] for item in helper.call_args_list], [
+                "identity-ensure", "credential-add", "credential-revoke",
+            ])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            config_path = pathlib.Path(temporary) / "config.json"
+            credential_id, host_id = str(uuid.uuid4()), str(uuid.uuid4())
+            _, fingerprint = worker_credentials.validate_ed25519_public_key(host_public_key())
+            metadata = {"credential_id": credential_id, "host_id": host_id,
+                        "fingerprint": fingerprint, "grants": ["worker.status"]}
+            with patch.object(relay_app, "CONFIG_PATH", config_path), \
+                 patch.dict(relay_app.STATE, {"mode": "worker"}), \
+                 patch.object(relay_app.platform, "system", return_value="Linux"), \
+                 patch.object(relay_app, "_save_worker_credential", side_effect=OSError("disk full")), \
+                 patch.object(relay_app.lifecycle, "_linux_credential_helper", side_effect=[
+                     (True, {"ok": True, "identity_ready": True}),
+                     (True, {"ok": True, **metadata, "created": False}),
+                 ]) as helper:
+                status, body = self.post("/api/worker-credentials/enroll", {
+                    "public_key": host_public_key(), "confirmed": True,
+                }, {"X-Compute-Relay-Token": self.token})
+            self.assertEqual(status, 500)
+            self.assertIn(credential_id, body["error"])
+            self.assertIn(fingerprint, body["error"])
+            self.assertEqual([item.args[0] for item in helper.call_args_list], [
+                "identity-ensure", "credential-add",
+            ])
+
+    def test_worker_credential_save_failure_after_replace_cleans_rolled_back_metadata(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config_path = pathlib.Path(temporary) / "config.json"
+            credential_id, host_id = str(uuid.uuid4()), str(uuid.uuid4())
+            _, fingerprint = worker_credentials.validate_ed25519_public_key(host_public_key())
+            metadata = {"credential_id": credential_id, "host_id": host_id,
+                        "fingerprint": fingerprint, "grants": ["worker.status"]}
+            original_write = relay_app.atomic_write_json
+            writes = 0
+
+            def write_then_report_sync_error(*args, **kwargs):
+                nonlocal writes
+                writes += 1
+                original_write(*args, **kwargs)
+                if writes == 1:
+                    raise OSError("directory sync failed after replace")
+
+            with patch.object(relay_app, "CONFIG_PATH", config_path), \
+                 patch.dict(relay_app.STATE, {"mode": "worker"}), \
+                 patch.object(relay_app.platform, "system", return_value="Linux"), \
+                 patch.object(relay_app, "atomic_write_json", side_effect=write_then_report_sync_error), \
+                 patch.object(relay_app.lifecycle, "_linux_credential_helper", side_effect=[
+                     (True, {"ok": True, "identity_ready": True}),
+                     (True, {"ok": True, **metadata, "created": True}),
+                     (True, {"ok": True, "credential_id": credential_id, "revoked": True}),
+                 ]) as helper:
+                status, body = self.post("/api/worker-credentials/enroll", {
+                    "public_key": host_public_key(), "confirmed": True,
+                }, {"X-Compute-Relay-Token": self.token})
+            self.assertEqual(status, 500)
+            self.assertIn("new credential was rolled back", body["error"])
+            self.assertEqual(json.loads(config_path.read_text())[
+                "relay_worker_credentials"], [])
+            self.assertEqual([item.args[0] for item in helper.call_args_list], [
+                "identity-ensure", "credential-add", "credential-revoke",
+            ])
+
+    def test_worker_credential_revoke_requires_saved_id_and_removes_metadata_after_helper_success(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config_path = pathlib.Path(temporary) / "config.json"
+            credential_id, host_id = str(uuid.uuid4()), str(uuid.uuid4())
+            _, fingerprint = worker_credentials.validate_ed25519_public_key(host_public_key())
+            metadata = {"credential_id": credential_id, "host_id": host_id,
+                        "fingerprint": fingerprint, "grants": ["worker.status"]}
+            config_path.write_text(json.dumps({"relay_worker_credentials": [metadata]}), encoding="utf-8")
+            config_path.chmod(0o600)
+            with patch.object(relay_app, "CONFIG_PATH", config_path), \
+                 patch.dict(relay_app.STATE, {"mode": "worker"}), \
+                 patch.object(relay_app.platform, "system", return_value="Linux"), \
+                 patch.object(relay_app.lifecycle, "_linux_credential_helper", return_value=(
+                     True, {"ok": True, "credential_id": credential_id, "revoked": True},
+                 )) as helper:
+                status, body = self.post("/api/worker-credentials/revoke", {
+                    "credential_id": credential_id, "confirmed": True,
+                }, {"X-Compute-Relay-Token": self.token})
+            self.assertEqual(status, 200, body)
+            self.assertTrue(body["revoked"])
+            helper.assert_called_once_with("credential-revoke", {
+                "action": "credential-revoke", "credential_id": credential_id,
+            })
+            self.assertEqual(json.loads(config_path.read_text())["relay_worker_credentials"], [])
 
 
 if __name__ == "__main__":

@@ -16,6 +16,32 @@ class PackagingConfigTests(unittest.TestCase):
                 self.assertIn("!**/*.pyc", filters)
                 self.assertIn("!**/*.pyo", filters)
 
+    def test_worker_credential_sources_and_local_api_routes_are_packaged(self):
+        root = Path(__file__).resolve().parents[1]
+        package = json.loads((root / "desktop-app" / "package.json").read_text())
+        resources = {item["from"]: item for item in package["build"]["extraResources"]}
+        app_resource = resources["../app"]
+        self.assertEqual(app_resource["to"], "relay/app")
+        self.assertIn("**/*", app_resource["filter"])
+        for source in ("worker_credentials.py", "worker_protocol.py"):
+            with self.subTest(source=source):
+                self.assertTrue((root / "app" / source).is_file())
+                self.assertFalse(any(pattern.startswith("!") and source in pattern
+                                     for pattern in app_resource["filter"]))
+
+        linux_resources = {item["from"]: item for item in package["build"]["linux"]["extraResources"]}
+        self.assertEqual(
+            linux_resources["../packaging/linux/worker_helper.py"]["to"],
+            "relay/linux_worker_helper.py",
+        )
+        main = (root / "desktop-app" / "main.js").read_text(encoding="utf-8")
+        for route in (
+            '["GET /api/worker-credentials", true]',
+            '["POST /api/worker-credentials/enroll", true]',
+            '["POST /api/worker-credentials/revoke", true]',
+        ):
+            self.assertIn(route, main)
+
 
 if __name__ == "__main__":
     unittest.main()

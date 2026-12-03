@@ -37,6 +37,7 @@ Start/Stop belong in the app. Start prepares required SSH/runtime state and wait
 ## Pairing, security, and tunnels
 
 - Discovering an address never grants trust. Pairing requires review of the SSH host fingerprint and explicit approval.
+- The Linux Worker-local credential screen provisions dedicated Relay credentials through the authenticated local app API and the fixed `pkexec` helper. It stores only the server-issued IDs, fingerprint, and `worker.status` grant. This approval is a prerequisite for a future Host transport cutover; the existing Host connection/pairing/task routes remain unrestricted and continue using the legacy owner SSH path until that cutover is implemented and verified.
 - Use existing system OpenSSH. Preserve the machine's existing keys and SSH configuration; write/remove only Relay's managed key material.
 - The normal `remote_a2a_*` workflow runs through SSH stdio. The optional A2A HTTP server binds to `127.0.0.1:8767`; `http://<worker>:8767/a2a` is not a LAN service.
 - No A2A tunnel is required for current MCP work. If an external HTTP client becomes a first-release requirement, add an app-managed localhost tunnel with a restricted key and lifecycle/status checks. Do not expose the token-authenticated endpoint directly to the LAN.

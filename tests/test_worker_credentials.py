@@ -483,6 +483,22 @@ class WorkerCredentialTests(unittest.TestCase):
             self.assertTrue(json.loads(output.getvalue())["revoked"])
         self.assertIsNone(self.store.load_credential(credential_id))
 
+    def test_identity_ensure_helper_reports_machine_readable_success(self):
+        output = io.StringIO()
+        runtime = pathlib.Path("/package/runtime/bin/python3")
+        app = pathlib.Path("/package/app/relay_app.py")
+        with patch.object(worker_helper.os, "geteuid", return_value=0), \
+             patch.object(worker_helper, "trusted_install", return_value=(runtime, app)), \
+             patch.object(worker_helper, "validate_runtime", return_value=runtime), \
+             patch.object(worker_helper, "validate_protocol_script", return_value=app.with_name("worker_protocol.py")), \
+             patch.object(worker_helper, "ensure_relay_identity") as ensure, \
+             patch.object(worker_helper.sys, "argv", ["helper", "identity-ensure"]), \
+             patch("sys.stdout", output):
+            worker_helper.main()
+
+        ensure.assert_called_once_with(runtime, app.with_name("worker_protocol.py"))
+        self.assertEqual(json.loads(output.getvalue()), {"ok": True, "identity_ready": True})
+
     def test_protocol_authorization_uses_registry_grants_and_revocation(self):
         added = self.store.add_credential(
             public_key(), runtime="/runtime/python3", dispatcher="/app/worker_protocol.py",
