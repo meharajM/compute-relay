@@ -16,10 +16,16 @@
 - macOS arm64 DMG and ZIP built from `main` with Electron 45.6.0 and electron-builder 26.18.1. `hdiutil verify` passed. DMG copied to `/Users/meharaj/Developer/compute-relay/desktop-app/dist/Compute Relay-0.2.0-arm64.dmg`; SHA-256 `29858bd78ca25b305e2efd7d3727b7f8a51776bba2b8433ec79b0f2c573b126b`. This smoke installer is unsigned.
 - `npm ci` reports 7 dependency vulnerabilities (6 moderate, 1 high); no automatic audit fix was applied.
 
+### Updated build from operating-model fixes
+
+- Mac and Linux checkouts were synced to `main` at `52d7ec31f53d6d4ca69fb4faf3766f9b9acd3d86` before building release `0.2.1`.
+- Linux suite: 95 tests ran, 94 passed and 1 macOS-only test skipped. Linux DEB CPython relocation check passed. Artifact: `/home/meharaj/compute-handoff-work/compute-relay-latest/desktop-app/dist/compute-relay-desktop_0.2.1_amd64.deb`; SHA-256 `7ee9b39342b7cf6f11ee101596364a5200abf568886d26737229ce0e7fbbff33`. `apt-get -s install` shows one new package and zero removals.
+- Mac arm64 DMG and ZIP were built from the same app-source commit; `hdiutil verify` passed. DMG: `/Users/meharaj/Developer/compute-relay/desktop-app/dist/Compute Relay-0.2.1-arm64.dmg`; SHA-256 `1133b3f53feee99c695a290c557028983e2d8ddbc40a384f1d6b84ac2f18219a`. The DMG is unsigned.
+
 ## Real-app checks
 
 - Mac app built and installed through Finder from the no-terminal source. Host Start and Stop changed the dashboard state. A brief dashboard/config mismatch occurred during testing; clean persistence across restart remains unchecked. The current `0.2.0` DMG is built but has not yet replaced the installed bundle.
-- Linux install attempt used a visible GNOME Terminal and the verified `0.2.0` DEB, but the command timed out after 20 minutes with no apt output. The desktop auto-locked while it waited. Read-only `dpkg-query` confirms the package is not installed; the old `0.1.0` AppImage remains. Wait for the user to unlock Linux before reopening a visible install prompt.
+- Linux install attempt used a visible GNOME Terminal and the verified `0.2.0` DEB, but the command timed out after 20 minutes with no apt output. The desktop auto-locked while it waited. Read-only `dpkg-query` confirms no DEB is installed; the old `0.1.0` AppImage remains. The `0.2.1` DEB is ready but not installed. Wait for the user to unlock Linux before reopening a visible install prompt.
 - Linux APT validates the rebuilt DEB (`check=True`, no missing dependencies or extra package changes). Mint’s Package Installer opens the package, but its Install Package button remains gray/unresponsive while the installer process consumes CPU. Starting the installed MATE PolicyKit agent did not produce an authorization prompt.
 - A graphical PolicyKit `dpkg` install was opened as a fallback, but the Linux desktop locked before showing the prompt. No package was installed or old app removed. Existing Worker, user config, SSH keys, and workspaces remain untouched.
 
@@ -27,8 +33,8 @@
 
 | Area | Status |
 |---|---|
-| Linux DEB build and unit suite | Built from `main`; suite passed with one macOS-only skip |
-| Linux install and Start/Stop UI | User has the direct `apt install` command; install and UI check pending |
+| Linux DEB build and unit suite | `0.2.1` built from synced source; 94 passed, 1 macOS-only skip |
+| Linux install and Start/Stop UI | `0.2.1` DEB validated; install and GUI check pending user unlock |
 | Old Linux AppImage cleanup | Pending latest-app verification; preserve config, SSH keys, and workspaces |
 | Fresh-account pairing, retries, rollback, existing-key preservation | Unit checked; cross-machine check pending |
 | Host MCP startup/list and live paired Worker operation | Protocol checked locally; paired live operation pending |
