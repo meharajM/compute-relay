@@ -6,12 +6,12 @@
 
 ## Current checkpoint — 2026-12-03
 
-- Source at `c766454f540d3a1b79ef25114f14a9a2bca066f8` is pushed to `main`; both checkouts were synced before release `0.2.3`. Linux Worker ran 98 tests (97 passed, 1 macOS-only skip) and built DEB SHA-256 `3047d84b7cd667daeb4c8224435fc61cf990c5cb6287586aae9003cceb6e4e70`.
-- Linux `0.2.2` remains installed. The `0.2.3` DEB contains the root-run `afterInstall` permission repair; its control script was verified, but the visible install is pending because Linux relocked. The user was asked to unlock; verify installed modes (`0755`) and `_trusted_linux_helper()` after upgrade to restore Worker tools.
-- Mac `0.2.3` DMG and ZIP built from `c766454`. DMG SHA-256: `4757a05a6429273946561b1aa0ca57464d773d835c9aa23bcf44ecf1fd87777f`; Finder installed it and the app visibly reports `v0.2.3`. Code-sign verification passed before launch, then failed after Python created `__pycache__` files inside the signed bundle. Notarization was skipped.
-- Release `0.2.4` now sets `PYTHONDONTWRITEBYTECODE=1` for Electron's Python backend, the macOS LaunchAgent, and the Linux systemd Worker. The local suite passes 99 tests with 7 platform skips; final build, install, and post-launch code-sign verification remain pending.
-- Installed Mac `0.2.3` Host Start passed. Worker Start displayed the corrected “choose Start Worker again” copy and opened Sharing settings with Remote Login off; the setting remains unchanged. Mac Host is restored and running. Configuration and SSH keys were preserved.
-- Old Linux AppImage cleanup and the temporary Mac app backup remain pending latest-build verification.
+- Source commit `dc3ea3fcbfce` is pushed to `main`; the Linux checkout fast-forwarded to the same commit. Linux `unittest` passed 99 tests (1 macOS-only skip), and `build:linux` produced `0.2.4` DEB SHA-256 `cf78b0f755448ffa9e95d61defae03a7dd79c32148c4300b3bd4aa82931b8dfb`.
+- Linux still has package `0.2.2`; Worker readiness says its protected helper is unavailable. The `0.2.4` DEB is built but not installed. The user disabled auto-lock while plugged in; open a visible terminal for the authorized install and let the user enter sudo.
+- Mac `0.2.4` DMG/ZIP built from `dc3ea3f`; Finder replaced `/Applications/Compute Relay.app`. Plist version is `0.2.4` and deep-strict code-sign verification passes before launch. The active app process still came from the mounted `0.2.3` image, so the installed `0.2.4` UI test is not complete.
+- Inspecting the `0.2.4` bundle found Python `__pycache__` files included at build time. `0.2.5` now adds explicit `extraResources` exclusions and a packaging-config test; verify built resources contain no caches and that code signing still passes after launch.
+- `0.2.4` also sets `PYTHONDONTWRITEBYTECODE=1` for Electron's Python backend, the macOS LaunchAgent, and Linux systemd Worker. Mac `0.2.3` Worker recovery correctly explains the Remote Login requirement; Remote Login remains off and unchanged.
+- Remaining: build and install the cache-clean `0.2.5` DMG and DEB from one commit, verify Mac Host and post-launch signature, verify Linux helper trust and Worker Start/Stop, and clean up only obsolete app artifacts after confirming the replacements.
 
 **Plan** — [Implementation and acceptance plan](plans/no-terminal-desktop-setup.md) · **Updated** 2026-12-03
 

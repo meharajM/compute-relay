@@ -1,6 +1,6 @@
 {
   "name": "compute-relay-desktop",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "Compute Relay Host & Worker Desktop App",
   "homepage": "https://github.com/meharajM/compute-relay",
   "author": {
@@ -31,23 +31,53 @@
     "extraResources": [
       {
         "from": "build/python-runtime",
-        "to": "relay/runtime"
+        "to": "relay/runtime",
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**",
+          "!**/*.pyc",
+          "!**/*.pyo"
+        ]
       },
       {
         "from": "../app",
-        "to": "relay/app"
+        "to": "relay/app",
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**",
+          "!**/*.pyc",
+          "!**/*.pyo"
+        ]
       },
       {
         "from": "../desktop",
-        "to": "relay/desktop"
+        "to": "relay/desktop",
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**",
+          "!**/*.pyc",
+          "!**/*.pyo"
+        ]
       },
       {
         "from": "../browser",
-        "to": "relay/browser"
+        "to": "relay/browser",
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**",
+          "!**/*.pyc",
+          "!**/*.pyo"
+        ]
       },
       {
         "from": "../skills",
-        "to": "relay/skills"
+        "to": "relay/skills",
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**",
+          "!**/*.pyc",
+          "!**/*.pyo"
+        ]
       },
       {
         "from": "../compute_handoff.py",
