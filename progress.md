@@ -47,6 +47,7 @@
 - A2A history check returned no tasks; A2A card returned `Remote operation failed`. Treat card failure as unavailable history, not an empty ledger.
 - Linux source checkout was independently confirmed clean on `main` at `883a9a54b38213cdb9261de314e9b113e2f13c4a`. Mac `main` has the pushed learning/app fixes through `9737a6b`; Linux pull/build is pending the active package-install session.
 - Follow-up gaps recorded in the operating model: in-app package progress, Host scanner bind health, post-update Worker restart, build commit stamping, and binary artifact transfer.
+- Compute Handoff skill now treats a locked Linux desktop as a pause point for GUI work; don't leave `remote_exec` waiting for user authorization.
 
 ## Risks and constraints
 
