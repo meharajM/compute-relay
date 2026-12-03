@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import selectors
+import signal
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 
 class Sandbox:
@@ -29,6 +32,11 @@ class Sandbox:
             raise ValueError("argv must contain nonempty command arguments without NUL")
         if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 3600:
             raise ValueError("timeout must be an integer between 1 and 3600")
+        if input is not None and not isinstance(input, str):
+            raise ValueError("input must be UTF-8 text no larger than 1 MiB")
+        input_bytes = input.encode("utf-8") if input is not None else b""
+        if len(input_bytes) > 1024 * 1024:
+            raise ValueError("input must be UTF-8 text no larger than 1 MiB")
         executable = shutil.which("bwrap")
         if not executable:
             raise RuntimeError("Bubblewrap is required; refusing host execution")
@@ -59,11 +67,100 @@ class Sandbox:
                 if node.is_symlink() or not stat.S_ISCHR(info.st_mode) or os.major(info.st_rdev) != 226:
                     raise RuntimeError("Unexpected GPU render node")
                 command += ["--dev-bind", str(node), str(node)]
-        return subprocess.run(
-            [*command, "--", *argv], input=input, capture_output=True, text=True,
-            timeout=timeout, check=False, close_fds=True, pass_fds=(self._workspace_fd,),
-            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+        process = subprocess.Popen(
+            [*command, "--", *argv], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, close_fds=True, pass_fds=(self._workspace_fd,),
+            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, start_new_session=True,
+            bufsize=0,
         )
+        captured = {"stdout": bytearray(), "stderr": bytearray()}
+        truncated = {"stdout": False, "stderr": False}
+        limit = 1024 * 1024
+        selector = selectors.DefaultSelector()
+        streams = {process.stdout: "stdout", process.stderr: "stderr"}
+        for stream, name in streams.items():
+            os.set_blocking(stream.fileno(), False)
+            selector.register(stream, selectors.EVENT_READ, (name, None))
+        if input_bytes:
+            os.set_blocking(process.stdin.fileno(), False)
+            selector.register(process.stdin, selectors.EVENT_WRITE, ("stdin", input_bytes))
+        else:
+            process.stdin.close()
+
+        deadline = time.monotonic() + timeout
+        timed_out = False
+        try:
+            while selector.get_map() or process.poll() is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                ready = selector.select(min(remaining, 0.1)) if selector.get_map() else ()
+                if not ready:
+                    continue
+                for key, _ in ready:
+                    stream = key.fileobj
+                    name, payload = key.data
+                    if name == "stdin":
+                        try:
+                            written = os.write(stream.fileno(), payload)
+                            payload = payload[written:]
+                        except BlockingIOError:
+                            continue
+                        except BrokenPipeError:
+                            payload = b""
+                        if payload:
+                            selector.modify(stream, selectors.EVENT_WRITE, (name, payload))
+                        else:
+                            selector.unregister(stream)
+                            stream.close()
+                        continue
+                    try:
+                        chunk = os.read(stream.fileno(), 65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        selector.unregister(stream)
+                        stream.close()
+                        continue
+                    output = captured[name]
+                    keep = max(0, limit - len(output))
+                    output.extend(chunk[:keep])
+                    truncated[name] |= len(chunk) > keep
+            if timed_out:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                time.sleep(0.2)
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            returncode = process.wait()
+            if timed_out:
+                for key in list(selector.get_map().values()):
+                    selector.unregister(key.fileobj)
+                    key.fileobj.close()
+                raise subprocess.TimeoutExpired(
+                    [*command, "--", *argv], timeout,
+                    output=bytes(captured["stdout"]).decode("utf-8", "replace"),
+                    stderr=bytes(captured["stderr"]).decode("utf-8", "replace"),
+                )
+        finally:
+            selector.close()
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream and not stream.closed:
+                    stream.close()
+        result = subprocess.CompletedProcess(
+            [*command, "--", *argv], returncode,
+            bytes(captured["stdout"]).decode("utf-8", "replace"),
+            bytes(captured["stderr"]).decode("utf-8", "replace"),
+        )
+        result.stdout_truncated = truncated["stdout"]
+        result.stderr_truncated = truncated["stderr"]
+        result.output_truncated = any(truncated.values())
+        return result
 
     def close(self):
         if self._workspace_fd is not None:

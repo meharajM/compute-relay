@@ -7,6 +7,7 @@ import shutil
 import socket
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -84,6 +85,78 @@ else:
         box.close()
         with self.assertRaisesRegex(RuntimeError, "closed"):
             box.run(["true"])
+
+    def test_input_is_bounded_before_spawning(self):
+        with Sandbox() as box, patch("app.sandbox_runtime.subprocess.Popen") as popen:
+            with self.assertRaisesRegex(ValueError, "1 MiB"):
+                box.run(["true"], input="x" * (1024 * 1024 + 1))
+            with self.assertRaisesRegex(ValueError, "UTF-8 text"):
+                box.run(["true"], input=b"not text")
+            popen.assert_not_called()
+
+    def test_stdout_and_stderr_are_bounded_and_report_truncation(self):
+        output = 1024 * 1024 + 100
+        code = (
+            "import os; data=b'x'*" + str(output) + "; "
+            "os.write(1,data); os.write(2,data)"
+        )
+        with Sandbox() as box:
+            result = box.run(["python3", "-c", code])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(len(result.stdout.encode("utf-8")), 1024 * 1024)
+        self.assertEqual(len(result.stderr.encode("utf-8")), 1024 * 1024)
+        self.assertTrue(result.stdout_truncated)
+        self.assertTrue(result.stderr_truncated)
+        self.assertTrue(result.output_truncated)
+
+    def test_malformed_utf8_is_decoded_with_replacement(self):
+        with Sandbox() as box:
+            result = box.run(["python3", "-c", "import os; os.write(1,b'\\xff')"])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "\ufffd")
+        self.assertFalse(result.output_truncated)
+
+    def test_timeout_kills_bubblewrap_process_group_and_descendants(self):
+        original_popen = __import__("subprocess").Popen
+        launched = []
+
+        def capture_process(*args, **kwargs):
+            process = original_popen(*args, **kwargs)
+            launched.append(process)
+            return process
+
+        code = (
+            "import subprocess,time; "
+            "subprocess.Popen(['python3','-c',\"import pathlib,time; time.sleep(1.5); pathlib.Path('/workspace/late').write_text('late')\"]); "
+            "time.sleep(30)"
+        )
+        with Sandbox() as box:
+            workspace = box.workspace
+            with patch("app.sandbox_runtime.subprocess.Popen", side_effect=capture_process):
+                with self.assertRaises(__import__("subprocess").TimeoutExpired):
+                    box.run(["python3", "-c", code], timeout=1)
+            time.sleep(1.7)
+            self.assertFalse((workspace / "late").exists(), "timed-out descendant wrote into the workspace")
+        self.assertEqual(len(launched), 1)
+        self.assertIsNotNone(launched[0].returncode)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            group_alive = False
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    stat_fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+                    if int(stat_fields[2]) == launched[0].pid and stat_fields[0] != "Z":
+                        group_alive = True
+                        break
+                except (OSError, ValueError, IndexError):
+                    continue
+            if not group_alive:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("Bubblewrap task descendants remained alive after timeout")
 
 
 if __name__ == "__main__":
