@@ -24,22 +24,29 @@
 
 ## Real-app checks
 
-- Mac app built and installed through Finder from the no-terminal source. Host Start and Stop changed the dashboard state. A brief dashboard/config mismatch occurred during testing; clean persistence across restart remains unchecked. The updated `0.2.1` DMG is built, but the installed bundle version has not yet been rechecked.
-- Linux install attempt used a visible GNOME Terminal and the verified `0.2.0` DEB, but the command timed out after 20 minutes with no apt output. The desktop auto-locked while it waited. Read-only `dpkg-query` confirms no DEB is installed; the old `0.1.0` AppImage remains. The `0.2.1` DEB is ready but not installed. Wait for the user to unlock Linux before reopening a visible install prompt.
+- Mac `/Applications/Compute Relay.app` now visibly reports `0.2.1`. Host Stop and Start changed the dashboard state as expected. Worker Start in the packaged app showed `TypeError: fetch failed`; direct source reproduction before the fix raised `NameError: worker_ssh_port is not defined` in `_write_launch_agent`. The source now imports that helper and has a regression test for the configured SSH port; a fixed packaged Worker-start check is pending.
+- Linux `remote_status` and read-only remote commands work. After the user approved sudo, `dpkg-query` now reports `install ok installed 0.2.0`; the old `0.1.0` AppImage remains. The desktop is unlocked now, but no Linux app window is open. The `0.2.2` package is not built yet.
 - Linux `apt-get -s install` validates the `0.2.1` DEB (`check=True`, one new package, zero removals). Mint’s Package Installer opens the package, but its Install Package button remains gray/unresponsive while the installer process consumes CPU. Starting the installed MATE PolicyKit agent did not produce an authorization prompt.
-- A graphical PolicyKit `dpkg` install was opened as a fallback, but the Linux desktop locked before showing the prompt. No package was installed or old app removed. Existing Worker, user config, SSH keys, and workspaces remain untouched.
+- An earlier graphical PolicyKit `dpkg` install was opened as a fallback, but the Linux desktop locked before showing the prompt. The user later approved the `0.2.0` APT install; package state now reports installed. The Worker service is inactive, and the old AppImage still needs cleanup after the replacement is launched and verified.
+
+### Worker-start fix and next build
+
+- Added `from app.discovery import worker_ssh_port` to `app/lifecycle.py`. The focused `test_lifecycle.py` suite passes on macOS (2 tests); the new regression test checks that a configured port reaches the macOS SSH readiness check.
+- Bumped the desktop package to `0.2.2`. Mac DMG/ZIP and Linux DEB builds from the fixed commit are pending; Linux tests/build must run on the Compute Relay Worker.
+- The Mac app is restored to Host mode and running. The previous app bundle is preserved at `/tmp/Compute Relay-0.1.0.app-backup` until `0.2.2` launches successfully.
 
 ## Remaining acceptance work
 
 | Area | Status |
 |---|---|
-| Linux DEB build and unit suite | `0.2.1` built from synced source; 94 passed, 1 macOS-only skip |
-| Linux install and Start/Stop UI | `0.2.1` DEB validated; install and GUI check pending user unlock |
+| Linux DEB build and unit suite | `0.2.2` pending; Linux Worker is reachable for CLI work |
+| Linux install and Start/Stop UI | `0.2.0` package is installed; `0.2.2` install and GUI check pending |
 | Old Linux AppImage cleanup | Pending latest-app verification; preserve config, SSH keys, and workspaces |
 | Fresh-account pairing, retries, rollback, existing-key preservation | Unit checked; cross-machine check pending |
 | Host MCP startup/list and live paired Worker operation | Protocol checked locally; paired live operation pending |
 | Linux service setup, restart, stop, and reboot behavior | Not exercised on the physical desktop |
-| macOS LaunchAgent, SSH setup, pairing, both roles | Not exercised on the physical Mac |
+| macOS Host Start/Stop | Passed in packaged `0.2.1` app |
+| macOS Worker Start/Stop, SSH setup, pairing | `0.2.1` Worker Start exposed a local error; fixed package and Remote Login path pending |
 | Keyboard/screen-reader/reduced-motion acceptance | UI updated; manual acceptance pending |
 | Clean-machine install, upgrade, repair, uninstall | Linux install pending; macOS bundle smoke test only |
 | Signing and notarization | Unsigned macOS smoke build only |

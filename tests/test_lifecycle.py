@@ -12,6 +12,15 @@ import compute_relay_worker
 
 
 class WorkerLifecycleTests(unittest.TestCase):
+    def test_launch_agent_checks_configured_ssh_port_before_macos_setup(self):
+        with patch.dict(os.environ, {"COMPUTE_RELAY_SSH_PORT": "2222"}):
+            with patch.object(lifecycle, "ssh_server_ready", return_value=False) as ssh_ready:
+                with patch.object(lifecycle, "_mac_remote_login_setup", return_value=(False, "Enable Remote Login")) as setup:
+                    self.assertEqual(lifecycle._write_launch_agent(), (False, "Enable Remote Login"))
+
+        ssh_ready.assert_called_once_with(2222)
+        setup.assert_called_once_with()
+
     def test_worker_gate_tracks_service_identity_and_stop_marker(self):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {"HOME": temporary}):
             state_dir = Path(temporary) / ".local" / "share" / "compute-relay"

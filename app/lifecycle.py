@@ -14,6 +14,8 @@ import subprocess
 import sys
 import time
 
+from app.discovery import worker_ssh_port
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MAC_LABEL = "com.compute-relay.worker"
 MAC_AGENT = pathlib.Path.home() / "Library" / "LaunchAgents" / f"{MAC_LABEL}.plist"

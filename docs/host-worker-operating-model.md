@@ -46,6 +46,7 @@ In this work, a stale `codex/worker-connection` branch was not merged wholesale 
 - Keep the previous app until the replacement launches and shows its version. Preserve pairing config, SSH keys, and workspaces during upgrade or cleanup.
 - For graphical setup, surface authorization cancellation/failure and package progress in the app. Do not claim service setup or repair completed without checking service state.
 - The visible version in the app is for identifying the running build; it does not prove the app's source commit unless the build also records that commit.
+- A generic local `fetch failed` from Worker Start is not evidence of an SSH/network failure. Reproduce the local lifecycle call and inspect its exception before classifying the problem.
 
 ## Observed evidence from this work
 
@@ -53,12 +54,14 @@ In this work, a stale `codex/worker-connection` branch was not merged wholesale 
 - Linux DEB `compute-relay-desktop_0.2.0_amd64.deb` was built from that source commit. Its SHA-256 is `c4985999c9bc49b6d4554c7355fc1e3194dd97df41247613f9ee7076c03e9c6f`; APT metadata checks passed.
 - The updated app/MCP/skill source was fast-forwarded on both machines to `52d7ec31f53d6d4ca69fb4faf3766f9b9acd3d86`. Linux suite: 95 tests ran, 94 passed and 1 macOS-only test skipped. The `0.2.1` DEB passed CPython relocation, package metadata, and APT simulation; SHA-256 is `7ee9b39342b7cf6f11ee101596364a5200abf568886d26737229ce0e7fbbff33`. APT simulation predicts one new package, zero removals.
 - Mac arm64 `0.2.1` DMG and ZIP were built from the same app-source commit; `hdiutil verify` passed. DMG SHA-256 is `1133b3f53feee99c695a290c557028983e2d8ddbc40a384f1d6b84ac2f18219a`. The DMG is unsigned.
-- The `0.2.0` DEB has not been installed. The prior Mint Package Installer remained unresponsive and its authorization prompt did not appear.
+- Mint's Package Installer remained unresponsive. A later user-approved APT install completed; `dpkg-query` reports `install ok installed 0.2.0`. The visible terminal output has not been inspected, and the old AppImage remains.
 - The Linux Worker ran the Linux build and test suite; native Codex subagents handled the broader read-only product/workflow synthesis and code audit. No A2A model task was executed: the task list was empty, and the card request failed.
-- A visible GNOME Terminal install for `0.2.0` was started at the user's request, but the Linux desktop auto-locked while it was waiting. The remote command timed out after 20 minutes without apt output. `dpkg-query` confirms no DEB is installed; the old `0.1.0` AppImage remains. The newer `0.2.1` package is built and validated but not installed. **Install result: not completed.**
+- A visible GNOME Terminal install for `0.2.0` was started at the user's request; after the user approved sudo, `dpkg-query` reported it installed. The old `0.1.0` AppImage remains and should be removed only after the newer package launches correctly.
 - A2A task history returned “No tasks.” The A2A card request returned “Remote operation failed”; this does not prove there was no task history. Resource status and the clean Linux checkout were independently readable over SSH.
 - The previous Linux launcher still pointed at the `0.1.0` AppImage. This supports verifying installed version and launcher path before judging the new UI.
-- The Mac app's Host Start/Stop was previously exercised. Clean persistence after restart and full Linux Start/Stop/service behavior remain unverified.
+- On macOS, the installed `0.2.1` app visibly reported its version; Host Stop and Start both changed the UI state as expected. Worker Start showed `TypeError: fetch failed`. A direct source reproduction raised `NameError: worker_ssh_port is not defined` in `_write_launch_agent`; source now imports the helper and a regression test verifies the configured SSH port reaches the readiness check. The fixed packaged Worker path still needs a new-build GUI check.
+- Linux `remote_status` and read-only remote commands worked while the desktop was locked. The user reported approving sudo for `0.2.0`; `dpkg-query` later reported `install ok installed 0.2.0`. The desktop is now unlocked, but the old `0.1.0` AppImage remains and no Linux app window has been verified.
+- Clean persistence after restart and complete Linux Start/Stop/service behavior remain unverified.
 - Mint's installer failure may belong to the desktop package-manager/authorization flow rather than the DEB. APT validation alone cannot establish which; the visible terminal install will provide the next evidence.
 - A visible terminal does not make installation unattended-safe if the desktop locks before the user enters authorization. Keep the prompt user-controlled, but pause/notify on lock and retry only after the desktop is available.
 
@@ -73,7 +76,7 @@ In this work, a stale `codex/worker-connection` branch was not merged wholesale 
 ## Acceptance checklist
 
 - [ ] Fresh install and upgrade on macOS and Linux; installed version and launched path are visible.
-- [ ] Start/Stop Host and Worker on each OS; state matches actual scanner/service health after close, reopen, and reboot.
+- [ ] Start/Stop Host and Worker on each OS; macOS Host Start/Stop passed on `0.2.1`, but macOS Worker Start needs confirmation with the fixed package. State must match actual scanner/service health after close, reopen, and reboot.
 - [ ] Pair over LAN and existing VPN; verify fingerprint approval, retry, rollback, and preservation of unrelated SSH keys/settings.
 - [ ] Confirm Worker service restart after an app update and safely stop active Relay jobs.
 - [ ] Verify repair/uninstall preserves user data and removes only Relay-owned service/key material.
