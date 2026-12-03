@@ -12,12 +12,22 @@ import sys
 import tempfile
 import unittest
 import uuid
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 from app import worker_credentials as credentials
 from app import worker_protocol
-from packaging.linux import worker_helper
+
+WORKER_HELPER_PATH = (
+    pathlib.Path(__file__).resolve().parents[1] / "packaging" / "linux" / "worker_helper.py"
+)
+worker_helper = ModuleType("compute_relay_test_worker_helper")
+worker_helper.__file__ = str(WORKER_HELPER_PATH)
+worker_helper.__package__ = ""
+exec(
+    compile(WORKER_HELPER_PATH.read_bytes(), str(WORKER_HELPER_PATH), "exec"),
+    worker_helper.__dict__,
+)
 
 
 def public_key(seed: bytes = b"k" * 32) -> str:
@@ -371,10 +381,14 @@ class WorkerCredentialTests(unittest.TestCase):
             with self.subTest(unsafe=unsafe), tempfile.TemporaryDirectory() as root:
                 app = pathlib.Path(root) / "app"
                 app.mkdir()
+                app.chmod(0o755)
                 for name in ("relay_app.py", "worker_protocol.py", "worker_credentials.py"):
-                    (app / name).write_text("# trusted test file\n", encoding="utf-8")
+                    resource = app / name
+                    resource.write_text("# trusted test file\n", encoding="utf-8")
+                    resource.chmod(0o644)
                 target = pathlib.Path(root) / "target.py"
                 target.write_text("# target\n", encoding="utf-8")
+                target.chmod(0o644)
                 if unsafe == "module":
                     (app / "worker_credentials.py").unlink()
                     (app / "worker_credentials.py").symlink_to(target)
@@ -395,11 +409,15 @@ class WorkerCredentialTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             app = pathlib.Path(root) / "app"
             app.mkdir()
+            app.chmod(0o755)
             for name in ("relay_app.py", "worker_protocol.py"):
-                (app / name).write_text("# test\n", encoding="utf-8")
+                resource = app / name
+                resource.write_text("# test\n", encoding="utf-8")
+                resource.chmod(0o644)
             (app / "worker_credentials.py").write_text(
                 "class CredentialStore:\n    def __init__(self, **kwargs):\n        self.origin = 'trusted'\n", encoding="utf-8",
             )
+            (app / "worker_credentials.py").chmod(0o644)
             conflict = pathlib.Path(root) / "conflict"
             conflict_app = conflict / "app"
             conflict_app.mkdir(parents=True)

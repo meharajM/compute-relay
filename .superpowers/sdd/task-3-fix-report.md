@@ -23,8 +23,8 @@
 
 ## Verification
 
-- `python3 -B -m unittest tests.test_worker_credentials tests.test_worker_protocol tests.test_linux_worker_helper` — 40 tests passed.
-- `python3 -B -m unittest discover -s tests` — 177 tests passed, 18 skipped.
+- `umask 0002; python3 -B -m unittest tests.test_worker_credentials tests.test_worker_protocol tests.test_linux_worker_helper` — 40 tests passed.
+- `umask 0002; python3 -B -m unittest discover -s tests` — 177 tests passed, 18 skipped.
 - `git diff --check` — passed.
 
 All tests used temporary directories and mocks. No OS user/group, `/etc`, SSH configuration, installed package, or physical Worker state was changed.

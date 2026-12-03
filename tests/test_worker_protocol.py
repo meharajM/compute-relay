@@ -154,8 +154,11 @@ class WorkerProtocolTests(unittest.TestCase):
             install = pathlib.Path(root) / "install"
             app = install / "app"
             app.mkdir(parents=True)
+            install.chmod(0o755)
+            app.chmod(0o755)
             dispatcher = app / "worker_protocol.py"
             dispatcher.write_text("# forced dispatcher\n", encoding="utf-8")
+            dispatcher.chmod(0o644)
             source = app / "worker_credentials.py"
             trusted_source = (
                 "class CredentialStore:\n"
@@ -168,6 +171,7 @@ class WorkerProtocolTests(unittest.TestCase):
             poison_source = poison_source.ljust(source_size)
             trusted_source = trusted_source.ljust(source_size)
             source.write_text(poison_source, encoding="utf-8")
+            source.chmod(0o644)
             timestamp = int(source.stat().st_mtime)
             py_compile.compile(str(source), doraise=True,
                                invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
