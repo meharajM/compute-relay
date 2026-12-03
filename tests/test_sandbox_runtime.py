@@ -77,10 +77,10 @@ else:
             self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_missing_sandbox_never_executes_on_host(self):
-        with Sandbox() as box, patch("app.sandbox_runtime.shutil.which", return_value=None), patch("app.sandbox_runtime.subprocess.run") as run:
+        with Sandbox() as box, patch("app.sandbox_runtime.shutil.which", return_value=None), patch("app.sandbox_runtime.subprocess.Popen") as popen:
             with self.assertRaisesRegex(RuntimeError, "refusing host execution"):
                 box.run(["true"])
-            run.assert_not_called()
+            popen.assert_not_called()
 
     def test_closed_sandbox_cannot_run(self):
         box = Sandbox()
