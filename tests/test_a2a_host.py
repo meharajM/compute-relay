@@ -158,6 +158,14 @@ class A2AHostTests(unittest.TestCase):
         self.assertTrue(result["isError"])
         self.assertIn("Task not found", result["content"][0]["text"])
 
+    def test_mcp_empty_error_has_worker_recovery_hint(self):
+        config = compute_handoff.default_config()
+        with patch.object(compute_handoff, "request_worker", return_value={"ok": False, "error": ""}):
+            result = compute_handoff.mcp_tool_call("remote_a2a_card", {}, config)
+        self.assertTrue(result["isError"])
+        self.assertIn("Worker is running", result["content"][0]["text"])
+        self.assertIn("SSH is reachable", result["content"][0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

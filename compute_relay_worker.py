@@ -1730,7 +1730,7 @@ def a2a_card(request):
         ]
     except (OSError, RuntimeError):
         gpus = []
-    url = request.get("url") or "http://" + os.uname().nodename + ":8767/"
+    url = request.get("url") or "http://127.0.0.1:8767/"
     return {
         "name": "Compute Relay Worker",
         "description": "Runs coding tasks with a local Ollama model inside a fresh Git worktree on this Linux worker.",
@@ -1767,7 +1767,7 @@ def main():
     if op == "cancel":
         result = cancel_job(request.get("job_token"))
     elif not worker_service_active():
-        result = {"ok": False, "error": "Compute Relay Worker is stopped or unavailable. Start Worker from the installed app."}
+        result = {"ok": False, "error": "Compute Relay Worker service is stopped or not ready. Start Worker from the installed app."}
     elif op == "gpu_status":
         result = gpu_status()
     elif op == "a2a_token":

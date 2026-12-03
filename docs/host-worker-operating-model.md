@@ -1,0 +1,78 @@
+# Compute Relay host and worker operating model
+
+**Purpose:** keep product behavior and project-workflow decisions consistent across the app, host MCP server, worker, and Compute Handoff skill.
+
+## User-approved product decisions
+
+- First release supports macOS and Linux. Either machine can run as Host or Worker.
+- The app owns normal setup: package prerequisites, SSH integration, pairing, and role Start/Stop. Users should not need terminal commands for normal setup.
+- Linux system changes use the desktop's graphical authorization prompt. Worker runs as a background service after setup.
+- Use system OpenSSH. Preserve existing SSH settings and keys; manage only Relay-owned keys. LAN or existing VPN is in scope.
+- Guide the first run, then show a compact dashboard. Support keyboard and screen-reader access, WCAG AA contrast, and reduced motion.
+- A terminal install command is only a user-selected recovery path for a blocked installer. It does not change the no-terminal product requirement.
+
+## Role and request flow
+
+| Role | What the app reports | What it does |
+|---|---|---|
+| Host | Running/Scanning, or Stopped | Discovers Workers on the LAN, supports a manually entered LAN/VPN address, verifies SSH and the host fingerprint, and sends MCP requests over SSH stdio. |
+| Worker | Available only after the managed service is ready; otherwise Stopped | Runs a per-user background service, advertises its LAN presence, checks resource limits, and accepts SSH-backed requests. |
+
+Role selection is configuration; availability is observed runtime state. A successful `remote_status` means the Worker answered over SSH at that time. SSH transport errors mean the host could not reach it; an explicit worker-not-ready response means SSH reached the machine but its Worker service is stopped or not ready. A failed A2A request must not be reported as an empty task list.
+
+Start/Stop belong in the app. Start prepares required SSH/runtime state and waits for the background service to report ready. Stop blocks new work, cancels Relay-owned jobs, stops the Relay service, and removes only Relay-managed authorization keys. It must leave unrelated SSH configuration, keys, Remote Login, and user data alone.
+
+## Pairing, security, and tunnels
+
+- Discovering an address never grants trust. Pairing requires review of the SSH host fingerprint and explicit approval.
+- Use existing system OpenSSH. Preserve the machine's existing keys and SSH configuration; write/remove only Relay's managed key material.
+- The normal `remote_a2a_*` workflow runs through SSH stdio. The optional A2A HTTP server binds to `127.0.0.1:8767`; `http://<worker>:8767/a2a` is not a LAN service.
+- No A2A tunnel is required for current MCP work. If an external HTTP client becomes a first-release requirement, add an app-managed localhost tunnel with a restricted key and lifecycle/status checks. Do not expose the token-authenticated endpoint directly to the LAN.
+
+## Source, build, and machine sync
+
+1. Before Linux project work, check worker availability and capture checkout path, branch, full commit ID, and dirty state on both machines.
+2. A clean checkout can still be stale. `remote_project_setup` clones or verifies an existing checkout; it does not fetch or sync it.
+3. Carry changes through an explicit commit. When sync is authorized, push from the intended source and update Linux with a fast-forward to the intended commit. Stop on dirty or divergent state; never reset or assume uncommitted files were copied.
+4. Run Linux builds and tests on the Linux Worker when available. Build macOS artifacts on macOS. Record source commit, package version, artifact path, and checksum.
+5. For delegated work, use a fresh worktree at the intended committed base. Treat a worker-model result as a proposed diff until reviewed and verified; record the selected executor and outcome.
+
+In this work, a stale `codex/worker-connection` branch was not merged wholesale because it removed the current desktop IPC/sandbox controls and Linux helper, and reintroduced terminal-only setup. Review branch diffs against current security and product requirements before merging, even when branch names sound relevant.
+
+## Install, repair, and app identity
+
+- Package metadata/dependency validation, successful OS installation, and successful app launch are three separate checks.
+- Verify the installed package version and actual launched path before diagnosing missing controls. A built DEB does not prove it was installed, and an old AppImage can remain the active launcher.
+- Keep the previous app until the replacement launches and shows its version. Preserve pairing config, SSH keys, and workspaces during upgrade or cleanup.
+- For graphical setup, surface authorization cancellation/failure and package progress in the app. Do not claim service setup or repair completed without checking service state.
+- The visible version in the app is for identifying the running build; it does not prove the app's source commit unless the build also records that commit.
+
+## Observed evidence from this work
+
+- Mac and Linux source checkouts were clean on `main` at `883a9a54b38213cdb9261de314e9b113e2f13c4a` when this review began. The Linux checkout has no additional source commits.
+- Linux DEB `compute-relay-desktop_0.2.0_amd64.deb` was built from that source commit. Its SHA-256 is `c4985999c9bc49b6d4554c7355fc1e3194dd97df41247613f9ee7076c03e9c6f`; APT metadata checks passed.
+- Linux tests previously passed 90/91 with one macOS-only skip. The DEB has not yet been confirmed installed; the prior Mint Package Installer remained unresponsive and its authorization prompt did not appear.
+- The Linux Worker ran the Linux build and test suite; native Codex subagents handled the broader read-only product/workflow synthesis and code audit. No A2A model task was executed: the task list was empty, and the card request failed.
+- A new visible GNOME Terminal install using that exact DEB was started at the user's request. The user is entering sudo authorization directly. **Install result: pending.**
+- A2A task history returned “No tasks.” The A2A card request returned “Remote operation failed”; this does not prove there was no task history. Resource status and the clean Linux checkout were independently readable over SSH.
+- The previous Linux launcher still pointed at the `0.1.0` AppImage. This supports verifying installed version and launcher path before judging the new UI.
+- The Mac app's Host Start/Stop was previously exercised. Clean persistence after restart and full Linux Start/Stop/service behavior remain unverified.
+- Mint's installer failure may belong to the desktop package-manager/authorization flow rather than the DEB. APT validation alone cannot establish which; the visible terminal install will provide the next evidence.
+
+## Acceptance checklist
+
+- [ ] Fresh install and upgrade on macOS and Linux; installed version and launched path are visible.
+- [ ] Start/Stop Host and Worker on each OS; state matches actual scanner/service health after close, reopen, and reboot.
+- [ ] Pair over LAN and existing VPN; verify fingerprint approval, retry, rollback, and preservation of unrelated SSH keys/settings.
+- [ ] Confirm Worker service restart after an app update and safely stop active Relay jobs.
+- [ ] Verify repair/uninstall preserves user data and removes only Relay-owned service/key material.
+- [ ] Complete keyboard, screen-reader, contrast, and reduced-motion acceptance.
+- [ ] Keep both source checkouts on the intended commit and build Linux artifacts on the Linux Worker when available.
+
+## Source areas
+
+- App lifecycle and pairing: `app/lifecycle.py`, `app/pairing.py`, `app/relay_app.py`
+- Linux service helper: `packaging/linux/worker_helper.py`
+- Host MCP and SSH bridge: `compute_handoff.py`
+- Linux worker and optional loopback A2A service: `compute_relay_worker.py`
+- Remote operations and delegation rules: `skills/compute-handoff/SKILL.md`

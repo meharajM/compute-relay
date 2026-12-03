@@ -225,7 +225,14 @@ class ComputeRelayTests(unittest.TestCase):
             worker.main()
         result = json.loads(output.getvalue())
         self.assertFalse(result["ok"])
-        self.assertIn("Worker is stopped", result["error"])
+        self.assertIn("Worker service is stopped", result["error"])
+        self.assertNotIn("SSH reached this computer", result["error"])
+
+    def test_a2a_card_reports_loopback_endpoint_by_default(self):
+        with patch.object(worker, "memory_info", return_value={"MemTotal": 1024 * 1024}), \
+                patch.object(worker, "gpu_status", return_value={"devices": []}):
+            card = worker.a2a_card({})
+        self.assertEqual(card["supportedInterfaces"][0]["url"], "http://127.0.0.1:8767/")
 
     def test_project_clone_reuse_and_dirty_checkout_protection(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"HOME": directory}), patch.object(worker, "live_resource_reasons", return_value=[]):

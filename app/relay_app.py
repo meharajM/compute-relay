@@ -563,7 +563,8 @@ async function refresh() {
     document.getElementById('roleIssue').textContent = error.message;
     return;
   }
-  document.getElementById('meta').textContent = `${s.hostname} • ${s.os} • IP ${s.ip}`;
+  const appVersion = s.app_version ? ` • v${s.app_version}` : '';
+  document.getElementById('meta').textContent = `${s.hostname} • ${s.os}${appVersion} • IP ${s.ip}`;
   document.getElementById('btnHost').setAttribute('aria-pressed', s.mode === 'host' ? 'true' : 'false');
   document.getElementById('btnWorker').setAttribute('aria-pressed', s.mode === 'worker' ? 'true' : 'false');
   const roleName = s.mode === 'host' ? 'Host' : 'Worker';
@@ -840,6 +841,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "mode": STATE["mode"],
                 "role_running": role_running,
                 "role_issue": STATE["issue"],
+                "app_version": os.environ.get("COMPUTE_RELAY_APP_VERSION", ""),
                 "hostname": socket.gethostname(),
                 "os": f"{platform.system()} {platform.release()}",
                 "ip": get_local_ip(),

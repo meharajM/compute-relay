@@ -95,7 +95,7 @@ function getPythonBin() {
   const executable = process.platform === "win32" ? "python.exe" : "python3";
   const bundled = path.join(getRelayRoot(), "runtime", "bin", executable);
   if (!fs.existsSync(bundled)) {
-    throw new Error("The installed Python runtime is missing. Choose Repair to restore the app runtime.");
+    throw new Error("The installed Python runtime is missing. Reinstall Compute Relay to restore the app runtime.");
   }
   return bundled;
 }
@@ -109,7 +109,11 @@ function startBackend() {
     backendToken = token;
     const child = spawn(getPythonBin(), [script, "--port", "0", "--no-browser"], {
       cwd: relayRoot,
-      env: { ...process.env, COMPUTE_RELAY_SESSION_TOKEN: token },
+      env: {
+        ...process.env,
+        COMPUTE_RELAY_SESSION_TOKEN: token,
+        COMPUTE_RELAY_APP_VERSION: app.getVersion(),
+      },
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });

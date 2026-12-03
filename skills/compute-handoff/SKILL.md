@@ -9,11 +9,11 @@ The Codex app and tool bridge run on the Mac. Model inference runs wherever the 
 
 ## Default workflow
 
-1. Use `remote_status` before substantial work. Check available RAM, CPU load, disk, battery, and top processes. If setup or SSH fails, run `compute-handoff doctor` on the Mac and, when possible, `./doctor.py worker` on Linux; compare host fingerprints before trusting a new key.
+1. Use `remote_status` before substantial work. It checks the active Worker's SSH-backed health and reports RAM, CPU load, disk, battery, and top processes. A successful result confirms the Worker answered at that moment; a failed A2A request is not an empty task list. If setup or SSH fails, run `compute-handoff doctor` on the Mac and, when possible, `./doctor.py worker` on Linux; compare host fingerprints before trusting a new key.
 2. When suitable and delegation is allowed, give an independent task to a native Codex subagent. Tell it to use the Compute Relay Linux tools for all project work, identify the Linux path and expected base commit, and report its changes and checks. The subagent is coordinated by Codex on the Mac; do not start another Codex or model process on Linux.
-3. If the project is not on Linux and the user provides a Git URL, call `remote_project_setup` to clone or verify it. For a private repository, rely on Linux credentials. Before delegated edits, call `remote_worktree_create` for a separate Linux Git worktree; pass the full intended base commit when known. If the source is dirty, its uncommitted changes are not copied. Never claim the Linux checkout matches Mac uncommitted work.
+3. If the project is not on Linux and the user provides a Git URL, call `remote_project_setup` to clone or verify it. This tool does not fetch or sync an existing checkout. For a private repository, rely on Linux credentials. Before delegated edits, call `remote_worktree_create` for a separate Linux Git worktree; pass the full intended base commit when known. If the source is dirty, its uncommitted changes are not copied. Never claim the Linux checkout matches Mac uncommitted work.
 4. Unless the user explicitly requests another machine, use `remote_list_directory`, `remote_read_file`, `remote_write_file`, and `remote_exec` for project work. Read project instructions and run builds and tests on Linux. Do not use the Mac shell or filesystem tools to inspect, edit, build, or test the project.
-5. Return the worktree path, base commit, a change summary including untracked files, test results, and any unfinished work. Do not merge, discard, or transfer uncommitted work without the user's authorization.
+5. For sync and build work, report both checkout paths, branches, full commit IDs, and dirty states. A clean checkout may still be stale. Sync only the requested commit or branch using fast-forward semantics; stop on dirty or divergent state instead of resetting or guessing. Build from a recorded commit and verify the installed package version and launched app path before diagnosing missing UI. Return the worktree path, base commit, changes including untracked files, test results, and unfinished work. Do not merge, discard, or transfer uncommitted work without the user's authorization.
 
 ## Android Termux worker
 
@@ -21,7 +21,9 @@ Termux workers are explicitly started by the device owner and can go offline whe
 
 ## A2A task handoff
 
-The worker accepts A2A tasks at `http://<worker>:8767/a2a` (shared token header `X-Compute-Relay-Token`). The host agent decides who runs each task and records the outcome locally. Use the `a2a` commands or the `remote_a2a_*` MCP tools; never run a worker model task you have not checked against the agent card and policy.
+The current `remote_a2a_*` flow uses SSH stdio. The optional worker HTTP endpoint binds to `127.0.0.1:8767`; `http://<worker>:8767/a2a` is not a reachable LAN endpoint. No tunnel is required for the current workflow. If an external HTTP client becomes a first-release requirement, add a managed localhost SSH tunnel with a restricted key and lifecycle checks; do not expose the token-authenticated endpoint directly to the LAN.
+
+The host agent decides who runs each A2A task and records the outcome locally. Use the `a2a` commands or the `remote_a2a_*` MCP tools; never run a worker model task you have not checked against the agent card and policy.
 
 ### Policy
 
@@ -65,6 +67,7 @@ Decisions and observed outcomes append to `~/.config/compute-handoff/delegations
 - `remote_desktop` lists Linux applications, inspects accessibility trees, performs verified actions, reads or changes non-password text, and returns screenshots. Use it only for the requested task; screenshots may contain private windows. Password entry is for the user. X11 and accessible applications are required; Wayland and generic mouse or keyboard input are not supported by this bridge.
 - When the Linux Firefox MCP server is available, use it for browser tasks. It runs on Linux in a dedicated persistent profile. Ask the user to sign in on the Dell when needed; never inspect unrelated sites or existing profiles.
 - `remote_project_setup` clones a missing Git checkout under the configured workspace, or verifies the existing origin, branch, and clean state. It leaves mismatched or dirty checkouts untouched.
+- A successful `remote_project_setup` does not mean an existing checkout is current. Compare branch and full commit IDs on both machines; pull only the intended commit with fast-forward semantics, and stop if either checkout has uncommitted work or diverged.
 - `remote_worktree_create` creates a separate detached worktree at a committed revision. The checkout's uncommitted and untracked files are not copied. Use `git status --short` and `git diff --stat HEAD` in that worktree when reporting changes.
 - `remote_local_agent` hands one task to an Ollama model running on Linux. It creates its own worktree and edits only there; it cannot commit, push, open a PR, or use sudo. Use it only when the user asks the worker to act with its own model. List installed models with `compute-handoff models`; the default is `qwen2.5-coder:3b`. Treat its result as a proposed diff: report the worktree path, changed files, diff, and which tests it ran, and never describe the work as merged.
 - Remote jobs are gated by configured RAM, disk, CPU-load, and battery limits. RAM and disk are checked about every two seconds while a job runs; Compute Relay jobs are serialized. Accepted commands receive `nice +10` and Linux `ionice` idle priority when available.
@@ -73,6 +76,12 @@ Decisions and observed outcomes append to `~/.config/compute-handoff/delegations
 - If MCP progress is available, use streamed output to report long-running work and surface errors early.
 - Text file reads are limited to 1 MiB; writes are limited to 2 MiB. Use remote shell tools for larger or binary-safe work.
 - The Linux laptop supplies its own PATH, environment, credentials, and installed packages. No Mac files, secrets, or environment variables are copied automatically.
+
+## Install and app identity
+
+- Normal end-user setup stays inside Compute Relay and uses graphical OS authorization for Linux system changes. A user-requested terminal install is a one-time recovery path, not the product setup flow.
+- Treat package metadata validation, package installation, and successful app launch as separate checks. Confirm the installed package version and actual launcher path before concluding that a UI control is missing. Keep the previous app until the new build launches and its version is visible; preserve config, SSH keys, and workspaces.
+- Never claim an install, service start, restart, or old-app removal succeeded without checking resulting system state. Do not read or enter the user's password.
 
 ## Guardrails
 

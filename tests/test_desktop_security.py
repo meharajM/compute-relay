@@ -55,11 +55,13 @@ class DesktopBackendSecurityTests(unittest.TestCase):
         self.assertEqual(status, 403)
 
     def test_api_accepts_the_private_session_token(self):
-        status, _, body = self.request("/api/state", {"X-Compute-Relay-Token": self.token})
+        with patch.dict("os.environ", {"COMPUTE_RELAY_APP_VERSION": "0.2.0"}):
+            status, _, body = self.request("/api/state", {"X-Compute-Relay-Token": self.token})
         self.assertEqual(status, 200)
         state = json.loads(body)
         self.assertIn(state["mode"], ("host", "worker"))
         self.assertIn("role_running", state)
+        self.assertEqual(state["app_version"], "0.2.0")
 
     def test_pair_api_requires_session_token_and_forwards_confirmation(self):
         payload = {

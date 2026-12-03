@@ -271,7 +271,10 @@ MCP_INSTRUCTIONS = (
     "run remote_status before substantial work and use remote_project_setup when a Git repository must "
     "be cloned. For delegated project edits, create a separate remote_worktree_create worktree at the "
     "intended commit, then use remote_list_directory, remote_read_file, remote_write_file, and remote_exec "
-    "there. Report the Linux path, base commit, changes, tests and remaining work. Never assume uncommitted "
+    "there. Report the Linux path, branch, full base commit, dirty state, changes, tests and remaining work. "
+    "remote_project_setup only clones or verifies; it does not fetch. A clean checkout can still be behind its "
+    "remote: compare full commit IDs before claiming the Mac and Linux "
+    "copies are synchronized. Never assume uncommitted "
     "Mac changes were copied. Use remote_desktop for accessible Linux GUI controls and the separate "
     "Linux browser MCP for web interaction when available. The user enters passwords directly; do not "
     "inspect unrelated apps or signed-in pages. If worker tools are unavailable, report that instead of doing project work "
@@ -283,6 +286,7 @@ MCP_INSTRUCTIONS = (
     "destructive or privileged actions unless the user already authorized them. "
     "A worker identified as Android (Termux) is user-started and may disconnect when Android stops its session; "
     "use it for compatible command-line tasks only, not Linux desktop or browser control. "
+    "The remote_a2a_* tools use SSH stdio; the optional worker HTTP endpoint is loopback-only and is not a LAN service. "
     "For A2A task handoff, read remote_a2a_card, list tasks with remote_a2a_tasks, and decide with "
     "remote_a2a_decide; only remote_a2a_run a task that meets the delegation policy in the skill."
 )
@@ -313,7 +317,7 @@ def format_local_agent(result: dict[str, Any]) -> str:
 MCP_TOOLS = [
     {
         "name": "remote_status",
-        "description": "Inspect the Linux worker's RAM, CPU load, disk space, battery, and largest processes.",
+        "description": "Check the active Linux Worker's SSH-backed status and inspect RAM, CPU load, disk space, battery, and largest processes. A successful response confirms the Worker was running for this request.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     },
@@ -354,7 +358,7 @@ MCP_TOOLS = [
     },
     {
         "name": "remote_project_setup",
-        "description": "Clone a Git repository into the configured Linux workspace if missing, or verify the existing checkout. Existing checkouts with a mismatched origin, branch, or local changes are left untouched. Uses Git credentials configured on Linux.",
+        "description": "Clone a Git repository into the configured Linux workspace if missing, or verify the existing checkout. Existing checkouts with a mismatched origin, branch, or local changes are left untouched. Does not fetch or sync an existing checkout; a clean checkout may be behind its remote. Uses Git credentials configured on Linux.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -440,13 +444,13 @@ MCP_TOOLS = [
     },
     {
         "name": "remote_a2a_card",
-        "description": "Read the Linux worker's A2A agent card: hostname, CPU, RAM, workspace, installed models with size and speed, GPUs, and limits. Check this before deciding who should run a task.",
+        "description": "Read the active Linux Worker's A2A card: hostname, CPU, RAM, workspace, installed models, GPUs, and limits. This uses SSH stdio; the optional HTTP endpoint is loopback-only. Check this before deciding who should run a task.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     },
     {
         "name": "remote_a2a_tasks",
-        "description": "List A2A tasks waiting for or handled by the worker, newest first, with a compact table. Filter by state or assigned executor.",
+        "description": "List A2A tasks waiting for or handled by the active Linux Worker, newest first. This uses SSH stdio. An unavailable Worker returns an error; it does not mean the task history is empty.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -599,7 +603,9 @@ def mcp_tool_call(
     except SystemExit as error:
         return {"content": [{"type": "text", "text": str(error)}], "isError": True}
     if not result.get("ok"):
-        detail = result.get("error", "Remote operation failed")
+        detail = result.get("error")
+        if not isinstance(detail, str) or not detail.strip():
+            detail = "Remote operation failed without a diagnostic. Check that the Worker is running and SSH is reachable."
         snapshot = result.get("status") or result.get("status_before")
         if snapshot:
             detail += "\n" + format_status(snapshot)
