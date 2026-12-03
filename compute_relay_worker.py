@@ -8,9 +8,11 @@ import json
 import os
 import pathlib
 import re
+import secrets
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -63,6 +65,22 @@ STDERR_WRITE_LOCK = threading.Lock()
 
 
 def memory_info():
+    if sys.platform == "darwin":
+        total = int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"], text=True, timeout=3).strip())
+        stats = subprocess.check_output(["/usr/bin/vm_stat"], text=True, timeout=3)
+        page_match = re.search(r"page size of (\d+) bytes", stats)
+        if not page_match:
+            raise RuntimeError("macOS did not report its virtual memory page size")
+        page_size = int(page_match.group(1))
+        pages = {}
+        for line in stats.splitlines():
+            name, separator, value = line.partition(":")
+            if separator:
+                match = re.search(r"\d+", value)
+                if match:
+                    pages[name.strip()] = int(match.group())
+        available_pages = sum(pages.get(name, 0) for name in ("Pages free", "Pages inactive", "Pages speculative"))
+        return {"MemTotal": total, "MemAvailable": available_pages * page_size}
     values = {}
     with open("/proc/meminfo", encoding="utf-8") as stream:
         for line in stream:
@@ -71,6 +89,23 @@ def memory_info():
             if parts and parts[0].isdigit():
                 values[key] = int(parts[0]) * 1024
     return values
+
+
+def is_termux():
+    prefix = os.environ.get("PREFIX", "")
+    return bool(
+        os.environ.get("TERMUX_VERSION")
+        or (prefix and pathlib.Path(prefix, "etc/ssh/sshd_config").is_file())
+        or pathlib.Path("/data/data/com.termux/files/usr/etc/ssh/sshd_config").is_file()
+    )
+
+
+def parse_termux_battery(data):
+    percent = data.get("percentage") if isinstance(data, dict) else None
+    state = data.get("status") if isinstance(data, dict) else None
+    if isinstance(percent, int) and not isinstance(percent, bool) and 0 <= percent <= 100 and isinstance(state, str):
+        return {"percent": percent, "state": state}
+    return None
 
 
 def battery_info():
@@ -84,6 +119,12 @@ def battery_info():
             return {"percent": capacity, "state": state}
         except (OSError, ValueError):
             continue
+    if is_termux() and shutil.which("termux-battery-status"):
+        try:
+            data = json.loads(subprocess.check_output(["termux-battery-status"], text=True, timeout=3))
+            return parse_termux_battery(data)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
     return None
 
 
@@ -99,23 +140,18 @@ def sample(workspace):
     disk = shutil.disk_usage(disk_path)
     processes = []
     try:
-        result = subprocess.run(
-            ["ps", "-eo", "pid,comm,rss,%cpu", "--sort=-rss", "--no-headers"],
-            capture_output=True, text=True, timeout=3, check=False,
-        )
+        command = ["ps", "-axo", "pid=,rss=,%cpu=,comm="] if sys.platform == "darwin" else ["ps", "-eo", "pid,comm,rss,%cpu", "--sort=-rss", "--no-headers"]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=3, check=False)
         for line in result.stdout.splitlines()[:5]:
             parts = line.split(None, 3)
             if len(parts) == 4:
-                processes.append({
-                    "pid": int(parts[0]),
-                    "name": parts[1],
-                    "rss_mib": round(int(parts[2]) / 1024, 1),
-                    "cpu_percent": float(parts[3]),
-                })
+                pid, rss, cpu, name = (parts[0], parts[1], parts[2], parts[3]) if sys.platform == "darwin" else (parts[0], parts[2], parts[3], parts[1])
+                processes.append({"pid": int(pid), "name": name, "rss_mib": round(int(rss) / 1024, 1), "cpu_percent": float(cpu)})
     except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
     return {
         "hostname": os.uname().nodename,
+        "platform": "Android (Termux)" if is_termux() else os.uname().sysname,
         "cpu_count": cpu_count,
         "load": [round(value, 2) for value in (load1, load5, load15)] if load1 is not None else None,
         "memory_total_mib": round(mem.get("MemTotal", 0) / 1048576),
@@ -144,6 +180,8 @@ def resource_reasons(snapshot, limits):
     if snapshot["load"] and snapshot["load"][0] / max(snapshot["cpu_count"], 1) > limits["max_load_per_cpu"]:
         reasons.append("CPU load is above the configured limit")
     battery = snapshot["battery"]
+    if is_termux() and battery is None and limits["min_battery_percent"] > 0:
+        reasons.append("battery state unavailable; install and grant Termux:API")
     if battery and battery["state"].lower() not in ("charging", "full") and battery["percent"] < limits["min_battery_percent"]:
         reasons.append("battery is below the configured minimum")
     return reasons
@@ -192,12 +230,72 @@ def job_paths(token):
 
 
 def process_start_ticks(pid):
+    if sys.platform == "darwin":
+        try:
+            result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True, timeout=2, check=False)
+            return result.stdout.strip() or None
+        except (OSError, subprocess.SubprocessError):
+            return None
     try:
         value = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
         fields = value[value.rfind(")") + 2:].split()
         return int(fields[19])  # stat field 22, after fields 1 and 2
     except (OSError, ValueError, IndexError):
         return None
+
+
+def worker_stopping():
+    home = pathlib.Path.home()
+    current = home
+    for part in (".local", "share", "compute-relay"):
+        current = current / part
+        if current.is_symlink():
+            return True
+        if not current.exists():
+            return False
+        try:
+            info = current.stat()
+        except OSError:
+            return True
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            return True
+    marker = current / "worker-stopping"
+    return marker.is_symlink() or marker.exists()
+
+
+def worker_service_active():
+    base = pathlib.Path.home() / ".local" / "share" / "compute-relay"
+    active_file = base / "worker-active.json"
+    if worker_stopping() or base.is_symlink() or active_file.is_symlink():
+        return False
+    try:
+        info = active_file.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return False
+        state = json.loads(active_file.read_text(encoding="utf-8"))
+        pid = state.get("pid")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid < 1:
+            return False
+        os.kill(pid, 0)
+        return state.get("start_ticks") == process_start_ticks(pid)
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return False
+
+
+def cancel_all_jobs():
+    """Stop only process groups recorded by this account's Relay worker."""
+    stopped = 0
+    errors = []
+    for record in job_directory().glob("*.json"):
+        token = record.stem
+        if not JOB_TOKEN_RE.fullmatch(token):
+            continue
+        result = cancel_job(token)
+        if not result.get("ok"):
+            errors.append(result.get("error", "Unknown cancellation error"))
+        elif result.get("running_process_found"):
+            stopped += 1
+    return {"stopped": stopped, "errors": errors}
 
 
 def record_job(token, pid):
@@ -371,7 +469,7 @@ def emit_event(event):
 def run_process(command_argv, cwd, timeout, limits, workspace, job_token, stdin_text=None):
     token = validate_job_token(job_token)
     _, cancel_marker = job_paths(token)
-    if cancel_marker.exists():
+    if worker_stopping() or cancel_marker.exists():
         return {"ok": False, "error": "Job was cancelled before it started.", "cancelled": True}
     if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 86400:
         raise ValueError("timeout_seconds must be an integer from 1 to 86400")
@@ -394,7 +492,7 @@ def run_process(command_argv, cwd, timeout, limits, workspace, job_token, stdin_
     except OSError as error:
         return {"ok": False, "error": "Could not start remote command: " + str(error)}
     record_job(token, proc.pid)
-    if cancel_marker.exists():
+    if worker_stopping() or cancel_marker.exists():
         terminate_group(proc.pid, proc)
         proc.stdout.close()
         proc.stderr.close()
@@ -422,7 +520,7 @@ def run_process(command_argv, cwd, timeout, limits, workspace, job_token, stdin_
     try:
         while proc.poll() is None:
             now = time.monotonic()
-            if cancel_marker.exists():
+            if worker_stopping() or cancel_marker.exists():
                 stop_reason = "cancelled"
                 terminate_group(proc.pid, proc)
                 break
@@ -449,7 +547,7 @@ def run_process(command_argv, cwd, timeout, limits, workspace, job_token, stdin_
         raise
 
     exit_code = proc.wait()
-    if stop_reason is None and cancel_marker.exists():
+    if stop_reason is None and (worker_stopping() or cancel_marker.exists()):
         stop_reason = "cancelled"
     # A command may return while leaving background children in its process group.
     if group_exists(proc.pid):
@@ -910,12 +1008,18 @@ def gpu_status():
 
 
 def ollama_chat(model, messages, deadline, cancelled):
+    options = {"temperature": 0.2, "num_ctx": 4096}
+    # Vulkan order on the worker: Intel HD 620 is 0; AMD R5 M330 is 1.
+    if model.startswith("gemma3:"):
+        options["main_gpu"] = 1
+    elif model.startswith("qwen"):
+        options["main_gpu"] = 0
     payload = {
         "model": model,
         "messages": messages,
         "stream": True,
         "format": "json",
-        "options": {"temperature": 0.2, "num_ctx": 4096},
+        "options": options,
     }
     request = urllib.request.Request(
         OLLAMA_URL + "/api/chat",
@@ -1075,11 +1179,7 @@ def worktree_listing(worktree, max_entries=120, max_depth=3):
     return entries
 
 
-def run_local_agent(request, workspace, snapshot):
-    limits = request["limits"]
-    reasons = resource_reasons(snapshot, limits)
-    if reasons:
-        return {"ok": False, "error": "Resource gate declined the local agent: " + "; ".join(reasons), "status": snapshot}
+def validate_agent_request(request):
     prompt = request.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 8000:
         raise ValueError("prompt must contain 1-8000 characters")
@@ -1092,7 +1192,16 @@ def run_local_agent(request, workspace, snapshot):
     timeout = request.get("timeout_seconds", AGENT_DEFAULT_TIMEOUT)
     if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= AGENT_MAX_TIMEOUT:
         raise ValueError("timeout_seconds must be an integer from 1 to " + str(AGENT_MAX_TIMEOUT))
+    return prompt.strip(), model, max_steps, timeout
 
+
+def agent_execute(request, workspace, snapshot):
+    """Run the local-agent loop. Caller holds job_lock and clears the job token."""
+    limits = request["limits"]
+    prompt, model, max_steps, timeout = validate_agent_request(request)
+    reasons = resource_reasons(snapshot, limits)
+    if reasons:
+        return {"ok": False, "error": "Resource gate declined the local agent: " + "; ".join(reasons), "status": snapshot}
     available = ollama_models()
     if not available.get("ok"):
         return {"ok": False, "error": available.get("error", "Ollama is unavailable."), "status": snapshot}
@@ -1110,69 +1219,545 @@ def run_local_agent(request, workspace, snapshot):
     started = time.monotonic()
     steps = []
     try:
-        with job_lock():
-            created = create_worktree_locked(request, workspace, snapshot)
-            if not created.get("ok"):
-                return created
-            worktree_info = created["worktree"]
-            worktree = pathlib.Path(worktree_info["path"]).resolve()
-            listing = worktree_listing(worktree)
-            messages = [
-                {"role": "system", "content": AGENT_SYSTEM},
-                {"role": "user", "content": "Task:\n" + prompt.strip()
-                 + "\n\nWorktree files:\n" + ("\n".join(listing) or "(none)")},
-            ]
-            summary = ""
-            for index in range(max_steps):
-                if cancelled():
-                    steps.append({"step": index + 1, "action": "stop", "detail": "job was cancelled"})
-                    break
-                if time.monotonic() >= deadline:
-                    steps.append({"step": index + 1, "action": "stop", "detail": "time budget exhausted"})
-                    break
-                try:
-                    content = ollama_chat(model, messages, deadline, cancelled)
-                    action = parse_agent_action(content)
-                except (OSError, RuntimeError, ValueError, TimeoutError) as error:
-                    steps.append({"step": index + 1, "action": "error", "detail": str(error)[:500]})
-                    break
-                action_name = action.get("action")
-                steps.append({"step": index + 1, "action": action_name})
-                if action_name == "final":
-                    summary = str(action.get("summary") or "")[:4000]
-                    break
-                messages.append({"role": "assistant", "content": json.dumps(action, ensure_ascii=False)})
-                try:
-                    detail = execute_agent_action(action, worktree, limits, token, deadline, cancelled)
-                except (OSError, ValueError, RuntimeError) as error:
-                    detail = "ERROR: " + str(error)
-                steps[-1]["detail"] = detail[:300]
-                messages.append({"role": "user", "content": "RESULT:\n" + detail[:AGENT_RESULT_CHARS]})
-
+        created = create_worktree_locked(request, workspace, snapshot)
+        if not created.get("ok"):
+            return created
+        worktree_info = created["worktree"]
+        worktree = pathlib.Path(worktree_info["path"]).resolve()
+        listing = worktree_listing(worktree)
+        messages = [
+            {"role": "system", "content": AGENT_SYSTEM},
+            {"role": "user", "content": "Task:\n" + prompt
+             + "\n\nWorktree files:\n" + ("\n".join(listing) or "(none)")},
+        ]
+        summary = ""
+        for index in range(max_steps):
+            if cancelled():
+                steps.append({"step": index + 1, "action": "stop", "detail": "job was cancelled"})
+                break
+            if time.monotonic() >= deadline:
+                steps.append({"step": index + 1, "action": "stop", "detail": "time budget exhausted"})
+                break
             try:
-                changed = git_output(worktree, "status", "--porcelain", "--untracked-files=all")
-                diff = git_output(worktree, "diff", "--no-color")
-                diff_files = git_output(worktree, "diff", "--stat", "--no-color")
-            except (OSError, RuntimeError) as error:
-                changed, diff, diff_files = "", "", ""
-                steps.append({"step": "git", "action": "error", "detail": str(error)[:300]})
-            return {
-                "ok": True,
-                "summary": summary or "(the local model did not send a final summary)",
-                "model": model,
-                "worktree": worktree_info,
-                "steps": steps,
-                "duration_seconds": round(time.monotonic() - started, 1),
-                "files_changed": [line for line in changed.splitlines() if "__pycache__" not in line and not line.endswith(".pyc")][:200],
-                "diff_stat": diff_files[-4000:],
-                "diff": diff[-AGENT_DIFF_CHARS:],
-                "diff_truncated": len(diff) > AGENT_DIFF_CHARS,
-                "note": "Changes live only in the reported worktree. Nothing was committed or pushed.",
-            }
+                content = ollama_chat(model, messages, deadline, cancelled)
+                action = parse_agent_action(content)
+            except (OSError, RuntimeError, ValueError, TimeoutError) as error:
+                steps.append({"step": index + 1, "action": "error", "detail": str(error)[:500]})
+                break
+            action_name = action.get("action")
+            steps.append({"step": index + 1, "action": action_name})
+            if action_name == "final":
+                summary = str(action.get("summary") or "")[:4000]
+                break
+            messages.append({"role": "assistant", "content": json.dumps(action, ensure_ascii=False)})
+            try:
+                detail = execute_agent_action(action, worktree, limits, token, deadline, cancelled)
+            except (OSError, ValueError, RuntimeError) as error:
+                detail = "ERROR: " + str(error)
+            steps[-1]["detail"] = detail[:300]
+            messages.append({"role": "user", "content": "RESULT:\n" + detail[:AGENT_RESULT_CHARS]})
+
+        try:
+            changed = git_output(worktree, "status", "--porcelain", "--untracked-files=all")
+            diff = git_output(worktree, "diff", "--no-color")
+            diff_files = git_output(worktree, "diff", "--stat", "--no-color")
+        except (OSError, RuntimeError) as error:
+            changed, diff, diff_files = "", "", ""
+            steps.append({"step": "git", "action": "error", "detail": str(error)[:300]})
+        return {
+            "ok": True,
+            "summary": summary or "(the local model did not send a final summary)",
+            "model": model,
+            "worktree": worktree_info,
+            "steps": steps,
+            "duration_seconds": round(time.monotonic() - started, 1),
+            "files_changed": [line for line in changed.splitlines() if "__pycache__" not in line and not line.endswith(".pyc")][:200],
+            "diff_stat": diff_files[-4000:],
+            "diff": diff[-AGENT_DIFF_CHARS:],
+            "diff_truncated": len(diff) > AGENT_DIFF_CHARS,
+            "note": "Changes live only in the reported worktree. Nothing was committed or pushed.",
+        }
     except (OSError, RuntimeError, ValueError) as error:
         return {"ok": False, "error": str(error), "status": snapshot, "steps": steps}
+
+
+def run_local_agent(request, workspace, snapshot):
+    limits = request["limits"]
+    reasons = resource_reasons(snapshot, limits)
+    if reasons:
+        return {"ok": False, "error": "Resource gate declined the local agent: " + "; ".join(reasons), "status": snapshot}
+    validate_agent_request(request)
+    token = request.get("job_token") or uuid.uuid4().hex
+    request = {**request, "job_token": token}
+    try:
+        with job_lock():
+            return agent_execute(request, workspace, snapshot)
+    except (OSError, RuntimeError, ValueError) as error:
+        return {"ok": False, "error": str(error), "status": snapshot, "steps": []}
     finally:
         clear_job(token)
+
+
+A2A_ROOT = pathlib.Path.home() / ".cache" / "compute-relay" / "a2a"
+A2A_APP_VERSION = "0.1.0"
+A2A_TERMINAL = (
+    "TASK_STATE_COMPLETED", "TASK_STATE_FAILED", "TASK_STATE_CANCELED", "TASK_STATE_REJECTED",
+)
+A2A_FIELD_KEYS = ("project_path", "task_name", "definition_of_done", "model", "max_steps", "timeout_seconds")
+A2A_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def a2a_now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def a2a_directory():
+    root = A2A_ROOT
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("Compute Relay A2A state path is not a real directory")
+    os.chmod(root, 0o700)
+    tasks = root / "tasks"
+    tasks.mkdir(mode=0o700, exist_ok=True)
+    if tasks.is_symlink() or not tasks.is_dir():
+        raise ValueError("Compute Relay A2A task path is not a real directory")
+    return root
+
+
+def a2a_write_json(path, data):
+    descriptor, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+@contextmanager
+def a2a_lock():
+    descriptor = os.open(a2a_directory() / "lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def a2a_token():
+    override = os.environ.get("COMPUTE_RELAY_A2A_TOKEN")
+    if override:
+        return override
+    path = a2a_directory() / "token"
+    try:
+        token = path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        token = ""
+    if token:
+        return token
+    with a2a_lock():
+        try:
+            token = path.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            token = ""
+        if not token:
+            token = secrets.token_urlsafe(32)
+            descriptor, temporary = tempfile.mkstemp(prefix="token.", dir=str(path.parent))
+            try:
+                with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                    stream.write(token)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.chmod(temporary, 0o600)
+                os.replace(temporary, path)
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+    return path.read_text(encoding="utf-8").strip()
+
+
+def a2a_task_file(task_id):
+    if not isinstance(task_id, str) or not A2A_TASK_ID_RE.fullmatch(task_id):
+        raise ValueError("task_id must be a task identifier")
+    return a2a_directory() / "tasks" / (task_id + ".json")
+
+
+def a2a_read_task(task_id):
+    try:
+        return json.loads(a2a_task_file(task_id).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+
+
+def a2a_write_task(task):
+    task["status"]["timestamp"] = a2a_now()
+    a2a_write_json(a2a_task_file(task["id"]), task)
+    return task
+
+
+def a2a_all_tasks():
+    tasks = []
+    for path in (a2a_directory() / "tasks").glob("*.json"):
+        try:
+            task = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(task, dict) and isinstance(task.get("id"), str):
+            tasks.append(task)
+    return tasks
+
+
+def a2a_update(task_id, mutate):
+    with a2a_lock():
+        task = a2a_read_task(task_id)
+        if task is None:
+            return None
+        mutate(task)
+        return a2a_write_task(task)
+
+
+def a2a_message(role, text):
+    return {"messageId": uuid.uuid4().hex, "role": role, "parts": [{"text": text}]}
+
+
+def a2a_task_name(goal, provided=None):
+    if provided is not None:
+        if not isinstance(provided, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", provided):
+            raise ValueError("task_name must contain 1-64 letters, digits, dots, underscores or hyphens, and start with a letter or digit.")
+        return provided
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", goal.strip()).lstrip("-._")[:64]
+    return slug or "task"
+
+
+def parse_a2a_message(message):
+    if not isinstance(message, dict):
+        raise ValueError("message must be an object")
+    if message.get("role") != "ROLE_USER":
+        raise ValueError("message role must be ROLE_USER")
+    parts = message.get("parts")
+    if not isinstance(parts, list) or not parts:
+        raise ValueError("message must contain at least one part")
+    fields = {}
+    goal = None
+    for part in parts:
+        if not isinstance(part, dict):
+            raise ValueError("each message part must be an object")
+        if "text" in part:
+            if goal is None:
+                goal = part["text"]
+        elif "data" in part:
+            if not isinstance(part["data"], dict):
+                raise ValueError("a data part must be a JSON object")
+            fields.update(part["data"])
+        elif "raw" not in part and "url" not in part:
+            raise ValueError("part must contain exactly one of text, raw, url or data")
+    if isinstance(message.get("metadata"), dict):
+        fields.update(message["metadata"])
+    if goal is not None:
+        fields["goal"] = goal
+    return fields
+
+
+def a2a_submit(request, workspace):
+    if isinstance(request.get("message"), dict):
+        fields = parse_a2a_message(request["message"])
+    else:
+        fields = {key: request.get(key) for key in A2A_FIELD_KEYS}
+        fields["goal"] = request.get("prompt", request.get("goal"))
+    goal = fields.get("goal")
+    if not isinstance(goal, str) or not goal.strip():
+        raise ValueError("goal must contain 1-8000 characters")
+    goal = goal.strip()
+    if len(goal) > 8000:
+        raise ValueError("goal must contain 1-8000 characters")
+    project_path = fields.get("project_path")
+    if not isinstance(project_path, str) or not project_path.strip():
+        raise ValueError("project_path is required")
+    base, project = project_directory(workspace, project_path)
+    metadata = {
+        "project_path": project_path,
+        "task_name": a2a_task_name(goal, fields.get("task_name")),
+        "goal": goal,
+    }
+    for key in ("definition_of_done", "model", "max_steps", "timeout_seconds"):
+        if fields.get(key) is not None:
+            metadata[key] = fields[key]
+    task_id = uuid.uuid4().hex
+    context_id = uuid.uuid4().hex
+    message = {"messageId": uuid.uuid4().hex, "role": "ROLE_USER", "parts": [{"text": goal}],
+               "taskId": task_id, "contextId": context_id}
+    task = {
+        "id": task_id,
+        "contextId": context_id,
+        "status": {"state": "TASK_STATE_SUBMITTED", "timestamp": a2a_now()},
+        "artifacts": [],
+        "history": [message],
+        "metadata": metadata,
+    }
+    task["metadata"]["project_path"] = str(project)
+    with a2a_lock():
+        a2a_write_json(a2a_task_file(task_id), task)
+    return {"ok": True, "task": task}
+
+
+def a2a_list(request):
+    state = request.get("state")
+    assigned_to = request.get("assigned_to")
+    context_id = request.get("context_id")
+    limit = request.get("limit", 50)
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        limit = 50
+    limit = min(limit, 100)
+    tasks = []
+    for task in a2a_all_tasks():
+        if state and task.get("status", {}).get("state") != state:
+            continue
+        if assigned_to and (task.get("metadata") or {}).get("assigned_to") != assigned_to:
+            continue
+        if context_id and task.get("contextId") != context_id:
+            continue
+        tasks.append(task)
+    tasks.sort(key=lambda item: str(item.get("status", {}).get("timestamp", "")), reverse=True)
+    return {"ok": True, "tasks": tasks[:limit]}
+
+
+def a2a_get(request):
+    task = a2a_read_task(request.get("task_id"))
+    if task is None:
+        return {"ok": False, "error": "Task not found"}
+    return {"ok": True, "task": task}
+
+
+def a2a_decide(request):
+    executor = request.get("executor")
+    if executor not in ("worker", "host", "reject"):
+        raise ValueError("executor must be worker, host or reject")
+    task_id = request.get("task_id")
+    reason = request.get("reason")
+
+    def mutate(task):
+        if task["status"]["state"] in A2A_TERMINAL:
+            return
+        metadata = task.setdefault("metadata", {})
+        if executor == "reject":
+            text = reason if isinstance(reason, str) and reason.strip() else "Task rejected by the host agent."
+            task["status"] = {"state": "TASK_STATE_REJECTED", "message": a2a_message("ROLE_AGENT", text)}
+            return
+        metadata["assigned_to"] = executor
+        if executor == "worker":
+            if request.get("model") is not None:
+                metadata["model"] = request["model"]
+            if request.get("definition_of_done") is not None:
+                metadata["definition_of_done"] = request["definition_of_done"]
+
+    with a2a_lock():
+        task = a2a_read_task(task_id)
+        if task is None:
+            return {"ok": False, "error": "Task not found"}
+        if task["status"]["state"] in A2A_TERMINAL:
+            return {"ok": False, "error": "Task is already terminal", "task": task}
+        mutate(task)
+        a2a_write_task(task)
+    return {"ok": True, "task": task}
+
+
+def a2a_finish(task_id, state, text, artifact=None):
+    def mutate(task):
+        if task["status"]["state"] in A2A_TERMINAL:
+            return
+        message = a2a_message("ROLE_AGENT", text[:8000])
+        task["status"] = {"state": state, "message": message}
+        task.setdefault("history", []).append(message)
+        if artifact is not None:
+            task.setdefault("artifacts", []).append(artifact)
+        (task.get("metadata") or {}).pop("job_token", None)
+
+    return a2a_update(task_id, mutate)
+
+
+def a2a_run(request, workspace):
+    task_id = request.get("task_id")
+    task = a2a_read_task(task_id)
+    if task is None:
+        return {"ok": False, "error": "Task not found"}
+    if task["status"]["state"] in A2A_TERMINAL:
+        return {"ok": False, "error": "Task is already terminal", "task": task}
+    metadata = task.get("metadata") or {}
+    if metadata.get("assigned_to") != "worker":
+        return {"ok": False, "error": "Task is not assigned to the worker", "task": task}
+    limits = request.get("limits")
+    if not isinstance(limits, dict):
+        raise ValueError("limits are required for a2a_run")
+    snapshot = request.get("snapshot") or sample(workspace)
+    prompt = metadata.get("goal") or ""
+    if metadata.get("definition_of_done"):
+        prompt += "\n\nDefinition of done: " + str(metadata["definition_of_done"])
+    token = request.get("job_token") or uuid.uuid4().hex
+    validate_job_token(token)
+    agent_request = {
+        "project_path": metadata.get("project_path"),
+        "task_name": metadata.get("task_name"),
+        "prompt": prompt,
+        "model": metadata.get("model") or AGENT_DEFAULT_MODEL,
+        "max_steps": metadata.get("max_steps", AGENT_DEFAULT_STEPS),
+        "timeout_seconds": metadata.get("timeout_seconds", AGENT_DEFAULT_TIMEOUT),
+        "job_token": token,
+        "limits": limits,
+    }
+    try:
+        try:
+            with job_lock():
+                def working(item):
+                    if item["status"]["state"] not in A2A_TERMINAL:
+                        item["status"] = {"state": "TASK_STATE_WORKING"}
+                        item.setdefault("metadata", {})["job_token"] = token
+                task = a2a_update(task_id, working)
+                if task is None:
+                    return {"ok": False, "error": "Task not found"}
+                if task["status"]["state"] in A2A_TERMINAL:
+                    return {"ok": False, "error": "Task is already terminal", "task": task}
+                result = agent_execute(agent_request, workspace, snapshot)
+                cancel_marker = job_paths(token)[1]
+                if cancel_marker.exists():
+                    state, text, artifact = "TASK_STATE_CANCELED", "Task was canceled.", None
+                elif result.get("ok"):
+                    artifact = {
+                        "artifactId": uuid.uuid4().hex,
+                        "name": "result",
+                        "parts": [
+                            {"text": result["summary"]},
+                            {"data": {
+                                "files_changed": result.get("files_changed", []),
+                                "diff_stat": result.get("diff_stat", ""),
+                                "diff": result.get("diff", ""),
+                                "diff_truncated": result.get("diff_truncated", False),
+                                "worktree": result.get("worktree"),
+                                "model": result.get("model"),
+                                "duration_seconds": result.get("duration_seconds"),
+                                "steps": result.get("steps", []),
+                            }},
+                        ],
+                    }
+                    state, text = "TASK_STATE_COMPLETED", result["summary"]
+                else:
+                    state, text, artifact = "TASK_STATE_FAILED", result.get("error") or "Task failed.", None
+                task = a2a_finish(task_id, state, text, artifact)
+                return {"ok": state == "TASK_STATE_COMPLETED", "task": task, "result": result}
+        except RuntimeError as error:
+            return {"ok": False, "error": str(error), "task": task}
+    finally:
+        clear_job(token)
+
+
+def a2a_cancel(request):
+    task = a2a_read_task(request.get("task_id"))
+    if task is None:
+        return {"ok": False, "error": "Task not found"}
+    if task["status"]["state"] in A2A_TERMINAL:
+        return {"ok": True, "task": task}
+    token = (task.get("metadata") or {}).get("job_token")
+    if task["status"]["state"] == "TASK_STATE_WORKING" and isinstance(token, str) and JOB_TOKEN_RE.fullmatch(token):
+        cancel_job(token)
+
+    def mutate(item):
+        if item["status"]["state"] in A2A_TERMINAL:
+            return
+        item["status"] = {"state": "TASK_STATE_CANCELED", "message": a2a_message("ROLE_AGENT", "Task was canceled.")}
+        (item.get("metadata") or {}).pop("job_token", None)
+
+    task = a2a_update(request.get("task_id"), mutate)
+    return {"ok": True, "task": task}
+
+
+def a2a_cpu_info():
+    model = os.uname().machine
+    if sys.platform == "darwin":
+        try:
+            result = subprocess.run(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, timeout=2, check=False)
+            if result.returncode == 0 and result.stdout.strip():
+                model = result.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        for line in pathlib.Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.lower().startswith("model name"):
+                model = line.split(":", 1)[1].strip()
+                break
+    except OSError:
+        pass
+    return {"model": model, "count": os.cpu_count() or 1}
+
+
+def a2a_models():
+    try:
+        with urllib.request.urlopen(OLLAMA_URL + "/api/tags", timeout=10) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return []
+    try:
+        benchmark = json.loads((a2a_directory() / "model-bench.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        benchmark = {}
+    models = []
+    for item in data.get("models", []):
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            continue
+        entry = benchmark.get(item["name"]) if isinstance(benchmark, dict) else None
+        tokens = entry.get("eval_tokens_per_second") if isinstance(entry, dict) else entry
+        if isinstance(tokens, bool) or not isinstance(tokens, (int, float)):
+            tokens = None
+        models.append({
+            "name": item["name"],
+            "size_mib": bytes_to_mib(item.get("size") if isinstance(item.get("size"), int) else None),
+            "eval_tokens_per_second": tokens,
+        })
+    return models
+
+
+def a2a_card(request):
+    try:
+        ram_total = round(memory_info().get("MemTotal", 0) / 1048576)
+    except OSError:
+        ram_total = None
+    try:
+        gpus = [
+            {"name": device["name"], "type": device["type"], "vram_mib": device["memory_total_mib"]}
+            for device in gpu_status().get("devices", [])
+        ]
+    except (OSError, RuntimeError):
+        gpus = []
+    url = request.get("url") or "http://" + os.uname().nodename + ":8767/"
+    return {
+        "name": "Compute Relay Worker",
+        "description": "Runs coding tasks with a local Ollama model inside a fresh Git worktree on this Linux worker.",
+        "version": A2A_APP_VERSION,
+        "supportedInterfaces": [{"url": url, "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}],
+        "capabilities": {"streaming": False, "pushNotifications": False},
+        "defaultInputModes": ["text/plain", "application/json"],
+        "defaultOutputModes": ["text/plain", "application/json"],
+        "skills": [{
+            "id": "coding-task",
+            "name": "Run a coding task",
+            "description": "Run a coding task with the worker's local model inside a fresh Git worktree",
+            "tags": ["code", "git", "tests", "local-model"],
+            "examples": ["Fix the failing tests in this repository without committing or pushing."],
+        }],
+        "securitySchemes": {"relayToken": {"apiKeySecurityScheme": {"name": "X-Compute-Relay-Token", "location": "header"}}},
+        "securityRequirements": [{"relayToken": []}],
+        "metadata": {
+            "hostname": os.uname().nodename,
+            "cpu": a2a_cpu_info(),
+            "ram_total_mib": ram_total,
+            "workspace": request.get("workspace"),
+            "models": a2a_models(),
+            "gpus": gpus,
+            "limits": request.get("limits") or {},
+        },
+    }
 
 
 def main():
@@ -1181,8 +1766,26 @@ def main():
     op = request["op"]
     if op == "cancel":
         result = cancel_job(request.get("job_token"))
+    elif not worker_service_active():
+        result = {"ok": False, "error": "Compute Relay Worker is stopped or unavailable. Start Worker from the installed app."}
     elif op == "gpu_status":
         result = gpu_status()
+    elif op == "a2a_token":
+        result = {"ok": True, "token": a2a_token()}
+    elif op == "a2a_card":
+        result = a2a_card({**request, "workspace": workspace})
+    elif op == "a2a_submit":
+        result = a2a_submit(request, workspace)
+    elif op == "a2a_list":
+        result = a2a_list(request)
+    elif op == "a2a_get":
+        result = a2a_get(request)
+    elif op == "a2a_decide":
+        result = a2a_decide(request)
+    elif op == "a2a_cancel":
+        result = a2a_cancel(request)
+    elif op == "a2a_run":
+        result = a2a_run(request, workspace)
     else:
         snapshot = sample(workspace)
         if op == "status":

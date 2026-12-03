@@ -4,7 +4,12 @@
 from __future__ import annotations
 
 import getpass
+import ipaddress
 import json
+import os
+import platform
+import re
+import shutil
 import socket
 import subprocess
 import threading
@@ -12,6 +17,79 @@ import time
 
 DISCOVERY_PORT = 45454
 MAGIC = "compute-relay-v1"
+
+
+def worker_ssh_port() -> int:
+    prefix = os.environ.get("PREFIX", "")
+    termux = bool(os.environ.get("TERMUX_VERSION") or (prefix and os.path.isfile(os.path.join(prefix, "etc", "ssh", "sshd_config"))) or os.path.isfile("/data/data/com.termux/files/usr/etc/ssh/sshd_config"))
+    default = 8022 if termux else 22
+    try:
+        port = int(os.environ.get("COMPUTE_RELAY_SSH_PORT", default))
+    except ValueError:
+        return default
+    if "COMPUTE_RELAY_SSH_PORT" in os.environ:
+        return port if 1 <= port <= 65535 else default
+    sshd = shutil.which("sshd")
+    if sshd:
+        try:
+            config = subprocess.run([sshd, "-T"], capture_output=True, text=True, timeout=3, check=False)
+            for line in config.stdout.splitlines():
+                key, _, value = line.partition(" ")
+                if key == "port":
+                    configured = int(value.strip())
+                    return configured if 1 <= configured <= 65535 else default
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    return default
+
+
+def ssh_host_key_path() -> str:
+    prefix = os.environ.get("PREFIX")
+    if os.environ.get("TERMUX_VERSION") or (prefix and os.path.isfile(os.path.join(prefix, "etc", "ssh", "sshd_config"))) or os.path.isfile("/data/data/com.termux/files/usr/etc/ssh/sshd_config"):
+        return os.path.join(prefix or "/data/data/com.termux/files/usr", "etc", "ssh", "ssh_host_ed25519_key.pub")
+    return "/etc/ssh/ssh_host_ed25519_key.pub"
+
+
+def worker_platform() -> str:
+    prefix = os.environ.get("PREFIX", "")
+    if os.environ.get("TERMUX_VERSION") or (prefix and os.path.isfile(os.path.join(prefix, "etc", "ssh", "sshd_config"))) or os.path.isfile("/data/data/com.termux/files/usr/etc/ssh/sshd_config"):
+        return "Android (Termux)"
+    return platform.system()
+
+
+def parse_worker_datagram(data: bytes, source_ip: str) -> dict | None:
+    if len(data) >= 4096:
+        return None
+    try:
+        msg = json.loads(data.decode("utf-8"))
+        source_ip = str(ipaddress.IPv4Address(source_ip))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(msg, dict) or msg.get("magic") != MAGIC:
+        return None
+    user = msg.get("user")
+    if not isinstance(user, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", user):
+        return None
+    ssh_port = msg.get("ssh_port", 22)
+    if isinstance(ssh_port, bool) or not isinstance(ssh_port, int) or not 1 <= ssh_port <= 65535:
+        return None
+    hostname = msg.get("hostname")
+    if not isinstance(hostname, str) or not hostname or len(hostname) > 128:
+        return None
+    fingerprint = msg.get("fingerprint", "unknown")
+    if not isinstance(fingerprint, str) or len(fingerprint) > 256:
+        return None
+    worker_platform = msg.get("platform", "Linux")
+    if not isinstance(worker_platform, str) or len(worker_platform) > 64:
+        worker_platform = "Linux"
+    msg.update(
+        ip=source_ip,
+        target=f"{user}@{source_ip}",
+        ssh_port=ssh_port,
+        platform=worker_platform,
+        last_seen=time.time(),
+    )
+    return msg
 
 
 def get_local_ip() -> str:
@@ -26,7 +104,7 @@ def get_local_ip() -> str:
 def get_ssh_fingerprint() -> str:
     try:
         out = subprocess.check_output(
-            ["ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub"],
+            ["ssh-keygen", "-lf", ssh_host_key_path()],
             stderr=subprocess.DEVNULL,
             text=True,
             timeout=3,
@@ -40,9 +118,10 @@ def get_ssh_fingerprint() -> str:
 class WorkerBeacon:
     """Broadcasts this machine's availability as a Compute Relay worker on LAN."""
 
-    def __init__(self, port: int = DISCOVERY_PORT, interval: float = 2.0) -> None:
+    def __init__(self, port: int = DISCOVERY_PORT, interval: float = 2.0, ssh_port: int | None = None) -> None:
         self.port = port
         self.interval = interval
+        self.ssh_port = ssh_port or worker_ssh_port()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -69,7 +148,8 @@ class WorkerBeacon:
                     "hostname": socket.gethostname(),
                     "user": getpass.getuser(),
                     "ip": get_local_ip(),
-                    "ssh_port": 22,
+                    "platform": worker_platform(),
+                    "ssh_port": self.ssh_port,
                     "fingerprint": get_ssh_fingerprint(),
                     "ts": time.time(),
                 }).encode("utf-8")
@@ -88,6 +168,7 @@ class HostScanner:
     def __init__(self, port: int = DISCOVERY_PORT, ttl: float = 10.0) -> None:
         self.port = port
         self.ttl = ttl
+        self.max_workers = 64
         self._workers: dict[str, dict] = {}
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -102,6 +183,9 @@ class HostScanner:
 
     def stop(self) -> None:
         self._stop.set()
+
+    def is_running(self) -> bool:
+        return bool(self._thread and self._thread.is_alive() and not self._stop.is_set())
 
     def list_workers(self) -> list[dict]:
         now = time.time()
@@ -125,14 +209,14 @@ class HostScanner:
             while not self._stop.is_set():
                 try:
                     data, addr = sock.recvfrom(4096)
-                    msg = json.loads(data.decode("utf-8", errors="ignore"))
-                    if msg.get("magic") != MAGIC:
+                    msg = parse_worker_datagram(data, addr[0])
+                    if msg is None:
                         continue
-                    key = f"{msg.get('user')}@{msg.get('ip') or addr[0]}"
-                    msg["ip"] = msg.get("ip") or addr[0]
-                    msg["target"] = key
-                    msg["last_seen"] = time.time()
                     with self._lock:
+                        key = msg["target"]
+                        if key not in self._workers and len(self._workers) >= self.max_workers:
+                            oldest = min(self._workers, key=lambda item: self._workers[item].get("last_seen", 0))
+                            del self._workers[oldest]
                         self._workers[key] = msg
                 except socket.timeout:
                     continue

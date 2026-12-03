@@ -15,6 +15,9 @@ import sys
 import urllib.parse
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from app.config_io import atomic_write_text, config_lock, read_json_object
+
 IS_MAC = platform.system() == "Darwin"
 IS_LINUX = platform.system() == "Linux"
 CONFIG_PATH = pathlib.Path.home() / ".config" / "compute-handoff" / "config.json"
@@ -251,8 +254,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/config":
-            exists = CONFIG_PATH.exists()
-            content = CONFIG_PATH.read_text(encoding="utf-8") if exists else "{}"
+            try:
+                content = json.dumps(read_json_object(CONFIG_PATH), indent=2) + "\n"
+                exists = CONFIG_PATH.exists()
+            except (OSError, ValueError) as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=400)
+                return
             self._send_json({"path": str(CONFIG_PATH), "exists": exists, "content": content})
             return
 
@@ -278,9 +285,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             try:
                 payload = json.loads(raw)
                 content = payload.get("content", "")
-                json.loads(content)  # validate JSON
-                CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-                CONFIG_PATH.write_text(content.rstrip() + "\n", encoding="utf-8")
+                if not isinstance(content, str) or not isinstance(json.loads(content), dict):
+                    raise ValueError("Config must be a JSON object")
+                with config_lock(CONFIG_PATH):
+                    atomic_write_text(CONFIG_PATH, content.rstrip() + "\n", mode=0o600)
                 self._send_json({"ok": True})
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=400)

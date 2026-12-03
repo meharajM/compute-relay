@@ -114,7 +114,7 @@ def firewall_hint(local_ip, port):
     print(f"  sudo ufw allow proto tcp from {ip} to any port {port}")
 
 
-def mac_doctor(target, config_path=CONFIG, preflight=False):
+def mac_doctor(target, config_path=CONFIG, preflight=False, port_override=None):
     if sys.platform != "darwin":
         report("ERROR", "Mac checks must run on macOS.")
         return 1
@@ -137,8 +137,14 @@ def mac_doctor(target, config_path=CONFIG, preflight=False):
         report("ERROR", "Provide an SSH alias or Linux username@address, for example: ./doctor.py mac user@192.168.1.42")
         return 1
     report("OK", f"SSH target: {target}")
+    configured_port = port_override if port_override is not None else (config.get("ssh_port", 22) if config.get("ssh_host") == target else 22)
+    if isinstance(configured_port, bool) or not isinstance(configured_port, int) or not 1 <= configured_port <= 65535:
+        report("ERROR", "Configured SSH port must be an integer from 1 to 65535.")
+        return 1
     try:
         host, port, proxy = ssh_settings(target)
+        if configured_port != 22:
+            port = configured_port
     except ValueError as error:
         report("ERROR", str(error))
         return 1
@@ -170,7 +176,7 @@ def mac_doctor(target, config_path=CONFIG, preflight=False):
         report("NOTE", "SSH uses a proxy or jump host; direct port and fingerprint checks are skipped.")
 
     identity = config.get("identity_file") if config.get("ssh_host") == target else None
-    command = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=5", "-o", "ConnectionAttempts=1"]
+    command = ["ssh", "-T", "-p", str(port), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=5", "-o", "ConnectionAttempts=1"]
     if isinstance(identity, str) and identity:
         command += ["-i", os.path.expanduser(identity), "-o", "IdentitiesOnly=yes"]
     command += [target, "true"]
@@ -217,6 +223,12 @@ def mac_doctor(target, config_path=CONFIG, preflight=False):
 
 
 def worker_doctor():
+    is_termux = (
+        bool(os.environ.get("PREFIX"))
+        and (bool(os.environ.get("TERMUX_VERSION")) or pathlib.Path(os.environ["PREFIX"], "etc/ssh/sshd_config").is_file())
+    ) or pathlib.Path("/data/data/com.termux/files/usr/etc/ssh/sshd_config").is_file()
+    if is_termux:
+        return termux_worker_doctor()
     if not sys.platform.startswith("linux"):
         report("ERROR", "Worker checks must run on Linux.")
         return 1
@@ -308,18 +320,51 @@ def worker_doctor():
     return 0 if listener_ok else 1
 
 
+def termux_worker_doctor():
+    prefix = pathlib.Path(os.environ["PREFIX"])
+    missing = [name for name in ("python3", "bash", "git", "sshd", "ssh-keygen") if not shutil.which(name)]
+    if missing:
+        report("ERROR", "Missing Termux packages: " + ", ".join(missing) + ". Run ./setup.sh termux-worker.")
+        return 1
+    host_key = prefix / "etc/ssh/ssh_host_ed25519_key.pub"
+    if not host_key.is_file():
+        report("ERROR", "Termux SSH host key is missing. Run ./setup.sh termux-worker.")
+        return 1
+    result = run(["sshd", "-t"])
+    if result.returncode:
+        report("ERROR", "Termux sshd configuration is invalid: " + (result.stderr.strip() or "sshd -t failed"))
+        return 1
+    report("OK", "Termux worker packages and sshd configuration are ready (SSH port 8022).")
+    key = run(["ssh-keygen", "-lf", str(host_key)])
+    if key.returncode == 0:
+        parts = key.stdout.split()
+        report("OK", "Local SSH ED25519 fingerprint: " + (parts[1] if len(parts) > 1 else key.stdout.strip()))
+    battery = run(["termux-battery-status"], timeout=4) if shutil.which("termux-battery-status") else None
+    try:
+        battery_data = json.loads(battery.stdout) if battery and battery.returncode == 0 else {}
+    except ValueError:
+        battery_data = {}
+    if not isinstance(battery_data.get("percentage"), int) or not isinstance(battery_data.get("status"), str):
+        report("WARN", "Battery gating needs the Termux:API companion app and `pkg install termux-api`.")
+    else:
+        report("OK", "Termux battery reporting is available.")
+    report("NOTE", "Android may stop background processes. Start the worker from Termux when you want this device available.")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description="Check Compute Relay setup without changing keys or firewall rules.")
     parser.add_argument("mode", choices=("mac", "worker"), help="machine to diagnose")
     parser.add_argument("target", nargs="?", help="worker SSH alias or user@host (Mac only)")
     parser.add_argument("--config", type=pathlib.Path, default=CONFIG, help="Mac controller config path")
+    parser.add_argument("--port", type=int, help="SSH port override")
     parser.add_argument("--preflight", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.mode == "worker":
         if args.target or args.preflight:
             parser.error("target and --preflight are only for Mac checks")
         return worker_doctor()
-    return mac_doctor(args.target, args.config.expanduser(), args.preflight)
+    return mac_doctor(args.target, args.config.expanduser(), args.preflight, args.port)
 
 
 if __name__ == "__main__":

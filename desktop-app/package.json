@@ -1,29 +1,38 @@
 {
   "name": "compute-relay-desktop",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Compute Relay Host & Worker Desktop App",
+  "homepage": "https://github.com/meharajM/compute-relay",
   "author": {
     "name": "Meharaj",
     "email": "meharaj137@gmail.com"
   },
   "main": "main.js",
+  "desktopName": "com.meharaj.compute-relay",
   "scripts": {
     "start": "electron .",
-    "build:mac": "electron-builder --mac dmg zip",
-    "build:linux": "electron-builder --linux AppImage deb"
+    "stage:runtime:mac": "COMPUTE_RELAY_TARGET=mac bash ../scripts/stage-python-runtime.sh",
+    "stage:runtime:linux": "COMPUTE_RELAY_TARGET=linux bash ../scripts/stage-python-runtime.sh",
+    "build:mac": "npm run stage:runtime:mac && electron-builder --mac dmg zip",
+    "build:linux": "npm run stage:runtime:linux && electron-builder --linux deb"
   },
   "devDependencies": {
-    "electron": "^35.0.0",
-    "electron-builder": "^26.0.0"
+    "electron": "45.6.0",
+    "electron-builder": "26.18.1"
   },
   "build": {
     "appId": "com.meharaj.compute-relay",
     "productName": "Compute Relay",
     "files": [
       "main.js",
+      "preload.js",
       "package.json"
     ],
     "extraResources": [
+      {
+        "from": "build/python-runtime",
+        "to": "relay/runtime"
+      },
       {
         "from": "../app",
         "to": "relay/app"
@@ -55,15 +64,30 @@
       {
         "from": "../setup.sh",
         "to": "relay/setup.sh"
+      },
+      {
+        "from": "../config.example.json",
+        "to": "relay/config.example.json"
       }
     ],
     "mac": {
       "category": "public.app-category.developer-tools",
+      "icon": "build/icon.svg",
       "target": ["dmg", "zip"]
     },
     "linux": {
       "category": "Development",
-      "target": ["AppImage", "deb"]
+      "icon": "build/icon.svg",
+      "target": ["deb"],
+      "extraResources": [
+        {
+          "from": "../packaging/linux/worker_helper.py",
+          "to": "relay/linux_worker_helper.py"
+        }
+      ]
+    },
+    "deb": {
+      "depends": ["git", "openssh-client", "policykit-1", "python3"]
     }
   }
 }

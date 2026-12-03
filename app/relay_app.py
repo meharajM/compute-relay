@@ -4,14 +4,20 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import http.server
 import json
+import os
 import pathlib
 import platform
+import re
+import secrets
+import select
 import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import webbrowser
@@ -19,13 +25,18 @@ import webbrowser
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from app.discovery import HostScanner, WorkerBeacon, get_local_ip, get_ssh_fingerprint
+from app.discovery import HostScanner, WorkerBeacon, get_local_ip, get_ssh_fingerprint, worker_ssh_port
+from app.config_io import atomic_write_json, atomic_write_text, config_lock, read_json_object
+from app import lifecycle
+from app import pairing
 
 CONFIG_PATH = pathlib.Path.home() / ".config" / "compute-handoff" / "config.json"
 AGY_MCP_PATH = pathlib.Path.home() / ".gemini" / "antigravity" / "mcp_config.json"
 
 STATE = {
     "mode": "host" if platform.system() == "Darwin" else "worker",
+    "running": False,
+    "issue": "",
 }
 BEACON = WorkerBeacon()
 SCANNER = HostScanner()
@@ -39,51 +50,89 @@ HTML = """<!doctype html>
 <title>Compute Relay App</title>
 <style>
   :root {
-    --bg: #0b0e14; --card: #131822; --border: #232b3a;
-    --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff;
-    --ok: #3fb950; --err: #f85149;
+    color-scheme: light;
+    --bg: oklch(97.5% 0.012 78); --surface: oklch(99.2% 0.007 78);
+    --surface-subtle: oklch(95.2% 0.016 78); --border: oklch(87% 0.014 78);
+    --control-border: oklch(79% 0.012 78); --text: oklch(25% 0.018 258);
+    --muted: oklch(48% 0.02 258); --accent: oklch(48% 0.15 254);
+    --accent-strong: oklch(40% 0.13 254); --accent-tint: oklch(94% 0.022 254);
+    --ok: oklch(43% 0.12 151); --warn: oklch(48% 0.13 75); --err: oklch(49% 0.17 28);
+    --ok-line: oklch(82% 0.045 151); --ok-tint: oklch(96% 0.025 151);
+    --warn-line: oklch(82% 0.045 75); --warn-tint: oklch(97% 0.025 75);
+    --err-line: oklch(82% 0.06 28); --err-tint: oklch(97% 0.025 28);
+    --focus: oklch(50% 0.16 254); --shadow: 0 8px 24px oklch(28% 0.02 258 / 5%);
   }
   * { box-sizing: border-box; }
   body {
-    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: var(--bg); color: var(--text); padding: 20px; line-height: 1.45;
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background: var(--bg); color: var(--text); padding: 28px 32px; line-height: 1.5;
   }
-  .wrap { max-width: 980px; margin: 0 auto; }
-  header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; flex-wrap: wrap; gap: 10px; }
-  h1 { margin: 0; font-size: 20px; font-weight: 600; }
-  .muted { color: var(--muted); font-size: 12px; }
-  .tabs { display: flex; gap: 8px; }
-  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+  .wrap { max-width: 1040px; margin: 0 auto; }
+  header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; flex-wrap: wrap; gap: 16px; }
+  h1 { margin: 0; font-size: 21px; font-weight: 650; letter-spacing: -.025em; }
+  .muted { color: var(--muted); font-size: 14px; }
+  .tabs { display: flex; gap: 4px; padding: 4px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+  label { display: block; font-size: 14px; font-weight: 550; color: var(--text); margin: 14px 0 6px; }
   input, textarea, select {
-    width: 100%; background: #090c10; color: var(--text); border: 1px solid var(--border);
-    border-radius: 6px; padding: 8px; font-family: ui-monospace, monospace; font-size: 12px;
+    width: 100%; background: var(--surface); color: var(--text); border: 1px solid var(--control-border);
+    border-radius: 9px; padding: 10px 12px; font: inherit; font-size: 14px;
   }
-  textarea { min-height: 90px; resize: vertical; }
+  input[type="checkbox"] { width: auto; min-height: 18px; margin: 0 8px 0 0; vertical-align: middle; }
+  textarea { min-height: 100px; resize: vertical; }
   button {
-    background: #21262d; color: var(--text); border: 1px solid var(--border);
-    border-radius: 6px; padding: 7px 12px; font-size: 12px; font-weight: 500; cursor: pointer;
+    background: var(--surface); color: var(--text); border: 1px solid var(--border);
+    border-radius: 9px; min-height: 40px; padding: 8px 13px; font: inherit; font-size: 14px; font-weight: 550; cursor: pointer;
   }
-  button.primary { background: #1f6feb; border-color: #388bfd; }
-  button.active { background: #238636; border-color: #2ea043; }
-  button:hover { filter: brightness(1.15); }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 14px; }
-  .card h2 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+  button.primary { background: var(--accent); color: var(--surface); border-color: var(--accent); }
+  button.primary:hover { background: var(--accent-strong); }
+  button.active, .tabs button[aria-pressed="true"] { background: var(--accent-tint); color: var(--accent-strong); border-color: var(--accent); }
+  button:hover { border-color: var(--muted); }
+  button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 20px; margin-bottom: 16px; box-shadow: var(--shadow); }
+  .card h2 { margin: 0 0 12px; font-size: 17px; font-weight: 620; letter-spacing: -.01em; }
+  .role-card { display:flex; justify-content:space-between; align-items:center; gap:20px; padding:22px 24px; }
+  .role-card h2 { margin:4px 0; font-size:21px; }
+  .eyebrow { color:var(--muted); font-size:12px; font-weight:650; letter-spacing:.07em; text-transform:uppercase; }
+  .role-copy { max-width:560px; margin:0; }
+  .role-actions { display:flex; align-items:center; gap:12px; flex-shrink:0; }
+  .status { display:inline-flex; align-items:center; gap:8px; color:var(--muted); font-size:14px; white-space:nowrap; }
+  .status-dot { width:9px; height:9px; border-radius:50%; background:var(--muted); }
+  .status.active .status-dot { background:var(--accent); }
+  .status.ready .status-dot { background:var(--ok); }
+  .status.error .status-dot { background:var(--err); }
+  .mode-hint { margin:8px 8px 8px 4px; align-self:center; }
+  .setup-steps { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:10px; margin:16px 0 0; padding:0; list-style:none; counter-reset:setup; }
+  .setup-steps li { position:relative; min-height:64px; padding:11px 12px 11px 42px; border:1px solid var(--border); border-radius:10px; background:var(--surface-subtle); color:var(--muted); font-size:14px; counter-increment:setup; }
+  .setup-steps li::before { content:counter(setup); position:absolute; top:11px; left:12px; display:grid; place-items:center; width:21px; height:21px; border-radius:50%; background:var(--accent-tint); color:var(--accent-strong); font-size:12px; font-weight:650; }
   pre {
-    background: #090c10; border: 1px solid var(--border); border-radius: 6px;
-    padding: 10px; overflow-x: auto; font-size: 12px; margin: 0; white-space: pre-wrap; word-break: break-word;
+    background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 9px;
+    padding: 12px; overflow-x: auto; font: 13px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 0; white-space: pre-wrap; word-break: break-word;
   }
   .worker-item {
     display: flex; justify-content: space-between; align-items: center; gap: 10px;
-    padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: #090c10; margin-bottom: 8px;
+    padding: 13px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-subtle); margin: 8px 0;
   }
-  .proc-item { padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: #090c10; margin-bottom: 8px; }
+  .proc-item { padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-subtle); margin-bottom: 8px; }
   .proc-top { display: flex; justify-content: space-between; gap: 10px; align-items: flex-start; }
-  .proc-cmd { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-word; margin-top: 6px; color: #c9d1d9; }
-  .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); white-space: nowrap; }
-  .pill.ok { color: var(--ok); border-color: #238636; }
-  .pill.warn { color: #d29922; border-color: #9e6a03; }
-  .pill.err { color: var(--err); border-color: #da3633; }
+  .proc-cmd { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-word; margin-top: 6px; color: var(--muted); }
+  .pill { font-size: 12px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border); white-space: nowrap; }
+  .pill.ok { color: var(--ok); border-color: var(--ok-line); background:var(--ok-tint); }
+  .pill.warn { color: var(--warn); border-color: var(--warn-line); background:var(--warn-tint); }
+  .pill.err { color: var(--err); border-color: var(--err-line); background:var(--err-tint); }
+  .setup-note { margin:12px 0 0; color:var(--muted); font-size:14px; }
+  .manual-target { display:grid; grid-template-columns:minmax(0,1fr) 120px auto; gap:10px; align-items:end; margin-top:18px; padding-top:16px; border-top:1px solid var(--border); }
+  .manual-target label { margin-top:0; }
+  .manual-target .target-field { min-width:0; }
+  .manual-note { grid-column:1/-1; margin:0; }
+  .pair-form { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto; gap:10px; align-items:end; margin-top:16px; padding-top:16px; border-top:1px solid var(--border); }
+  .pair-form label { margin-top:0; }
+  .pair-form .pair-confirm { grid-column:1/-1; margin:2px 0; font-weight:450; }
+  .pair-form .pair-note { grid-column:1/-1; margin:0; }
+  @media (max-width: 700px) { body { padding:18px 16px; } .role-card { align-items:flex-start; flex-direction:column; } .role-actions { width:100%; justify-content:space-between; } .worker-item { align-items:flex-start; flex-direction:column; } }
+  @media (max-width: 560px) { .manual-target, .pair-form { grid-template-columns:1fr; } .manual-note, .pair-form .pair-note, .pair-form .pair-confirm { grid-column:auto; } }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior:auto !important; animation-duration:.01ms !important; transition-duration:.01ms !important; } }
 </style>
 </head>
 <body>
@@ -91,18 +140,55 @@ HTML = """<!doctype html>
   <header>
     <div>
       <h1>Compute Relay</h1>
-      <div class="muted" id="meta">Loading...</div>
+      <div class="muted" id="meta" aria-live="polite">Checking this computer…</div>
     </div>
-    <div class="tabs">
-      <button id="btnHost" onclick="setMode('host')">Host Mode</button>
-      <button id="btnWorker" onclick="setMode('worker')">Worker Mode</button>
+    <div class="tabs" role="group" aria-label="Choose this computer’s role">
+      <button type="button" id="btnHost" aria-pressed="false" onclick="setMode('host')">Host</button>
+      <button type="button" id="btnWorker" aria-pressed="false" onclick="setMode('worker')">Worker</button>
     </div>
   </header>
 
+  <section class="card role-card" aria-labelledby="roleHeading">
+    <div>
+      <div class="eyebrow">This computer</div>
+      <h2 id="roleHeading">Choose a role</h2>
+      <p class="role-copy muted" id="roleDescription">Pick how this computer will take part in your work.</p>
+      <p class="setup-note" id="roleIssue" role="status" aria-live="polite"></p>
+    </div>
+    <div class="role-actions">
+      <span id="roleStatus" class="status" role="status" aria-live="polite"><span class="status-dot" aria-hidden="true"></span><span>Stopped</span></span>
+      <button type="button" id="roleAction" class="primary" onclick="toggleRole()">Start Host</button>
+    </div>
+  </section>
+
+  <section class="card" id="setupGuide" aria-labelledby="setupTitle">
+    <h2 id="setupTitle">First connection</h2>
+    <p class="muted" id="setupIntro">Choose a role for this computer, then start the other computer as a Worker.</p>
+    <ol class="setup-steps" id="setupSteps">
+      <li>Start Worker on the computer that will run your project.</li>
+      <li>Choose its LAN address, or enter its address over your VPN.</li>
+      <li>Verify SSH and the selected agent before sending work.</li>
+    </ol>
+  </section>
+
   <div id="hostView" style="display:none;">
     <div class="card">
-      <h2 id="workersTitle">Discovered Workers on LAN</h2>
+      <h2 id="workersTitle">Workers on your network</h2>
+      <p class="muted">Choose a computer on this LAN or enter its address over your existing VPN.</p>
       <div id="workersList" class="muted">Scanning local network...</div>
+      <div class="manual-target" role="group" aria-label="Use an existing SSH connection">
+        <div class="target-field"><label for="manualTarget">Worker address</label><input id="manualTarget" name="manualTarget" autocomplete="off" spellcheck="false" placeholder="user@192.168.1.24" /></div>
+        <div><label for="manualPort">SSH port</label><input id="manualPort" name="manualPort" type="number" min="1" max="65535" value="22" /></div>
+        <button type="button" class="primary" onclick="saveManualTarget()">Use existing SSH access</button>
+        <p class="manual-note muted">This saves a target for an SSH connection already authorized on this computer. Discovery alone never approves or pairs a device.</p>
+      </div>
+      <div class="pair-form" role="group" aria-label="Pair a Worker with a managed SSH key">
+        <div><label for="pairFingerprint">Worker SSH fingerprint</label><input id="pairFingerprint" autocomplete="off" spellcheck="false" placeholder="SHA256:…" aria-describedby="pairFingerprintHelp" /></div>
+        <div><label for="pairPassword">Worker account password <span class="muted">(only if asked)</span></label><input id="pairPassword" type="password" autocomplete="current-password" /></div>
+        <button type="button" class="primary" id="pairButton" onclick="pairWorker()">Pair Worker</button>
+        <label class="pair-confirm"><input type="checkbox" id="pairConfirmation" />I compared this fingerprint with the Worker screen.</label>
+        <p class="pair-note muted" id="pairFingerprintHelp">Pairing adds a Relay-labeled SSH key to the Worker account. Its displayed fingerprint must match before the key is installed. If needed, the account password is used only for initial authorization and is not saved.</p>
+      </div>
     </div>
     <div class="grid">
       <div class="card">
@@ -151,52 +237,192 @@ HTML = """<!doctype html>
 
   <div id="workerView" style="display:none;">
     <div class="card">
-      <h2>Worker Broadcast &amp; Setup</h2>
+      <h2>Worker readiness</h2>
+      <p class="muted">Start Worker to make this computer available in the background. Relay uses the SSH service and settings already on this computer.</p>
+      <div id="sshReadiness" class="status" role="status" aria-live="polite"><span class="status-dot" aria-hidden="true"></span><span>Checking SSH service…</span></div>
       <pre id="workerInfo">Loading...</pre>
-      <div style="margin-top:10px;">
-        <button class="primary" onclick="runDoctor()">Run Worker Doctor</button>
-      </div>
-      <pre id="workerDoctor" style="margin-top:10px;">Click "Run Worker Doctor" to verify SSH and dependencies.</pre>
+      <p class="setup-note">If Remote Login is off on macOS, Start Worker opens Sharing settings so you can enable it. On Linux, the graphical authorization dialog handles required packages and service setup.</p>
     </div>
   </div>
 </div>
 
 <script>
+const sessionToken = '{{SESSION_TOKEN}}';
 async function api(path, opts) {
-  const r = await fetch(path, opts);
-  return r.json();
+  const method = opts?.method || 'GET';
+  const response = await window.computeRelay.request(path, {
+    method,
+    body: opts?.body ?? (method === 'POST' ? '{}' : null),
+  });
+  if (!response.ok) {
+    const body = response.body || {};
+    throw new Error(body.error || body.message || `Request failed (${response.status})`);
+  }
+  return response.body;
 }
 async function setMode(mode) {
-  await api('/api/mode', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ mode })
-  });
-  refresh();
+  try {
+    await api('/api/mode', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode })
+    });
+    await refresh();
+  } catch (error) {
+    document.getElementById('roleIssue').textContent = error.message;
+  }
 }
-async function connectWorker(target) {
-  const d = await api('/api/connect', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ target })
-  });
-  alert(d.ok ? ('Connected to ' + target) : ('Error: ' + d.error));
-  refresh();
+async function toggleRole() {
+  const running = document.getElementById('roleAction').dataset.running === 'true';
+  const button = document.getElementById('roleAction');
+  const issue = document.getElementById('roleIssue');
+  button.disabled = true;
+  issue.textContent = running ? 'Stopping…' : 'Starting…';
+  let resultMessage = '';
+  try {
+    const result = await api(running ? '/api/role/stop' : '/api/role/start', { method: 'POST' });
+    resultMessage = result.message || '';
+  } catch (error) {
+    resultMessage = error.message;
+  } finally {
+    button.disabled = false;
+    await refresh();
+    if (resultMessage) issue.textContent = resultMessage;
+  }
 }
-async function runDoctor() {
-  document.getElementById('workerDoctor').textContent = 'Running doctor...';
-  const d = await api('/api/doctor', { method: 'POST' });
-  document.getElementById('workerDoctor').textContent = d.output || d.error || 'Done';
+async function connectWorker(target, sshPort) {
+  try {
+    const d = await api('/api/connect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target, ssh_port: sshPort || 22 })
+    });
+    await refresh();
+    document.getElementById('roleIssue').textContent = d.message || 'Worker connection verified.';
+  } catch (error) {
+    document.getElementById('roleIssue').textContent = error.message;
+  }
+}
+async function saveManualTarget() {
+  const target = document.getElementById('manualTarget').value.trim();
+  const port = Number(document.getElementById('manualPort').value);
+  await connectWorker(target, port);
+}
+function preparePair(target, port, fingerprint) {
+  document.getElementById('manualTarget').value = target;
+  document.getElementById('manualPort').value = String(port);
+  document.getElementById('pairFingerprint').value = /^SHA256:[A-Za-z0-9+/]{20,50}$/.test(fingerprint) ? fingerprint : '';
+  document.getElementById('pairConfirmation').checked = false;
+  document.getElementById('pairPassword').value = '';
+  document.getElementById('pairFingerprint').focus();
+}
+async function pairWorker() {
+  const button = document.getElementById('pairButton');
+  const password = document.getElementById('pairPassword');
+  const issue = document.getElementById('roleIssue');
+  button.disabled = true;
+  issue.textContent = 'Verifying the Worker fingerprint and pairing…';
+  try {
+    const result = await api('/api/pair', {
+      method: 'POST',
+      body: JSON.stringify({
+        target: document.getElementById('manualTarget').value.trim(),
+        ssh_port: Number(document.getElementById('manualPort').value),
+        fingerprint: document.getElementById('pairFingerprint').value.trim(),
+        confirmed: document.getElementById('pairConfirmation').checked,
+        password: password.value,
+      })
+    });
+    await refresh();
+    issue.textContent = result.message || 'Worker paired.';
+  } catch (error) {
+    issue.textContent = error.message;
+  } finally {
+    password.value = '';
+    document.getElementById('pairConfirmation').checked = false;
+    button.disabled = false;
+  }
+}
+function appendWorkerCard(container, { hostname, subtitle, fingerprint, onPair, onExisting }) {
+  const card = document.createElement('div');
+  card.className = 'worker-item';
+  const details = document.createElement('div');
+  const name = document.createElement('strong');
+  name.textContent = hostname;
+  const meta = document.createElement('div');
+  meta.className = 'muted';
+  meta.textContent = subtitle;
+  const identity = document.createElement('div');
+  identity.className = 'muted';
+  identity.textContent = 'SSH fingerprint: ' + fingerprint;
+  details.append(name, meta, identity);
+  card.append(details);
+  if (onPair || onExisting) {
+    const actions = document.createElement('div');
+    actions.style.display = 'flex';
+    actions.style.flexWrap = 'wrap';
+    actions.style.gap = '8px';
+    if (onPair) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'primary';
+      button.textContent = 'Pair Worker';
+      button.addEventListener('click', onPair);
+      actions.append(button);
+    }
+    if (onExisting) {
+    const button = document.createElement('button');
+    button.type = 'button';
+      button.textContent = 'Use existing SSH access';
+      button.addEventListener('click', onExisting);
+      actions.append(button);
+    }
+    card.append(actions);
+  }
+  container.append(card);
+}
+function renderWorkerList(container, workers, current) {
+  container.replaceChildren();
+  if (current) {
+    appendWorkerCard(container, {
+      hostname: current.hostname,
+      subtitle: current.target,
+      fingerprint: current.fingerprint,
+    });
+    return;
+  }
+  if (!workers.length) {
+    const empty = document.createElement('p');
+    empty.className = 'muted';
+    empty.textContent = 'No workers are broadcasting yet. Start Worker on the other macOS or Linux computer, or enter its address over your VPN.';
+    container.append(empty);
+    return;
+  }
+  for (const worker of workers) {
+    if (typeof worker.target !== 'string' || typeof worker.hostname !== 'string') continue;
+    const port = Number.isInteger(worker.ssh_port) && worker.ssh_port >= 1 && worker.ssh_port <= 65535 ? worker.ssh_port : 22;
+    appendWorkerCard(container, {
+      hostname: worker.hostname,
+      subtitle: `${String(worker.platform || 'Linux')} · ${worker.target} · SSH ${port}`,
+      fingerprint: String(worker.fingerprint || 'unknown'),
+      onPair: () => preparePair(worker.target, port, String(worker.fingerprint || '')),
+      onExisting: () => connectWorker(worker.target, port),
+    });
+  }
 }
 async function integrateAgent(agent) {
   const el = document.getElementById('integrateStatus');
   el.textContent = 'Configuring ' + agent + '...';
-  const d = await api('/api/integrate', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ agent })
-  });
-  el.textContent = d.ok ? d.message : ('Error: ' + (d.error || d.message || 'Failed'));
+  try {
+    const d = await api('/api/integrate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agent })
+    });
+    el.textContent = d.message + (d.ok ? ' Restart this client to load the tools.' : '');
+  } catch (error) {
+    el.textContent = 'Could not configure ' + agent + ': ' + error.message;
+  }
 }
 let modelsLoaded = false;
 async function loadModels(force) {
@@ -230,12 +456,16 @@ async function runLocalAgent() {
     return;
   }
   out.textContent = 'Running on the worker... this can take several minutes.';
-  const d = await api('/api/local-agent', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body)
-  });
-  out.textContent = d.output || d.error || 'No output.';
+  try {
+    const d = await api('/api/local-agent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    out.textContent = d.output || d.error || 'No output.';
+  } catch (error) {
+    out.textContent = 'The worker task could not start: ' + error.message;
+  }
 }
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function procStatus(p) {
@@ -325,56 +555,83 @@ async function refreshGpu() {
   }
 }
 async function refresh() {
-  const s = await api('/api/state');
+  let s;
+  try {
+    s = await api('/api/state');
+  } catch (error) {
+    document.getElementById('meta').textContent = 'Local app service needs attention';
+    document.getElementById('roleIssue').textContent = error.message;
+    return;
+  }
   document.getElementById('meta').textContent = `${s.hostname} • ${s.os} • IP ${s.ip}`;
-  document.getElementById('btnHost').className = s.mode === 'host' ? 'active' : '';
-  document.getElementById('btnWorker').className = s.mode === 'worker' ? 'active' : '';
+  document.getElementById('btnHost').setAttribute('aria-pressed', s.mode === 'host' ? 'true' : 'false');
+  document.getElementById('btnWorker').setAttribute('aria-pressed', s.mode === 'worker' ? 'true' : 'false');
+  const roleName = s.mode === 'host' ? 'Host' : 'Worker';
+  document.getElementById('roleHeading').textContent = roleName;
+  document.getElementById('roleDescription').textContent = s.mode === 'host'
+    ? 'Connect to another computer and send work to its available resources.'
+    : 'Make this computer available to a Host over your LAN or existing VPN.';
+  const setupGuide = document.getElementById('setupGuide');
+  document.getElementById('setupTitle').textContent = s.mode === 'host' ? 'Connect your computers' : 'Make this computer available';
+  document.getElementById('setupIntro').textContent = s.mode === 'host'
+    ? 'Start Worker on the other computer, then choose it here. Relay verifies the SSH connection before work begins.'
+    : 'Relay prepares the existing SSH service and keeps its Worker service available after the app window closes.';
+  document.getElementById('setupSteps').innerHTML = s.mode === 'host'
+    ? '<li>Start Worker on the computer that will run your project.</li><li>Select it on this LAN, or enter its address over your VPN.</li><li>Verify SSH and the selected agent before sending work.</li>'
+    : '<li>Start Worker and approve any operating system setup prompt.</li><li>Confirm that OpenSSH is reachable on this computer.</li><li>Use the Host app to verify SSH access.</li>';
+  const roleStatus = document.getElementById('roleStatus');
+  roleStatus.className = 'status' + (s.role_running ? (s.mode === 'worker' ? ' ready' : ' active') : '');
+  roleStatus.lastElementChild.textContent = s.role_running ? (s.mode === 'worker' ? 'Available' : 'Scanning') : 'Stopped';
+  const roleAction = document.getElementById('roleAction');
+  roleAction.dataset.running = String(s.role_running);
+  roleAction.textContent = (s.role_running ? 'Stop ' : 'Start ') + roleName;
+  document.getElementById('roleIssue').textContent = s.role_issue || '';
+  const sshReadiness = document.getElementById('sshReadiness');
+  sshReadiness.className = 'status' + (s.ssh_server_ready ? ' ready' : '');
+  sshReadiness.lastElementChild.textContent = s.ssh_server_ready
+    ? `OpenSSH is reachable on port ${s.ssh_setup_port}`
+    : `OpenSSH is not reachable on port ${s.ssh_setup_port}`;
   document.getElementById('hostView').style.display = s.mode === 'host' ? 'block' : 'none';
   document.getElementById('workerView').style.display = s.mode === 'worker' ? 'block' : 'none';
 
   if (s.mode === 'host') {
     const [st, pr, w] = await Promise.all([api('/api/status'), api('/api/processes'), api('/api/workers')]);
+    setupGuide.hidden = false;
+    document.getElementById('setupTitle').textContent = st.ok ? 'SSH access verified' : (s.configured_target ? 'SSH access check' : 'Connect your computers');
+    document.getElementById('setupIntro').textContent = st.ok
+      ? 'Relay reached the saved Worker using this computer’s current OpenSSH settings. Configure your agent below, then restart it to load the tools.'
+      : (s.configured_target
+        ? 'Relay could not reach the saved Worker. Check its address, SSH service, and current OpenSSH access.'
+        : 'Start Worker on the other computer, then select it here or enter its address over your existing VPN.');
+    document.getElementById('setupSteps').innerHTML = st.ok
+      ? '<li>Choose your development agent below.</li><li>Restart that agent so it reloads Compute Relay.</li><li>Check its remote tools before sending work.</li>'
+      : '<li>Start Worker on the other computer.</li><li>Choose it on this LAN, or enter its address over your VPN.</li><li>Verify SSH access before sending work.</li>';
     document.getElementById('hostStatus').textContent = st.output || 'Not connected';
     renderProcesses('procOut', pr);
     const el = document.getElementById('workersList');
     const connected = st.ok;
     const target = (s.configured_target || '').trim();
-    document.getElementById('workersTitle').textContent = connected ? 'Connected Worker' : 'Discovered Workers on LAN';
+    document.getElementById('workersTitle').textContent = connected ? 'Worker connection' : 'Workers on your network';
     if (connected) {
-      const host = (st.output.match(/^Worker:\s*(.+)$/m) || [,'Unknown worker'])[1].trim();
+      const host = (st.output.match(/^Worker:\\s*(.+)$/m) || [,'Unknown worker'])[1].trim();
       const match = (w.workers || []).find(x => x.target === target);
       const fp = match ? match.fingerprint : (s.fingerprint || 'unknown');
       const ip = match ? match.ip : (target.includes('@') ? target.split('@').pop() : target);
-      el.innerHTML = `
-        <div class="worker-item">
-          <div>
-            <strong>${esc(host)}</strong> <span class="muted">(${esc(target || ip || 'configured target')})</span><br/>
-            <span class="muted">Status: connected • SSH Fingerprint: ${esc(fp)}</span>
-          </div>
-          <div style="display:flex;gap:8px;">
-            <button onclick="refresh()">Refresh</button>
-            ${target ? `<button class="primary" onclick="connectWorker('${esc(target)}')">Reconnect</button>` : ''}
-          </div>
-        </div>`;
-    } else if (!(w.workers || []).length) {
-      el.innerHTML = '<div class="muted">No workers broadcasting on LAN yet. Start Compute Relay in Worker Mode on your Linux machine.</div>';
+      renderWorkerList(el, [], {
+        hostname: host,
+        target: target || ip || 'saved worker',
+        fingerprint: fp,
+      });
     } else {
-      el.innerHTML = w.workers.map(x => `
-        <div class="worker-item">
-          <div>
-            <strong>${esc(x.hostname)}</strong> <span class="muted">(${esc(x.target)})</span><br/>
-            <span class="muted">SSH Fingerprint: ${esc(x.fingerprint)}</span>
-          </div>
-          <button class="primary" onclick="connectWorker('${esc(x.target)}')">Connect &amp; Setup</button>
-        </div>
-      `).join('');
+      renderWorkerList(el, Array.isArray(w.workers) ? w.workers : [], null);
     }
     refreshGpu();
     if (connected) loadModels(false);
   } else {
+    setupGuide.hidden = Boolean(s.role_running);
     document.getElementById('workerInfo').textContent =
       `Beacon: ${s.beacon_running ? 'Broadcasting on LAN (UDP 45454)' : 'Stopped'}\n` +
-      `Target: ${s.user}@${s.ip}\n` +
+      `Target: ${s.user}@${s.ip}:${s.ssh_port}\n` +
       `SSH Fingerprint: ${s.fingerprint}`;
   }
 }
@@ -434,45 +691,100 @@ def gpu_snapshot() -> dict:
     return body
 
 
-def apply_mode(mode: str) -> None:
+def persist_role_state(mode: str, running: bool) -> None:
+    with config_lock(CONFIG_PATH):
+        config = read_json_object(CONFIG_PATH)
+        config["selected_role"] = mode
+        config["role_running"] = running
+        atomic_write_json(CONFIG_PATH, config, mode=0o600)
+
+
+def apply_mode(mode: str) -> tuple[bool, str]:
+    if STATE["running"] and mode != STATE["mode"]:
+        return False, "Stop the current role before switching this machine."
+    try:
+        persist_role_state(mode, STATE["running"])
+    except (OSError, ValueError) as error:
+        return False, f"Role preference was not saved: {error}"
     STATE["mode"] = mode
+    return True, f"Selected {mode.title()} mode."
+
+
+def start_role() -> tuple[bool, str]:
+    mode = STATE["mode"]
+    if STATE["running"]:
+        return True, f"{mode.title()} is already running."
     if mode == "worker":
-        SCANNER.stop()
-        BEACON.start()
+        ok, message = lifecycle.start_worker()
+        if not ok:
+            STATE["issue"] = message
+            return False, message
     else:
-        BEACON.stop()
         SCANNER.start()
+    try:
+        persist_role_state(mode, True)
+    except (OSError, ValueError) as error:
+        if mode == "worker":
+            lifecycle.stop_worker()
+        else:
+            SCANNER.stop()
+        return False, f"{mode.title()} did not start because its state could not be saved: {error}"
+    STATE.update(running=True, issue="")
+    return True, f"{mode.title()} is running."
 
 
-def connect_to_worker(target: str) -> tuple[bool, str]:
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    cfg = {}
-    if CONFIG_PATH.exists():
-        try:
-            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            cfg = {}
-    cfg["target"] = target
-    cfg.setdefault("remote_workdir", "~/compute-handoff-work")
-    CONFIG_PATH.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-
-    # Ensure Antigravity MCP config has compute_relay
-    if AGY_MCP_PATH.parent.exists():
-        mcp = {}
-        if AGY_MCP_PATH.exists():
+def stop_role() -> tuple[bool, str]:
+    mode = STATE["mode"]
+    if mode == "worker":
+        ok, message = lifecycle.stop_worker()
+        if not ok:
             try:
-                mcp = json.loads(AGY_MCP_PATH.read_text(encoding="utf-8"))
-            except Exception:
-                mcp = {}
-        servers = mcp.setdefault("mcpServers", {})
-        if "compute_relay" not in servers:
-            servers["compute_relay"] = {
-                "command": str(pathlib.Path.home() / ".local" / "bin" / "compute-handoff"),
-                "args": ["mcp"],
-                "disabled": False,
-            }
-            AGY_MCP_PATH.write_text(json.dumps(mcp, indent=2) + "\n", encoding="utf-8")
-    return True, f"Configured target {target}"
+                persist_role_state(mode, False)
+            except (OSError, ValueError) as error:
+                message += f" The stopped state could not be saved: {error}"
+            STATE.update(running=False, issue=message)
+            return False, message
+    else:
+        SCANNER.stop()
+    try:
+        persist_role_state(mode, False)
+    except (OSError, ValueError) as error:
+        STATE.update(running=False, issue=f"Stopped, but the saved role state could not be updated: {error}")
+        return False, STATE["issue"]
+    STATE.update(running=False, issue="")
+    return True, message if mode == "worker" else f"{mode.title()} stopped."
+
+
+def connect_to_worker(target: str, ssh_port: int = 22) -> tuple[bool, str]:
+    if not isinstance(target, str) or not re.fullmatch(r"[A-Za-z0-9_.@-]+", target) or target.startswith("-"):
+        return False, "Worker target must be an SSH alias or user@host."
+    if isinstance(ssh_port, bool) or not isinstance(ssh_port, int) or not 1 <= ssh_port <= 65535:
+        return False, "SSH port must be an integer from 1 to 65535."
+    try:
+        with config_lock(CONFIG_PATH):
+            original = read_json_object(CONFIG_PATH)
+        previous_target = (original.get("ssh_host") or original.get("target") or "", original.get("ssh_port", 22))
+        candidate = {**original, "ssh_host": target, "ssh_port": ssh_port,
+                     "remote_workdir": original.get("remote_workdir") or "~/compute-handoff-work"}
+        from compute_handoff import request_worker
+        response = request_worker(candidate, {"op": "status"})
+        if response.get("ok") is not True:
+            return False, str(response.get("error") or "SSH reached the target, but it is not a ready Compute Relay Worker.")
+        with config_lock(CONFIG_PATH):
+            current = read_json_object(CONFIG_PATH)
+            current_target = (current.get("ssh_host") or current.get("target") or "", current.get("ssh_port", 22))
+            if current_target != previous_target:
+                return False, "The saved Worker changed during this check. Review it and retry."
+            current["target"] = target
+            current["ssh_host"] = target
+            current["ssh_port"] = ssh_port
+            current.setdefault("remote_workdir", "~/compute-handoff-work")
+            atomic_write_json(CONFIG_PATH, current, mode=0o600)
+    except SystemExit as error:
+        return False, str(error) or "Could not verify SSH access to this Worker."
+    except (OSError, ValueError) as error:
+        return False, f"Worker settings were not saved: {error}"
+    return True, f"Verified SSH and Compute Relay Worker status for {target}. This uses the SSH trust settings already on this computer."
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -487,12 +799,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _trusted_request(self) -> bool:
+        host = self.headers.get("Host", "")
+        expected_host = f"127.0.0.1:{self.server.server_address[1]}"
+        origin = self.headers.get("Origin")
+        if host != expected_host or (origin and origin != f"http://{expected_host}"):
+            return False
+        token = os.environ.get("COMPUTE_RELAY_SESSION_TOKEN", "")
+        supplied = self.headers.get("X-Compute-Relay-Token", "")
+        return bool(token) and hmac.compare_digest(token, supplied)
+
     def do_GET(self) -> None:
         path = urllib.parse.urlparse(self.path).path
+        if not self._trusted_request():
+            self._send_json({"error": "Unauthorized local app request"}, status=403)
+            return
         if path == "/":
             body = HTML.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Security-Policy", "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -503,18 +831,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             cfg = {}
             if CONFIG_PATH.exists():
                 try:
-                    cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-                except Exception:
-                    cfg = {}
+                    cfg = read_json_object(CONFIG_PATH)
+                except (OSError, ValueError) as error:
+                    STATE["issue"] = f"Configuration needs attention: {error}"
+            role_running = STATE["running"] if STATE["mode"] == "host" else lifecycle.worker_is_running()
+            STATE["running"] = role_running
             self._send_json({
                 "mode": STATE["mode"],
+                "role_running": role_running,
+                "role_issue": STATE["issue"],
                 "hostname": socket.gethostname(),
                 "os": f"{platform.system()} {platform.release()}",
                 "ip": get_local_ip(),
                 "user": getpass.getuser(),
                 "fingerprint": get_ssh_fingerprint(),
-                "beacon_running": BEACON.is_running(),
+                "beacon_running": role_running and STATE["mode"] == "worker",
+                "ssh_server_ready": lifecycle.ssh_server_ready(worker_ssh_port()),
+                "ssh_setup_port": worker_ssh_port(),
                 "configured_target": (cfg.get("target") or cfg.get("ssh_host") or ""),
+                "configured_ssh_port": cfg.get("ssh_port", 22),
+                "ssh_port": worker_ssh_port(),
             })
             return
 
@@ -543,27 +879,63 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._send_json({"error": "Not found"}, status=404)
 
     def do_POST(self) -> None:
+        if not self._trusted_request():
+            self._send_json({"ok": False, "error": "Unauthorized local app request"}, status=403)
+            return
         path = urllib.parse.urlparse(self.path).path
-        length = int(self.headers.get("Content-Length", "0"))
-        raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else "{}"
-        payload = json.loads(raw or "{}")
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 0 or length > 65536:
+                raise ValueError("Request is too large")
+            raw = self.rfile.read(length).decode("utf-8", errors="strict") if length else "{}"
+            payload = json.loads(raw or "{}")
+            if not isinstance(payload, dict):
+                raise ValueError("Request must be a JSON object")
+        except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as error:
+            self._send_json({"ok": False, "error": str(error)}, status=400)
+            return
 
         if path == "/api/mode":
             mode = payload.get("mode", "host")
             if mode not in ("host", "worker"):
                 self._send_json({"ok": False, "error": "Invalid mode"}, status=400)
                 return
-            apply_mode(mode)
-            self._send_json({"ok": True, "mode": mode})
+            ok, message = apply_mode(mode)
+            self._send_json({"ok": ok, "mode": STATE["mode"], "message": message}, status=200 if ok else 409)
+            return
+
+        if path == "/api/role/start":
+            ok, message = start_role()
+            self._send_json({"ok": ok, "message": message}, status=200 if ok else 409)
+            return
+
+        if path == "/api/role/stop":
+            ok, message = stop_role()
+            self._send_json({"ok": ok, "message": message}, status=200 if ok else 409)
             return
 
         if path == "/api/connect":
-            target = payload.get("target", "").strip()
-            if not target:
+            target = payload.get("target")
+            if not isinstance(target, str) or not target.strip():
                 self._send_json({"ok": False, "error": "Missing target"}, status=400)
                 return
-            ok, msg = connect_to_worker(target)
-            self._send_json({"ok": ok, "message": msg})
+            ok, msg = connect_to_worker(target.strip(), payload.get("ssh_port", 22))
+            self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
+            return
+
+        if path == "/api/pair":
+            target = payload.get("target")
+            fingerprint = payload.get("fingerprint")
+            confirmed = payload.get("confirmed")
+            password = payload.get("password", "")
+            if not isinstance(target, str) or not target.strip():
+                self._send_json({"ok": False, "error": "Enter the Worker address in user@host format."}, status=400)
+                return
+            ok, msg = pairing.pair_worker(
+                target.strip(), payload.get("ssh_port", 22), fingerprint, confirmed, password,
+                config_path=CONFIG_PATH,
+            )
+            self._send_json({"ok": ok, "message": msg, "error": None if ok else msg}, status=200 if ok else 400)
             return
 
         if path == "/api/doctor":
@@ -573,7 +945,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/integrate":
             agent = str(payload.get("agent", "")).strip().lower()
-            ok, msg = integrate_agent(agent)
+            try:
+                ok, msg = integrate_agent(agent)
+            except (OSError, ValueError, RuntimeError) as error:
+                ok, msg = False, str(error)
             self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
             return
 
@@ -605,63 +980,473 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._send_json({"error": "Not found"}, status=404)
 
 
+A2A_METHODS = {
+    "SendMessage": "a2a_submit",
+    "message/send": "a2a_submit",
+    "GetTask": "a2a_get",
+    "tasks/get": "a2a_get",
+    "ListTasks": "a2a_list",
+    "tasks/list": "a2a_list",
+    "CancelTask": "a2a_cancel",
+    "tasks/cancel": "a2a_cancel",
+}
+A2A_PORT = int(os.environ.get("COMPUTE_RELAY_A2A_PORT", "8767"))
+A2A_RUNNING = {"active": False}
+A2A_SERVER = None
+A2A_STOP = threading.Event()
+A2A_DEFAULT_LIMITS = {
+    "min_available_mib": 1536,
+    "min_free_gib": 2.0,
+    "max_load_per_cpu": 1.0,
+    "min_battery_percent": 30,
+}
+
+
+def _config() -> dict:
+    if CONFIG_PATH.exists():
+        try:
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            pass
+    return {}
+
+
+def a2a_workspace() -> str:
+    return _config().get("remote_workdir") or "~/compute-handoff-work"
+
+
+def a2a_limits() -> dict:
+    limits = _config().get("limits")
+    return {**A2A_DEFAULT_LIMITS, **(limits if isinstance(limits, dict) else {})}
+
+
+def run_worker_op(payload: dict, timeout: int = 60) -> dict:
+    request = {"workspace": a2a_workspace(), "limits": a2a_limits(), **payload}
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "compute_relay_worker.py")],
+            input=json.dumps(request), capture_output=True, text=True, timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return {"ok": False, "error": "Worker operation failed: " + str(error)}
+    lines = (proc.stdout or "").strip().splitlines()
+    if not lines:
+        return {"ok": False, "error": (proc.stderr or "Worker returned no output").strip()[:2000]}
+    try:
+        return json.loads(lines[-1])
+    except ValueError:
+        return {"ok": False, "error": "Worker returned invalid JSON"}
+
+
+def a2a_token() -> str | None:
+    return run_worker_op({"op": "a2a_token"}, timeout=15).get("token")
+
+
+def a2a_rpc_payload(method: str, params: dict) -> dict | None:
+    op = A2A_METHODS.get(method)
+    if op is None:
+        return None
+    params = params if isinstance(params, dict) else {}
+    if op == "a2a_submit":
+        return {"op": op, "message": params.get("message")}
+    if op in ("a2a_get", "a2a_cancel"):
+        return {"op": op, "task_id": params.get("id")}
+    return {
+        "op": op,
+        "state": params.get("status"),
+        "limit": params.get("pageSize"),
+        "context_id": params.get("contextId"),
+    }
+
+
+def a2a_rpc_result(method: str, result: dict):
+    if result.get("ok", True) is False:
+        error = str(result.get("error") or "request failed")
+        code = -32602 if method in ("SendMessage", "message/send") or error == "Task not found" else -32603
+        return None, error, code
+    if A2A_METHODS.get(method) == "a2a_list":
+        tasks = result.get("tasks", [])
+        return {"tasks": tasks, "nextPageToken": "", "pageSize": len(tasks), "totalSize": len(tasks)}, None, None
+    return result.get("task", result), None, None
+
+
+class A2AHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+    def _send_json(self, data: dict, status: int = 200) -> None:
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _rpc_error(self, request_id, code: int, message: str, status: int = 200) -> None:
+        self._send_json({"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}, status)
+
+    def _authorized(self) -> bool:
+        token = a2a_token()
+        supplied = self.headers.get("X-Compute-Relay-Token", "")
+        if not supplied:
+            auth = self.headers.get("Authorization", "")
+            if auth.lower().startswith("bearer "):
+                supplied = auth[7:].strip()
+        return bool(token) and hmac.compare_digest(supplied, token)
+
+    def _card_url(self) -> str:
+        host = self.headers.get("Host", "")
+        if not re.fullmatch(r"[A-Za-z0-9.:\[\]-]+", host or ""):
+            host = f"{get_local_ip()}:{A2A_PORT}"
+        return "http://" + host + "/"
+
+    def do_GET(self) -> None:
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/.well-known/agent-card.json":
+            self._send_json(run_worker_op({"op": "a2a_card", "url": self._card_url()}))
+            return
+        self._send_json({"error": "Not found"}, status=404)
+
+    def do_POST(self) -> None:
+        path = urllib.parse.urlparse(self.path).path
+        if path not in ("/", "/a2a"):
+            self._send_json({"error": "Not found"}, status=404)
+            return
+        if not self._authorized():
+            self._rpc_error(None, -32600, "Unauthorized", status=401)
+            return
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            self._rpc_error(None, -32700, "Parse error")
+            return
+        if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0" or not isinstance(payload.get("method"), str):
+            self._rpc_error(payload.get("id") if isinstance(payload, dict) else None, -32600, "Invalid Request")
+            return
+        request_id = payload.get("id")
+        method = payload["method"]
+        op_payload = a2a_rpc_payload(method, payload.get("params"))
+        if op_payload is None:
+            self._rpc_error(request_id, -32601, "Method not found")
+            return
+        result = run_worker_op(op_payload, timeout=60)
+        body, error, code = a2a_rpc_result(method, result)
+        if error is not None:
+            self._rpc_error(request_id, code, error)
+            return
+        self._send_json({"jsonrpc": "2.0", "id": request_id, "result": body})
+
+
+def a2a_run_task(task_id: str) -> None:
+    try:
+        result = run_worker_op({"op": "a2a_run", "task_id": task_id}, timeout=7500)
+        print(f"A2A task {task_id}: {result.get('task', {}).get('status', {}).get('state', 'error')}")
+    finally:
+        A2A_RUNNING["active"] = False
+
+
+def a2a_queue_loop() -> None:
+    while not A2A_STOP.wait(5):
+        try:
+            if A2A_RUNNING["active"]:
+                continue
+            listing = run_worker_op({"op": "a2a_list", "state": "TASK_STATE_SUBMITTED", "limit": 100}, timeout=30)
+            for task in listing.get("tasks", []):
+                if (task.get("metadata") or {}).get("assigned_to") == "worker":
+                    A2A_RUNNING["active"] = True
+                    threading.Thread(target=a2a_run_task, args=(task["id"],), daemon=True).start()
+                    break
+        except Exception:
+            continue
+
+
+def start_a2a_server():
+    A2A_STOP.clear()
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", A2A_PORT), A2AHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=a2a_queue_loop, daemon=True).start()
+    print(f"A2A agent endpoint on http://127.0.0.1:{A2A_PORT}")
+    return server
+
+
+def worker_service_main() -> int:
+    if not lifecycle.ssh_server_ready(worker_ssh_port()):
+        print("SSH service is not reachable on the configured local port.", file=sys.stderr)
+        return 1
+    active, message = lifecycle.set_worker_service_active(True)
+    if not active:
+        print(message, file=sys.stderr)
+        return 1
+    server = None
+    try:
+        BEACON.start()
+        try:
+            server = start_a2a_server()
+        except OSError as error:
+            print(f"Optional A2A endpoint is unavailable: {error}", file=sys.stderr)
+        stopped = threading.Event()
+        import signal
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(signum, lambda *_: stopped.set())
+        while not stopped.wait(1):
+            pass
+    finally:
+        A2A_STOP.set()
+        BEACON.stop()
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        lifecycle.set_worker_service_active(False)
+    return 0
+
+
+def load_saved_role() -> None:
+    try:
+        config = read_json_object(CONFIG_PATH)
+    except (OSError, ValueError) as error:
+        STATE["issue"] = f"Configuration needs attention: {error}"
+        config = {}
+    mode = config.get("selected_role")
+    if mode in ("host", "worker"):
+        STATE["mode"] = mode
+    if STATE["mode"] == "worker":
+        STATE["running"] = lifecycle.worker_is_running()
+    elif config.get("role_running") is True:
+        SCANNER.start()
+        STATE["running"] = SCANNER.is_running()
+
+
 def integrate_agent(agent: str) -> tuple[bool, str]:
     """Install compute-handoff skill (when applicable) and register compute_relay MCP server."""
     handoff_script = str(ROOT / "compute_handoff.py")
+    mcp_args = [handoff_script, "--config", str(CONFIG_PATH), "mcp"]
     skill_src = ROOT / "skills" / "compute-handoff" / "SKILL.md"
     home = pathlib.Path.home()
+
+    def _verify_mcp_server() -> tuple[bool, str]:
+        if not CONFIG_PATH.is_file():
+            return False, "Pair a Worker first. Relay checks the MCP server using the saved Worker settings."
+        client = {"name": "Compute Relay setup", "version": "1.0.0"}
+        request_meta = {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": client,
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }
+        def _read_response(process: subprocess.Popen, expected_id: int) -> dict:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                readable, _, _ = select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))
+                if not readable:
+                    raise TimeoutError("MCP server did not respond in time")
+                line = process.stdout.readline()
+                if not line:
+                    raise ValueError("MCP server closed its output stream")
+                try:
+                    response = json.loads(line)
+                except json.JSONDecodeError as error:
+                    raise ValueError("MCP server printed output that is not valid JSON-RPC") from error
+                if isinstance(response, dict) and response.get("id") == expected_id:
+                    return response
+            raise TimeoutError("MCP server did not respond in time")
+
+        process = None
+        try:
+            process = subprocess.Popen(
+                [sys.executable, *mcp_args],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, bufsize=1,
+            )
+            process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2026-07-28", "capabilities": {}, "clientInfo": client,
+            }}) + "\n")
+            process.stdin.flush()
+            init_response = _read_response(process, 1)
+            process.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+            process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {"_meta": request_meta}}) + "\n")
+            process.stdin.flush()
+            list_response = _read_response(process, 2)
+            process.stdin.close()
+            process.wait(timeout=5)
+            stderr = process.stderr.read()
+        except (OSError, ValueError, TimeoutError, subprocess.SubprocessError) as error:
+            detail = ""
+            if process is not None:
+                try:
+                    if process.stdin and not process.stdin.closed:
+                        process.stdin.close()
+                    process.wait(timeout=1)
+                    detail = process.stderr.read().strip()[-1000:]
+                except (OSError, subprocess.SubprocessError):
+                    process.kill()
+                    process.wait()
+                for stream in (process.stdout, process.stderr):
+                    if stream and not stream.closed:
+                        stream.close()
+            return False, f"MCP server check failed: {error}" + (f" ({detail})" if detail else "")
+        finally:
+            if process is not None:
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    if stream and not stream.closed:
+                        stream.close()
+        initialized = init_response.get("result", {})
+        listed = list_response.get("result", {})
+        if not isinstance(initialized, dict) or not isinstance(listed, dict):
+            return False, "MCP server returned an invalid initialization or tool-list response."
+        tools = listed.get("tools") if isinstance(listed, dict) else None
+        server_info = initialized.get("serverInfo")
+        if process.returncode or "error" in init_response or "error" in list_response:
+            detail = stderr.strip()[-1000:]
+            return False, "MCP server returned an error during setup." + (f" {detail}" if detail else "")
+        if (initialized.get("protocolVersion") != "2026-07-28" or
+                not isinstance(server_info, dict) or server_info.get("name") != "compute-relay" or
+                not isinstance(tools, list) or not tools or
+                listed.get("resultType") != "complete" or
+                not isinstance(listed.get("ttlMs"), (int, float)) or
+                listed.get("cacheScope") not in ("public", "private")):
+            return False, "MCP server did not complete initialization and return a valid tool list."
+        return True, f"MCP server verified with {len(tools)} tools."
+
+    if agent not in ("antigravity", "codex", "claude", "vscode", "opencode"):
+        return False, f"Unknown agent: {agent}"
+    verified, verification_message = _verify_mcp_server()
+    if not verified:
+        return False, verification_message
 
     def _copy_skill(dest_dir: pathlib.Path) -> str:
         if not skill_src.exists():
             return f"skill source missing at {skill_src}"
+        if dest_dir.is_symlink():
+            raise ValueError(f"Refusing to install into symlinked skill directory: {dest_dir}")
         dest_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(skill_src, dest_dir / "SKILL.md")
-        return f"skill -> {dest_dir / 'SKILL.md'}"
+        target = dest_dir / "SKILL.md"
+        if target.is_symlink():
+            raise ValueError(f"Refusing to replace symlinked skill file: {target}")
+        source = skill_src.read_text(encoding="utf-8")
+        if target.exists() and target.read_text(encoding="utf-8") != source:
+            backup = target.with_name(target.name + ".backup-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
+            suffix = 1
+            while backup.exists():
+                backup = target.with_name(target.name + f".backup-{suffix}")
+                suffix += 1
+            shutil.copy2(target, backup)
+        atomic_write_text(target, source)
+        return f"skill -> {target}"
 
     def _update_json(cfg_path: pathlib.Path, key: str, entry: dict) -> str:
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        data = {}
-        if cfg_path.exists():
-            try:
-                data = json.loads(cfg_path.read_text(encoding="utf-8") or "{}")
-            except Exception:
-                data = {}
-        section = data.setdefault(key, {})
-        section["compute_relay"] = entry
-        cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        with config_lock(cfg_path):
+            data = read_json_object(cfg_path)
+            section = data.setdefault(key, {})
+            if not isinstance(section, dict):
+                raise ValueError(f"{key} must be a JSON object in {cfg_path}")
+            previous = section.get("compute_relay", {})
+            if not isinstance(previous, dict):
+                raise ValueError(f"compute_relay entry must be an object in {cfg_path}")
+            section["compute_relay"] = {**previous, **entry}
+            atomic_write_json(cfg_path, data)
         return f"mcp -> {cfg_path}"
+
+    def _update_codex_toml(cfg_path: pathlib.Path, command: str, arguments: list[str]) -> None:
+        try:
+            import tomllib
+        except ImportError as error:
+            raise RuntimeError("Codex integration requires the app's Python 3.11 or newer runtime.") from error
+        with config_lock(cfg_path):
+            existing = cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else ""
+            parsed = tomllib.loads(existing)
+            servers = parsed.get("mcp_servers", {})
+            if not isinstance(servers, dict):
+                raise ValueError(f"mcp_servers must be a TOML table in {cfg_path}")
+            previous = servers.get("compute_relay", {})
+            if not isinstance(previous, dict):
+                raise ValueError(f"compute_relay must be a TOML table in {cfg_path}")
+
+            lines = existing.splitlines()
+            section = re.compile(r'^\s*\[mcp_servers\.(?:"compute_relay"|compute_relay)\]\s*(?:#.*)?$')
+            start = next((i for i, line in enumerate(lines) if section.fullmatch(line)), None)
+            values = [f"command = {json.dumps(command)}", f"args = {json.dumps(arguments)}"]
+
+            def assignment_end(index: int, limit: int) -> int:
+                depth = 0
+                quote = None
+                escaped = False
+                for current in range(index, limit):
+                    line = lines[current]
+                    if '"""' in line or "'''" in line:
+                        raise ValueError(f"The existing Compute Relay TOML entry uses an unsupported multiline string: {cfg_path}")
+                    value = line.partition("=")[2] if current == index else line
+                    for character in value:
+                        if quote:
+                            if escaped:
+                                escaped = False
+                            elif character == "\\" and quote == '"':
+                                escaped = True
+                            elif character == quote:
+                                quote = None
+                            continue
+                        if character == "#":
+                            break
+                        if character in ('"', "'"):
+                            quote = character
+                        elif character == "[":
+                            depth += 1
+                        elif character == "]":
+                            depth -= 1
+                    if depth <= 0 and quote is None:
+                        return current + 1
+                raise ValueError(f"The existing Compute Relay TOML entry is incomplete: {cfg_path}")
+
+            if start is None:
+                if previous:
+                    raise ValueError(f"compute_relay is configured in an unsupported TOML form: {cfg_path}")
+                block = "\n[mcp_servers.compute_relay]\n" + "\n".join(values) + "\n"
+                candidate = existing.rstrip() + block
+                tomllib.loads(candidate)
+                atomic_write_text(cfg_path, candidate)
+                return
+
+            end = next((i for i in range(start + 1, len(lines)) if re.match(r"^\s*\[", lines[i])), len(lines))
+            remove = set()
+            index = start + 1
+            while index < end:
+                if re.match(r"^\s*(?:command|args)\s*=", lines[index]):
+                    assignment_stop = assignment_end(index, end)
+                    remove.update(range(index, assignment_stop))
+                    index = assignment_stop
+                else:
+                    index += 1
+            body = [line for index, line in enumerate(lines[start + 1:end], start + 1) if index not in remove]
+            lines[start + 1:end] = values + body
+            candidate = "\n".join(lines).rstrip() + "\n"
+            tomllib.loads(candidate)
+            atomic_write_text(cfg_path, candidate)
 
     if agent == "antigravity":
         s_msg = _copy_skill(home / ".agents" / "skills" / "compute-handoff")
         m_msg = _update_json(
             AGY_MCP_PATH,
             "mcpServers",
-            {"command": sys.executable, "args": [handoff_script]},
+            {"command": sys.executable, "args": mcp_args},
         )
-        return True, f"Antigravity configured ({s_msg}; {m_msg})"
+        return True, f"Antigravity configured ({s_msg}; {m_msg}; {verification_message})"
 
     if agent == "codex":
         s_msg = _copy_skill(home / ".codex" / "skills" / "compute-handoff")
         codex_cfg = home / ".codex" / "config.toml"
-        codex_cfg.parent.mkdir(parents=True, exist_ok=True)
-        existing = codex_cfg.read_text(encoding="utf-8") if codex_cfg.exists() else ""
-        if "[mcp_servers.compute_relay]" not in existing:
-            block = (
-                f'\n[mcp_servers.compute_relay]\n'
-                f'command = "{sys.executable}"\n'
-                f'args = ["{handoff_script}"]\n'
-            )
-            codex_cfg.write_text(existing.rstrip() + "\n" + block, encoding="utf-8")
-        return True, f"Codex configured ({s_msg}; mcp -> {codex_cfg})"
+        _update_codex_toml(codex_cfg, sys.executable, mcp_args)
+        return True, f"Codex configured ({s_msg}; mcp -> {codex_cfg}; {verification_message})"
 
     if agent == "claude":
         s_msg = _copy_skill(home / ".claude" / "skills" / "compute-handoff")
         m_msg = _update_json(
             home / ".claude.json",
             "mcpServers",
-            {"command": sys.executable, "args": [handoff_script]},
+            {"command": sys.executable, "args": mcp_args},
         )
-        return True, f"Claude configured ({s_msg}; {m_msg})"
+        return True, f"Claude configured ({s_msg}; {m_msg}; {verification_message})"
 
     if agent == "vscode":
         if platform.system() == "Darwin":
@@ -671,34 +1456,48 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
         m_msg = _update_json(
             vscode_mcp,
             "servers",
-            {"type": "stdio", "command": sys.executable, "args": [handoff_script]},
+            {"type": "stdio", "command": sys.executable, "args": mcp_args},
         )
-        return True, f"VS Code Copilot configured ({m_msg})"
+        return True, f"VS Code Copilot configured ({m_msg}; {verification_message})"
 
     if agent == "opencode":
         s_msg = _copy_skill(home / ".config" / "opencode" / "skills" / "compute-handoff")
         m_msg = _update_json(
             home / ".config" / "opencode" / "opencode.json",
             "mcp",
-            {"type": "local", "command": [sys.executable, handoff_script], "enabled": True},
+            {"type": "local", "command": [sys.executable, *mcp_args], "enabled": True},
         )
-        return True, f"OpenCode configured ({s_msg}; {m_msg})"
+        return True, f"OpenCode configured ({s_msg}; {m_msg}; {verification_message})"
 
     return False, f"Unknown agent: {agent}"
 
 
 def main() -> int:
+    global A2A_SERVER
     parser = argparse.ArgumentParser(description="Compute Relay Host/Worker App")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8766)
-    parser.add_argument("--mode", choices=["host", "worker"], default=STATE["mode"])
+    parser.add_argument("--mode", choices=["host", "worker"])
+    parser.add_argument("--worker-service", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
+    os.environ.setdefault("COMPUTE_RELAY_SESSION_TOKEN", secrets.token_hex(32))
 
-    apply_mode(args.mode)
+    if args.worker_service:
+        return worker_service_main()
+    load_saved_role()
+    if args.mode:
+        ok, message = apply_mode(args.mode)
+        if not ok:
+            print(message, file=sys.stderr)
+            return 2
     server = http.server.ThreadingHTTPServer((args.host, args.port), Handler)
     url = f"http://{args.host}:{args.port}"
-    print(f"Compute Relay App ({args.mode} mode) running at {url}")
+    if args.port == 0:
+        url = f"http://{args.host}:{server.server_port}"
+        print(f"COMPUTE_RELAY_READY={json.dumps({'port': server.server_port})}", flush=True)
+    else:
+        print(f"Compute Relay App ({args.mode} mode) running at {url}")
     if not args.no_browser:
         webbrowser.open(url)
     try:
@@ -709,6 +1508,10 @@ def main() -> int:
         BEACON.stop()
         SCANNER.stop()
         server.server_close()
+        A2A_STOP.set()
+        if A2A_SERVER is not None:
+            A2A_SERVER.shutdown()
+            A2A_SERVER.server_close()
     return 0
 
 

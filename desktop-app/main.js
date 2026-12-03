@@ -1,75 +1,217 @@
-const { app, BrowserWindow } = require("electron");
+const { app, BrowserWindow, ipcMain } = require("electron");
 const { spawn } = require("child_process");
+const crypto = require("crypto");
+const fs = require("fs");
 const path = require("path");
-const http = require("http");
 
-const PORT = 8766;
-let pyProc = null;
+let backend = null;
 let mainWindow = null;
+let backendPort = null;
+let backendToken = null;
+let startupError = "";
+let stderrTail = "";
+let starting = null;
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (!mainWindow) return createWindow();
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  });
+
+  app.whenReady().then(createWindow);
+  app.on("activate", () => {
+    if (!mainWindow) createWindow();
+  });
+  app.on("before-quit", () => {
+    app.isQuitting = true;
+    stopBackend();
+  });
+  app.on("window-all-closed", () => {
+    // The backend stays available while the app is closed to its window.
+  });
+}
+
+ipcMain.handle("compute-relay:retry", async () => {
+  stopBackend();
+  try {
+    const port = await startBackend();
+    await loadRelayDocument(port);
+    return { ok: true };
+  } catch (error) {
+    startupError = error.message;
+    await showStartupError(error);
+    return { ok: false };
+  }
+});
+
+const API_ROUTES = new Map([
+  ["GET /api/state", true], ["GET /api/workers", true], ["GET /api/status", true],
+  ["GET /api/processes", true], ["GET /api/gpu", true], ["GET /api/local-models", true],
+  ["POST /api/mode", true], ["POST /api/role/start", true], ["POST /api/role/stop", true],
+  ["POST /api/connect", true], ["POST /api/pair", true], ["POST /api/doctor", true], ["POST /api/integrate", true],
+  ["POST /api/local-agent", true],
+]);
+
+ipcMain.handle("compute-relay:api", async (event, request) => {
+  const pageUrl = `http://127.0.0.1:${backendPort}/`;
+  if (!mainWindow || event.sender !== mainWindow.webContents ||
+      event.senderFrame?.url !== pageUrl || mainWindow.webContents.getURL() !== pageUrl) {
+    throw new Error("This app request is not authorized.");
+  }
+  const method = request?.method === "POST" ? "POST" : "GET";
+  const route = typeof request?.path === "string" ? request.path : "";
+  if (!API_ROUTES.has(`${method} ${route}`)) throw new Error("This app action is not available.");
+  if (method === "POST" && (typeof request.body !== "string" || Buffer.byteLength(request.body) > 65536)) {
+    throw new Error("This app request is invalid or too large.");
+  }
+  const response = await fetch(`http://127.0.0.1:${backendPort}${route}`, {
+    method,
+    headers: { "X-Compute-Relay-Token": backendToken, ...(method === "POST" ? { "Content-Type": "application/json" } : {}) },
+    ...(method === "POST" ? { body: request.body } : {}),
+  });
+  return { ok: response.ok, status: response.status, body: await response.json() };
+});
+
+function loadRelayDocument(port) {
+  return mainWindow.loadURL(`http://127.0.0.1:${port}/`, {
+    extraHeaders: `X-Compute-Relay-Token: ${backendToken}\r\n`,
+  });
+}
 
 function getRelayRoot() {
-  if (app.isPackaged) {
-    return path.join(process.resourcesPath, "relay");
+  return app.isPackaged
+    ? path.join(process.resourcesPath, "relay")
+    : path.resolve(__dirname, "..");
+}
+
+function getPythonBin() {
+  if (!app.isPackaged) {
+    return process.env.COMPUTE_RELAY_PYTHON || "python3";
   }
-  return path.resolve(__dirname, "..");
+  const executable = process.platform === "win32" ? "python.exe" : "python3";
+  const bundled = path.join(getRelayRoot(), "runtime", "bin", executable);
+  if (!fs.existsSync(bundled)) {
+    throw new Error("The installed Python runtime is missing. Choose Repair to restore the app runtime.");
+  }
+  return bundled;
 }
 
 function startBackend() {
-  const relayRoot = getRelayRoot();
-  const script = path.join(relayRoot, "app", "relay_app.py");
-  const pythonBin = process.platform === "win32" ? "python" : "python3";
-  pyProc = spawn(pythonBin, [script, "--port", String(PORT), "--no-browser"], {
-    cwd: relayRoot,
-    stdio: "ignore",
+  if (starting) return starting;
+  starting = new Promise((resolve, reject) => {
+    const relayRoot = getRelayRoot();
+    const script = path.join(relayRoot, "app", "relay_app.py");
+    const token = crypto.randomBytes(32).toString("hex");
+    backendToken = token;
+    const child = spawn(getPythonBin(), [script, "--port", "0", "--no-browser"], {
+      cwd: relayRoot,
+      env: { ...process.env, COMPUTE_RELAY_SESSION_TOKEN: token },
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    backend = child;
+    let stdoutBuffer = "";
+    let settled = false;
+    const finish = (error, port) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      starting = null;
+      if (error) reject(error);
+      else {
+        backendPort = port;
+        resolve(port);
+      }
+    };
+    const timeout = setTimeout(() => {
+      child.kill();
+      finish(new Error(`The local service did not become ready. ${stderrTail}`.trim()));
+    }, 15000);
+
+    child.once("error", (error) => finish(new Error(`Could not start Compute Relay: ${error.message}`)));
+    child.once("close", (code, signal) => {
+      if (!settled) finish(new Error(`The local service exited before it was ready (${signal || code}). ${stderrTail}`.trim()));
+      else if (child === backend && !app.isQuitting) {
+        backend = null;
+        backendPort = null;
+        startupError = `The local service stopped unexpectedly (${signal || code}).`;
+        if (mainWindow && !mainWindow.isDestroyed()) showStartupError(new Error(startupError));
+      }
+    });
+    child.stdout.on("data", (chunk) => {
+      stdoutBuffer += chunk.toString("utf8");
+      const lines = stdoutBuffer.split(/\r?\n/);
+      stdoutBuffer = lines.pop() || "";
+      for (const line of lines) {
+        if (!line.startsWith("COMPUTE_RELAY_READY=")) continue;
+        try {
+          const { port } = JSON.parse(line.slice("COMPUTE_RELAY_READY=".length));
+          if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid local service port");
+          finish(null, port);
+        } catch (error) {
+          finish(new Error(`The local service sent an invalid ready response: ${error.message}`));
+        }
+      }
+    });
+    child.stderr.on("data", (chunk) => {
+      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-4000);
+    });
   });
+  return starting;
 }
 
-function waitForServer(url, retries = 30) {
-  return new Promise((resolve, reject) => {
-    const attempt = (left) => {
-      http
-        .get(url, () => resolve())
-        .on("error", () => {
-          if (left <= 0) return reject(new Error("Backend did not start"));
-          setTimeout(() => attempt(left - 1), 250);
-        });
-    };
-    attempt(retries);
-  });
+function stopBackend() {
+  if (backend && !backend.killed) backend.kill();
+  backend = null;
+  backendPort = null;
+  backendToken = null;
+  starting = null;
 }
 
 async function createWindow() {
-  startBackend();
-  const url = `http://127.0.0.1:${PORT}`;
-  try {
-    await waitForServer(url);
-  } catch (_) {}
-
+  if (mainWindow && !mainWindow.isDestroyed()) return;
   mainWindow = new BrowserWindow({
     width: 1040,
     height: 760,
+    minWidth: 720,
+    minHeight: 600,
     title: "Compute Relay",
+    backgroundColor: "#f5f4ef",
+    show: false,
     webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
       nodeIntegration: false,
       contextIsolation: true,
+      sandbox: true,
+      webSecurity: true,
     },
   });
-  mainWindow.loadURL(url);
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  mainWindow.webContents.on("will-navigate", (event, url) => {
+    const isErrorPage = url.startsWith("data:text/html;charset=utf-8,");
+    if (!isErrorPage && url !== `http://127.0.0.1:${backendPort}/`) event.preventDefault();
+  });
+  mainWindow.on("closed", () => { mainWindow = null; });
+
+  try {
+    const port = await startBackend();
+    await loadRelayDocument(port);
+  } catch (error) {
+    startupError = error.message;
+    await showStartupError(error);
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.show();
 }
 
-app.whenReady().then(createWindow);
-
-app.on("window-all-closed", () => {
-  if (pyProc) {
-    pyProc.kill();
-    pyProc = null;
-  }
-  app.quit();
-});
-
-app.on("before-quit", () => {
-  if (pyProc) {
-    pyProc.kill();
-    pyProc = null;
-  }
-});
+async function showStartupError(error) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const message = String(error.message || error).replace(/[&<>"']/g, (character) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;",
+  })[character]);
+  const page = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Compute Relay needs attention</title><style>body{margin:0;background:#f5f4ef;color:#232721;font:16px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}.card{max-width:520px;margin:15vh auto;padding:36px;background:#fff;border:1px solid #deded5;border-radius:18px;box-shadow:0 12px 34px #26302012}h1{font-size:24px;margin:0 0 12px}p{line-height:1.55;color:#62685e}button{font:inherit;font-weight:600;color:#fff;background:#315e49;border:0;border-radius:10px;padding:11px 18px;cursor:pointer}button:focus-visible{outline:3px solid #7e9e89;outline-offset:3px}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}</style><main class="card"><h1>Compute Relay needs attention</h1><p>The local app service did not start. Your configuration is unchanged.</p><pre>${message}</pre><button onclick="window.computeRelay.retry()">Retry</button></main></html>`;
+  await mainWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(page)}`);
+}
