@@ -1,0 +1,29 @@
+name: Worker VM foundation
+
+on:
+  pull_request:
+    paths:
+      - app/worker_vm.py
+      - tests/check_worker_vm_guest.py
+      - .github/workflows/worker-vm.yml
+  push:
+    branches: [codex/worker-isolation-design]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  guest-filesystem:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: lima-vm/lima-actions/setup@1be8c646a08d3a8c1186531108508cde33394b52
+        with:
+          version: v2.2.1
+      - name: Probe guest filesystem boundary
+        run: python -m tests.check_worker_vm_guest
