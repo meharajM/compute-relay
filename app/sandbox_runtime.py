@@ -95,7 +95,13 @@ class Sandbox:
                 if remaining <= 0:
                     timed_out = True
                     break
-                ready = selector.select(min(remaining, 0.1)) if selector.get_map() else ()
+                if not selector.get_map():
+                    try:
+                        process.wait(timeout=min(remaining, 0.1))
+                    except subprocess.TimeoutExpired:
+                        pass
+                    continue
+                ready = selector.select(min(remaining, 0.1))
                 if not ready:
                     continue
                 for key, _ in ready:

@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from app.sandbox_runtime import Sandbox
@@ -116,8 +118,40 @@ else:
         self.assertEqual(result.stdout, "\ufffd")
         self.assertFalse(result.output_truncated)
 
+    def test_closed_stdio_wait_does_not_busy_spin(self):
+        launched = threading.Event()
+        original_popen = subprocess.Popen
+
+        def capture_process(*args, **kwargs):
+            process = original_popen(*args, **kwargs)
+            launched.set()
+            return process
+
+        result, errors = [], []
+        code = "import os,time; [os.close(fd) for fd in (0,1,2)]; time.sleep(2)"
+        with Sandbox() as box, patch("app.sandbox_runtime.subprocess.Popen", side_effect=capture_process):
+            def run():
+                try:
+                    result.append(box.run(["python3", "-c", code], timeout=3))
+                except Exception as error:
+                    errors.append(error)
+
+            runner = threading.Thread(target=run)
+            runner.start()
+            self.assertTrue(launched.wait(3), "Bubblewrap did not start")
+            time.sleep(0.4)
+            cpu_start = time.process_time()
+            runner.join(0.6)
+            self.assertTrue(runner.is_alive(), "sandbox process exited before CPU sampling")
+            cpu_used = time.process_time() - cpu_start
+            runner.join(3)
+        self.assertFalse(runner.is_alive(), "sandbox process did not finish")
+        self.assertFalse(errors, errors)
+        self.assertEqual(result[0].returncode, 0)
+        self.assertLess(cpu_used, 0.3, f"empty-pipe wait used {cpu_used:.3f}s CPU")
+
     def test_timeout_kills_bubblewrap_process_group_and_descendants(self):
-        original_popen = __import__("subprocess").Popen
+        original_popen = subprocess.Popen
         launched = []
 
         def capture_process(*args, **kwargs):
@@ -133,7 +167,7 @@ else:
         with Sandbox() as box:
             workspace = box.workspace
             with patch("app.sandbox_runtime.subprocess.Popen", side_effect=capture_process):
-                with self.assertRaises(__import__("subprocess").TimeoutExpired):
+                with self.assertRaises(subprocess.TimeoutExpired):
                     box.run(["python3", "-c", code], timeout=1)
             time.sleep(1.7)
             self.assertFalse((workspace / "late").exists(), "timed-out descendant wrote into the workspace")
