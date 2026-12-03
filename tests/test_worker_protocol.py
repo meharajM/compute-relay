@@ -25,13 +25,16 @@ def request_frame(**overrides) -> bytes:
 class WorkerProtocolTests(unittest.TestCase):
     def test_valid_frame_parses_and_fails_closed(self):
         request = protocol.parse_request_frame(request_frame())
-        response = protocol.dispatch_request(request)
+        response = protocol.dispatch_request(request, {"grants": ["worker.status"]})
         self.assertEqual(response["request_id"], request["request_id"])
         self.assertEqual(response["error"]["code"], "capability_unavailable")
 
     def test_main_writes_exactly_one_response_line_for_valid_request(self):
         stdout, stderr = io.BytesIO(), io.StringIO()
-        result = protocol.main(io.BytesIO(request_frame()), stdout, stderr)
+        credential_id = str(uuid.uuid4())
+        result = protocol.main(io.BytesIO(request_frame()), stdout, stderr,
+                               credential_id=credential_id,
+                               credential_loader=lambda value: {"grants": ["worker.status"]})
         self.assertEqual(result, 0)
         lines = stdout.getvalue().splitlines()
         self.assertEqual(len(lines), 1)
@@ -116,10 +119,25 @@ class WorkerProtocolTests(unittest.TestCase):
                     operation=operation,
                     **({"task_id": uuid.uuid4().hex} if operation in protocol.TASK_ID_OPERATIONS else {}),
                 ))
-                response = protocol.dispatch_request(request)
+                response = protocol.dispatch_request(request, {"grants": sorted(protocol.OPERATIONS)})
                 self.assertEqual(response["error"]["code"], "capability_unavailable")
             popen.assert_not_called()
             system.assert_not_called()
+
+    def test_unknown_revoked_and_ungranted_credentials_are_unauthorized(self):
+        credential_id = str(uuid.uuid4())
+        for loader in (lambda _: None, lambda _: {"grants": ["worker.status"]}):
+            stdout, stderr = io.BytesIO(), io.StringIO()
+            protocol.main(io.BytesIO(request_frame(operation="models.list")), stdout, stderr,
+                          credential_id=credential_id, credential_loader=loader)
+            response = json.loads(stdout.getvalue())
+            self.assertEqual(response["error"]["code"], "unauthorized")
+            self.assertEqual(stderr.getvalue(), "")
+
+    def test_invalid_forced_credential_argument_is_unauthorized(self):
+        self.assertIsNone(protocol._credential_id_from_argv([]))
+        self.assertIsNone(protocol._credential_id_from_argv(["--credential-id", "../escape"]))
+        self.assertIsNone(protocol._credential_id_from_argv(["--credential-id", str(uuid.uuid1())]))
 
     def test_malformed_request_returns_one_bounded_error_and_generic_stderr(self):
         stdout, stderr = io.BytesIO(), io.StringIO()

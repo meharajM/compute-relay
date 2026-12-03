@@ -1,6 +1,6 @@
 # Compute Relay Worker protocol v1
 
-**Status:** Protocol proposal plus standalone fail-closed parser/dispatcher in `app/worker_protocol.py`. No installer, SSH forced command, paired credential, or normal Worker route uses it. This does not restrict the installed app or current SSH connections; Package A is incomplete.
+**Status:** Protocol proposal plus standalone fail-closed parser/dispatcher and Linux identity/credential helper foundations. No installer or Host pairing flow provisions the new identity, no installed SSH forced-command entry uses the dispatcher, and no normal Worker route uses it. This does not restrict the installed app or current SSH connections; Package A is incomplete.
 
 This protocol replaces Host-supplied Python over SSH with a fixed Worker dispatcher. MCP, CLI, desktop HTTP, A2A, browser, file, command, and Git adapters must converge on this contract; none may retain an owner-shell or direct-file fallback.
 
@@ -9,6 +9,8 @@ This protocol replaces Host-supplied Python over SSH with a fixed Worker dispatc
 - Use one SSH stdio session per request. The Host sends one UTF-8 JSON line followed by EOF. The Worker returns one response line; progress frames use stderr. A session accepts exactly one request.
 - Use a Relay-only SSH credential for each paired Host. The Worker binds the authenticated key to a credential record and Host ID using root-owned server configuration. The request cannot name or change its Host ID.
 - The key's fixed forced command starts the installed root-owned dispatcher. OpenSSH's `restrict` disables PTY, port/agent/X11 forwarding, and user startup scripts; `command="..."` runs the fixed command instead of any client-supplied command and also applies to subsystem requests. The dispatcher ignores/rejects `SSH_ORIGINAL_COMMAND`. See the [OpenSSH authorized-keys manual](https://man.openbsd.org/sshd.8#AUTHORIZED_KEYS_FILE_FORMAT).
+- Source helper actions now create/validate the dedicated Linux `compute-relay` account (`/var/lib/compute-relay`, locked password, `/bin/sh`, no supplementary groups) and root-managed state. Identity validation rejects authorized keys that do not exactly match the registry. Fixed add/revoke actions manage keys with `restrict,command="<installed-runtime> -B <worker_protocol.py> --credential-id <server UUID>"`; `-B` prevents Python bytecode writes into the root-owned app. Credential registry initially grants only `worker.status`. These actions are not connected to the current app install, Host pairing flow, service unit, or SSH daemon configuration.
+- Fixed credential helper actions accept exactly one UTF-8 JSON object line followed by EOF, at most 16 KiB including LF and depth 32. `credential-add` accepts only a single `ssh-ed25519` key line up to 8 KiB; `credential-revoke` accepts only a server-issued credential UUID. The registry is capped at 1 MiB and is root-owned, group-readable by `compute-relay` (0640); its mutation lock is root-owned 0600 and its UID/GID identity marker root-owned 0640. `authorized_keys` is root-owned 0600 under a root-owned 0700 `.ssh` directory. Caller-supplied paths, commands, UIDs/GIDs, Host IDs, and grants are rejected or not part of the action schema.
 - Do not use the owner's general SSH identity, remote shell, PTY, forwarding, arbitrary subsystem, startup files, or caller-selected executable for task authorization. A missing or mismatched forced-command configuration fails readiness.
 
 ## Framing and limits
@@ -71,7 +73,9 @@ Cancellation is idempotent and scoped to one task owned by the authenticated Hos
 
 There is no `remote_exec`, arbitrary file-path, shell, Python-source, Git-command, browser-SSH, or host-ID operation. Existing user-facing intents become task submissions or task-scoped capabilities. If a command/script is retained as task input, it is data handled only by the sandbox executor after B passes; the dispatcher and service identity never execute it as a host shell. File paths are task-relative. Project content enters from an explicitly selected committed revision and leaves as a validated artifact under C.
 
-The app's loopback HTTP API and A2A queue are adapters to the same Worker dispatcher and task store; they cannot invoke a second worker interpreter. Browser/desktop and public-network requests use the task's scoped capability brokers. Until each backing package is verified, the dispatcher returns `capability_unavailable` and creates no fallback task.
+**Target behavior:** the app's loopback HTTP API and A2A queue become adapters to the same Worker dispatcher and task store; they must not invoke a second worker interpreter. Browser/desktop and public-network requests use scoped capability brokers. Until each backing package is verified, the dispatcher returns `capability_unavailable` and creates no fallback task.
+
+**Current behavior:** the loopback A2A queue still launches `compute_relay_worker.py` through `run_worker_op()`; browser and Git result paths still use separate SSH commands. None is routed through this protocol. Do not describe them as adapters until a later cutover changes and verifies those routes.
 
 ## Capability gates
 
@@ -83,7 +87,7 @@ The app's loopback HTTP API and A2A queue are adapters to the same Worker dispat
 | Public web research and dependency access | E | Deny |
 | Isolated browser and desktop session | F | Deny |
 
-The Host may request a capability but cannot grant it. The Worker validates the paired Host's stored grants and per-task policy before creating work. The owner-visible app controls pairing and grants. Missing policy, identity, namespace, or runtime blocks readiness.
+The Host may request a capability but cannot grant it. The Worker validates the paired Host's stored grants and per-task policy before creating work. The source helper currently grants `worker.status` only; protocol dispatcher rejects unknown/revoked IDs and any operation absent from the credential record with `unauthorized`, and returns `capability_unavailable` for the granted status operation because no backend is enabled. The owner-visible app does not yet provision these credentials. Missing policy, identity, namespace, or runtime blocks readiness.
 
 ## Acceptance checks
 

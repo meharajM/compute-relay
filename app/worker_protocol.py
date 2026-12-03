@@ -181,8 +181,15 @@ def parse_request_frame(frame: bytes) -> dict[str, Any]:
     return request
 
 
-def dispatch_request(request: dict[str, Any]) -> dict[str, Any]:
-    """Fail closed until a credential-bound capability backend is installed."""
+def _unauthorized(request_id: str | None) -> dict[str, Any]:
+    return _error_response("unauthorized", "Credential is unknown, revoked, or not authorized.", request_id)
+
+
+def dispatch_request(request: dict[str, Any], credential: dict[str, Any] | None) -> dict[str, Any]:
+    """Check grants from root-managed credentials; no operation backend is enabled."""
+    grants = credential.get("grants") if isinstance(credential, dict) else None
+    if not isinstance(grants, list) or request["operation"] not in grants:
+        return _unauthorized(request["request_id"])
     return {
         "protocol_version": 1,
         "request_id": request["request_id"],
@@ -215,8 +222,46 @@ def _write_response(response: dict[str, Any], stdout: BinaryIO) -> None:
     stdout.flush()
 
 
+def _credential_id_from_argv(argv: list[str]) -> str | None:
+    if len(argv) != 2 or argv[0] != "--credential-id":
+        return None
+    value = argv[1]
+    if not isinstance(value, str) or len(value) != 36:
+        return None
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError:
+        return None
+    if str(parsed) != value or parsed.version != 4 or parsed.variant != uuid.RFC_4122:
+        return None
+    return value
+
+
+def _load_credential(credential_id: str | None) -> dict[str, Any] | None:
+    if credential_id is None:
+        return None
+    try:
+        import grp
+        import os
+        import pwd
+        try:
+            from .worker_credentials import CredentialStore
+        except ImportError:
+            from worker_credentials import CredentialStore
+        group = grp.getgrnam("compute-relay")
+        user = pwd.getpwnam("compute-relay")
+        if (user.pw_uid <= 0 or user.pw_gid != group.gr_gid or os.geteuid() != user.pw_uid):
+            return None
+        store = CredentialStore(root="/", root_uid=0, root_gid=0, service_gid=group.gr_gid)
+        store.validate_identity_marker(user.pw_uid, group.gr_gid)
+        return store.load_credential(credential_id)
+    except (ImportError, KeyError, OSError, ValueError, RuntimeError):
+        return None
+
+
 def main(stdin: BinaryIO | None = None, stdout: BinaryIO | None = None,
-         stderr: TextIO | None = None) -> int:
+         stderr: TextIO | None = None, *, credential_id: str | None = None,
+         credential_loader=None) -> int:
     stdin = stdin or sys.stdin.buffer
     stdout = stdout or sys.stdout.buffer
     stderr = stderr or sys.stderr
@@ -225,7 +270,11 @@ def main(stdin: BinaryIO | None = None, stdout: BinaryIO | None = None,
         if len(frame) > MAX_REQUEST_BYTES:
             raise ProtocolError("request_too_large", "Request frame exceeds 16 MiB.")
         request = parse_request_frame(frame)
-        response = dispatch_request(request)
+        if credential_id is None:
+            credential_id = _credential_id_from_argv(sys.argv[1:])
+        loader = credential_loader or _load_credential
+        credential = loader(credential_id)
+        response = dispatch_request(request, credential)
     except ProtocolError as error:
         response = _error_response(error.code, error.message)
         stderr.write("worker protocol request rejected\n")
