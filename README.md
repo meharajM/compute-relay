@@ -1,6 +1,10 @@
 # Compute Relay
 
+![Cartoon showing a developer connecting a Host computer to a Worker computer](docs/images/compute-relay-overview.png)
+
 **Keep your AI client on the Host. Connect it to a Linux Worker over SSH.** Compute Relay gives supported clients remote file, Git-project, and command tools. An optional Worker-local model can also take suitable coding and public-research tasks.
+
+[Quick start](#quick-start) · [Architecture](docs/architecture.md) · [Code graph](graphify-out/GRAPH_REPORT.md) · [Review findings](docs/code-review-2026-12-03.md) · [Development](#development)
 
 The Host app and client run on macOS or Linux. Supported client integrations include Codex, Claude, VS Code Copilot, OpenCode, and Antigravity; native subagent visibility depends on each client's agent support. By default, the client's configured provider runs inference. When you choose Worker-local delegation, Ollama runs inference on the Linux Worker. Compute Relay does not pool memory between devices. Linux does not need a Codex installation or login.
 

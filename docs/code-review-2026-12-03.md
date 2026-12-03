@@ -1,0 +1,9 @@
+# Code review: Worker handoff
+
+Reviewed the current source at `51c9ca07214bcea00a4728a67d2e1009c3cc3bac`, focusing on local-model execution and Git handoff. These findings are open; the review did not attempt a complete security audit.
+
+1. **Failed model tasks can look successful.** In [`agent_execute`](../compute_relay_worker.py#L1367), model errors, cancellation, and exhausted budgets leave the loop, but the result returns `ok: True` and claims completed changes were committed even when there is no commit. The [A2A runner](../compute_relay_worker.py#L1785) treats `ok` as completion. An isolated mock of a model error reproduced `ok: True`, no handoff, and the misleading note. Return an explicit incomplete or failed state while preserving worktree details; cover model failure, cancellation, timeout, and Git failure.
+2. **A failed Host import can block retry.** [`fetch_local_agent_branch`](../compute_handoff.py#L767) creates a tracking ref before validating the worktree target and creating the worktree. A later failure leaves that ref behind, and a retry refuses to use it. Reproduced with temporary Git repositories and a pre-existing target. Make retries safe without overwriting user refs, and test a failure after fetch followed by retry.
+3. **Host checkout identity is not checked before import.** The [fetch path](../compute_handoff.py#L757) checks that the supplied path is a Git root and that the fetched branch contains its reported Worker base, but does not establish that the Host checkout already contains that base. A wrong repository can receive an unrelated tracking ref and worktree. Validate the expected base or another trustworthy repository identity before importing. This finding is based on source inspection; the mismatch case was not reproduced.
+
+The full local Python suite passed during this review: 109 tests, 7 skipped. This does not establish clean-machine installation, live service behavior, or cross-platform acceptance.
