@@ -13,12 +13,13 @@
 - Excluded `codex/worker-connection` wholesale: it predates the current no-terminal app and removes the current sandbox/IPC controls, Linux helper, and runtime packaging. Its terminal-only SSH setup also conflicts with the product requirement. Its old icon/version edits are superseded by the current SVG and `0.2.0` metadata.
 - Linux Mint 22.2 x86_64 test suite at `main`: 91 tests, 90 passed, 1 macOS-only skip.
 - Linux DEB rebuilt from `main` using Node 22.12.0, Electron 45.6.0, and electron-builder 26.18.1. CPython 3.13.18 relocation check passed. Artifact: `/home/meharaj/compute-handoff-work/compute-relay-latest/desktop-app/dist/compute-relay-desktop_0.2.0_amd64.deb`; SHA-256 `c4985999c9bc49b6d4554c7355fc1e3194dd97df41247613f9ee7076c03e9c6f`.
+- macOS arm64 DMG and ZIP built from `main` with Electron 45.6.0 and electron-builder 26.18.1. `hdiutil verify` passed. DMG copied to `/Users/meharaj/Developer/compute-relay/desktop-app/dist/Compute Relay-0.2.0-arm64.dmg`; SHA-256 `29858bd78ca25b305e2efd7d3727b7f8a51776bba2b8433ec79b0f2c573b126b`. This smoke installer is unsigned.
 - `npm ci` reports 7 dependency vulnerabilities (6 moderate, 1 high); no automatic audit fix was applied.
 
 ## Real-app checks
 
-- Mac app built and installed through Finder from the no-terminal source. Host Start and Stop changed the dashboard state. A brief dashboard/config mismatch occurred during testing; clean persistence across restart remains unchecked. This installed bundle predates the current `0.2.0` package metadata.
-- Linux package is not installed. `dpkg-query` finds no `compute-relay-desktop` package; the launcher still points to `/home/meharaj/compute-handoff-work/compute-relay/desktop-app/dist/Compute Relay-0.1.0.AppImage`, whose UI lacks Start/Stop.
+- Mac app built and installed through Finder from the no-terminal source. Host Start and Stop changed the dashboard state. A brief dashboard/config mismatch occurred during testing; clean persistence across restart remains unchecked. The current `0.2.0` DMG is built but has not yet replaced the installed bundle.
+- Linux package is not installed. `dpkg-query` finds no `compute-relay-desktop` package; the launcher still points to `/home/meharaj/compute-handoff-work/compute-relay/desktop-app/dist/Compute Relay-0.1.0.AppImage`, whose UI lacks Start/Stop. User requested a terminal install command: `sudo apt install /home/meharaj/compute-handoff-work/compute-relay-latest/desktop-app/dist/compute-relay-desktop_0.2.0_amd64.deb`.
 - Linux APT validates the rebuilt DEB (`check=True`, no missing dependencies or extra package changes). Mint’s Package Installer opens the package, but its Install Package button remains gray/unresponsive while the installer process consumes CPU. Starting the installed MATE PolicyKit agent did not produce an authorization prompt.
 - A graphical PolicyKit `dpkg` install was opened as a fallback, but the Linux desktop locked before showing the prompt. No package was installed or old app removed. Existing Worker, user config, SSH keys, and workspaces remain untouched.
 
@@ -27,7 +28,7 @@
 | Area | Status |
 |---|---|
 | Linux DEB build and unit suite | Built from `main`; suite passed with one macOS-only skip |
-| Linux install and Start/Stop UI | Pending: unlock desktop, complete graphical authorization, verify new app |
+| Linux install and Start/Stop UI | User has the direct `apt install` command; install and UI check pending |
 | Old Linux AppImage cleanup | Pending latest-app verification; preserve config, SSH keys, and workspaces |
 | Fresh-account pairing, retries, rollback, existing-key preservation | Unit checked; cross-machine check pending |
 | Host MCP startup/list and live paired Worker operation | Protocol checked locally; paired live operation pending |
@@ -41,6 +42,7 @@
 ## Risks and constraints
 
 - Linux graphical install is blocked by the Mint installer/session behavior; a DEB build does not verify PolicyKit authorization or systemd lifecycle.
-- The Linux desktop auto-locks after a short idle interval. The user was asked to unlock it and leave it active for the next graphical prompt; password entry remains with the user.
+- Linux Mint’s graphical package installer is unresponsive for this DEB; the user opted to install through `apt` in a terminal. The new app still needs Start/Stop verification after installation.
+- The macOS DMG is unsigned and may trigger Gatekeeper warnings when opened.
 - If macOS Remote Login is off, Relay opens System Settings for the user to enable it. Pairing still depends on the Worker’s existing SSH account authentication; unrelated SSH policy and keys remain unchanged.
 - `graphify-out/` in the Mac checkout is untracked local output and must stay out of commits.
