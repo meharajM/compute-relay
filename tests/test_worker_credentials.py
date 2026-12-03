@@ -367,8 +367,7 @@ class WorkerCredentialTests(unittest.TestCase):
             store.validate_layout()
 
     def test_worker_import_validation_rejects_symlinks_and_writable_resources(self):
-        for unsafe in ("module", "initializer", "app_directory", "app_directory_symlink",
-                       "module_mode", "pycache_symlink", "pyc_mode"):
+        for unsafe in ("module", "initializer", "app_directory", "app_directory_symlink", "module_mode"):
             with self.subTest(unsafe=unsafe), tempfile.TemporaryDirectory() as root:
                 app = pathlib.Path(root) / "app"
                 app.mkdir()
@@ -387,42 +386,41 @@ class WorkerCredentialTests(unittest.TestCase):
                     real_app = pathlib.Path(root) / "real-app"
                     app.rename(real_app)
                     app.symlink_to(real_app)
-                elif unsafe == "pycache_symlink":
-                    cache = app / "__pycache__"
-                    cache.mkdir()
-                    real_cache = pathlib.Path(root) / "real-cache"
-                    cache.rename(real_cache)
-                    cache.symlink_to(real_cache)
-                elif unsafe == "pyc_mode":
-                    cache = app / "__pycache__"
-                    cache.mkdir()
-                    pyc = cache / "worker_credentials.cpython-313.pyc"
-                    pyc.write_bytes(b"test")
-                    os.chmod(pyc, 0o666)
                 else:
                     os.chmod(app, 0o777)
                 with self.assertRaises(RuntimeError):
                     worker_helper.validate_worker_credentials_import(root, owner_uid=os.getuid())
 
-    def test_root_store_import_avoids_app_bytecode_writes(self):
+    def test_root_store_loads_exact_source_with_conflicting_app_packages_on_sys_path(self):
         with tempfile.TemporaryDirectory() as root:
             app = pathlib.Path(root) / "app"
             app.mkdir()
             for name in ("relay_app.py", "worker_protocol.py"):
                 (app / name).write_text("# test\n", encoding="utf-8")
             (app / "worker_credentials.py").write_text(
-                "class CredentialStore:\n    def __init__(self, **kwargs):\n        pass\n", encoding="utf-8",
+                "class CredentialStore:\n    def __init__(self, **kwargs):\n        self.origin = 'trusted'\n", encoding="utf-8",
+            )
+            conflict = pathlib.Path(root) / "conflict"
+            conflict_app = conflict / "app"
+            conflict_app.mkdir(parents=True)
+            (conflict_app / "__init__.py").write_text("raise RuntimeError('shadow package executed')\n", encoding="utf-8")
+            (conflict_app / "worker_credentials.py").write_text(
+                "raise RuntimeError('shadow module executed')\n", encoding="utf-8",
             )
             saved_modules = {name: module for name, module in sys.modules.items()
                              if name == "app" or name.startswith("app.")}
-            for name in saved_modules:
-                del sys.modules[name]
             saved_path = sys.path[:]
             saved_bytecode = sys.dont_write_bytecode
             try:
-                worker_helper.relay_store(0, app / "worker_protocol.py", owner_uid=os.getuid())
-                self.assertTrue(sys.dont_write_bytecode)
-                self.assertFalse((app / "__pycache__").exists())
+                for conflict_first in (True, False):
+                    for name in tuple(sys.modules):
+                        if name == "app" or name.startswith("app."):
+                            del sys.modules[name]
+                    sys.path[:] = ([str(conflict), root] if conflict_first else [root, str(conflict)])
+                    store = worker_helper.relay_store(0, app / "worker_protocol.py", owner_uid=os.getuid())
+                    self.assertEqual(store.origin, "trusted")
+                    self.assertNotIn("app", sys.modules)
+                    self.assertFalse((app / "__pycache__").exists())
             finally:
                 for name in tuple(sys.modules):
                     if name == "app" or name.startswith("app."):
@@ -438,6 +436,10 @@ class WorkerCredentialTests(unittest.TestCase):
 
         runtime = pathlib.Path("/runtime/python3")
         app = pathlib.Path("/package/app/relay_app.py")
+        credential_module = SimpleNamespace(
+            MAX_HELPER_FRAME=credentials.MAX_HELPER_FRAME,
+            parse_helper_frame=credentials.parse_helper_frame,
+        )
         with patch.object(worker_helper.os, "geteuid", return_value=0), \
              patch.object(worker_helper, "_relay_group", return_value=SimpleNamespace(gr_gid=os.getgid())), \
              patch.object(worker_helper, "_relay_user", return_value=SimpleNamespace(pw_uid=os.getuid())), \
@@ -446,7 +448,7 @@ class WorkerCredentialTests(unittest.TestCase):
              patch.object(worker_helper, "trusted_install", return_value=(runtime, app)), \
              patch.object(worker_helper, "validate_runtime", return_value=runtime), \
              patch.object(worker_helper, "validate_protocol_script", return_value=pathlib.Path("/package/app/worker_protocol.py")), \
-             patch.object(worker_helper, "validate_worker_credentials_import", return_value=pathlib.Path("/package")):
+             patch.object(worker_helper, "load_worker_credentials", return_value=credential_module):
             add_frame = json.dumps({"action": "credential-add", "public_key": public_key()}).encode() + b"\n"
             with patch.object(worker_helper.sys, "argv", ["helper", "credential-add"]), \
                  patch.object(worker_helper.sys, "stdin", Stdin(add_frame)), \

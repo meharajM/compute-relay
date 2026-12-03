@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import json
+import types
 
 UNIT = pathlib.Path("/etc/systemd/system/compute-relay-worker@.service")
 MARKER = "# Compute Relay managed worker service"
@@ -94,22 +95,31 @@ def validate_worker_credentials_import(install_root, *, owner_uid=0):
         pass
     else:
         _validate_install_resource(root, initializer, owner_uid=owner_uid)
-    cache = app_dir / "__pycache__"
-    try:
-        cache.lstat()
-    except FileNotFoundError:
-        pass
-    else:
-        _validate_install_resource(root, cache, directory=True, owner_uid=owner_uid)
-        for bytecode in cache.iterdir():
-            _validate_install_resource(root, bytecode, owner_uid=owner_uid)
-    for bytecode in (app_dir / "__init__.pyc", app_dir / "worker_credentials.pyc"):
-        try:
-            bytecode.lstat()
-        except FileNotFoundError:
-            continue
-        _validate_install_resource(root, bytecode, owner_uid=owner_uid)
     return root
+
+
+def load_worker_credentials(install_root, *, owner_uid=0):
+    app_root = validate_worker_credentials_import(install_root, owner_uid=owner_uid)
+    path = app_root / "app" / "worker_credentials.py"
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner_uid or info.st_mode & 0o022):
+            raise RuntimeError("The installed Worker credential module is not trusted.")
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    module = types.ModuleType("_compute_relay_worker_credentials")
+    module.__file__ = str(path)
+    module.__package__ = ""
+    sys.dont_write_bytecode = True
+    exec(compile(b"".join(chunks), str(path), "exec"), module.__dict__)
+    return module
 
 
 def supported_linux():
@@ -272,13 +282,10 @@ def _relay_user(group, *, create=True):
     return user
 
 
-def relay_store(service_gid, dispatcher, *, owner_uid=0):
-    app_root = validate_worker_credentials_import(pathlib.Path(dispatcher).parents[1], owner_uid=owner_uid)
-    sys.dont_write_bytecode = True
-    if not sys.path or sys.path[0] != str(app_root):
-        sys.path.insert(0, str(app_root))
-    from app.worker_credentials import CredentialStore
-    return CredentialStore(root="/", root_uid=0, root_gid=0, service_gid=service_gid)
+def relay_store(service_gid, dispatcher, *, credentials_module=None, owner_uid=0):
+    if credentials_module is None:
+        credentials_module = load_worker_credentials(pathlib.Path(dispatcher).parents[1], owner_uid=owner_uid)
+    return credentials_module.CredentialStore(root="/", root_uid=0, root_gid=0, service_gid=service_gid)
 
 
 def ensure_relay_identity(runtime, dispatcher):
@@ -317,21 +324,17 @@ def credential_action(action):
     runtime, app = trusted_install()
     runtime = validate_runtime(runtime)
     dispatcher = validate_protocol_script(app)
-    app_root = validate_worker_credentials_import(pathlib.Path(dispatcher).parents[1])
-    sys.dont_write_bytecode = True
-    if not sys.path or sys.path[0] != str(app_root):
-        sys.path.insert(0, str(app_root))
-    from app.worker_credentials import MAX_HELPER_FRAME, parse_helper_frame
+    credentials_module = load_worker_credentials(pathlib.Path(dispatcher).parents[1])
 
-    raw = sys.stdin.buffer.read(MAX_HELPER_FRAME + 1)
-    if len(raw) > MAX_HELPER_FRAME:
+    raw = sys.stdin.buffer.read(credentials_module.MAX_HELPER_FRAME + 1)
+    if len(raw) > credentials_module.MAX_HELPER_FRAME:
         raise RuntimeError("Credential request exceeds its size limit.")
-    request = parse_helper_frame(raw)
+    request = credentials_module.parse_helper_frame(raw)
     if request["action"] != action:
         raise RuntimeError("Credential request action does not match the fixed helper action.")
     group = _relay_group(create=False)
     user = _relay_user(group, create=False)
-    store = relay_store(group.gr_gid, dispatcher)
+    store = relay_store(group.gr_gid, dispatcher, credentials_module=credentials_module)
     store.validate_identity_marker(user.pw_uid, group.gr_gid)
     store.validate_layout()
     if action == "credential-add":
