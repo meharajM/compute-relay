@@ -6,6 +6,9 @@
 
 ## Current checkpoint — 2026-12-03
 
+- Latest release: commit `2c1741c8faac1651a2efdcb8c45a85a8607e3515` is on `main` and tagged `v0.2.6`. Mac arm64 and Linux amd64 packages were built from that commit and uploaded to the [GitHub release](https://github.com/meharajM/compute-relay/releases/tag/v0.2.6). Mac app `0.2.6` is installed and launched. Linux package build and archive checks passed, but install is still waiting for the user to enter their password in the visible sudo prompt; installed Linux version remains `0.2.5` until then.
+- Full suites passed on both machines: 102 tests, 7 skipped on macOS; 102 tests, 1 macOS-only skip on Linux. Mac DMG verification and app signature checks passed; notarization was unavailable.
+
 - Added `skills/project-learning/SKILL.md` and repository guidance to apply it on every task. It directs future work to check evidence, preserve both machines' changes, turn demonstrated lessons into product fixes, and record verification and open work.
 
 - In progress: Host scanner now binds its LAN socket before reporting startup; bind errors reach the app instead of showing a false scanning state. Focused discovery and app config checks passed (13 tests, 1 skip) on macOS. This source change is not yet packaged or verified on Linux. Existing uncommitted app and test changes were preserved.
