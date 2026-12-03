@@ -42,10 +42,10 @@
 ## Host/Worker learning and follow-through
 
 - Canonical workflow record: [Host/Worker operating model](docs/host-worker-operating-model.md). It separates user-approved product requirements from observed install/build evidence and open acceptance work.
-- App/MCP/skill improvements in progress: show the running desktop app version; replace an unavailable “Repair” instruction with a real reinstall recovery path; distinguish a stopped Worker service from SSH transport failures; make blank MCP errors actionable; report the A2A card's loopback URL accurately; document that current A2A MCP calls use SSH stdio; and require exact commit/dirty-state checks for source sync.
-- App package version is being advanced to `0.2.1` for these code changes. Linux build/install and Mac DMG must use the same committed source; Linux build remains on the Worker.
+- App/MCP/skill improvements are committed and pushed as `be84686`: show the running desktop app version; replace an unavailable “Repair” instruction with a real reinstall recovery path; distinguish a stopped Worker service from SSH transport failures; make blank MCP errors actionable; report the A2A card's loopback URL accurately; document that current A2A MCP calls use SSH stdio; and require exact commit/dirty-state checks for source sync.
+- App package version advanced to `0.2.1` for these code changes. Linux build/install and Mac DMG must use the same committed source; Linux build remains on the Worker.
 - A2A history check returned no tasks; A2A card returned `Remote operation failed`. Treat card failure as unavailable history, not an empty ledger.
-- Linux source checkout was independently confirmed clean on `main` at `883a9a54b38213cdb9261de314e9b113e2f13c4a`. No new code has been pushed or pulled yet.
+- Linux source checkout was independently confirmed clean on `main` at `883a9a54b38213cdb9261de314e9b113e2f13c4a`. Mac `main` now has pushed commit `be84686`; Linux pull/build is pending the active package-install session.
 
 ## Risks and constraints
 
