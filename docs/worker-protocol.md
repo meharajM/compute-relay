@@ -1,6 +1,6 @@
 # Compute Relay Worker protocol v1
 
-**Status:** Proposed design. No current Worker route uses this protocol. It does not make the installed app or current SSH connections restricted.
+**Status:** Protocol proposal plus standalone fail-closed parser/dispatcher in `app/worker_protocol.py`. No installer, SSH forced command, paired credential, or normal Worker route uses it. This does not restrict the installed app or current SSH connections; Package A is incomplete.
 
 This protocol replaces Host-supplied Python over SSH with a fixed Worker dispatcher. MCP, CLI, desktop HTTP, A2A, browser, file, command, and Git adapters must converge on this contract; none may retain an owner-shell or direct-file fallback.
 
@@ -24,17 +24,17 @@ This protocol replaces Host-supplied Python over SSH with a fixed Worker dispatc
 | Concurrency | At most one active task and eight queued tasks per Worker; control/status and cancellation requests remain serviceable while a task runs |
 | Time | Control calls: 15 seconds; task wall time: at most 7,200 seconds |
 
-The parser enforces bounds before dispatch. Invalid frames create no task and start no process. Text read/write limits remain 1 MiB and 2 MiB respectively. Larger source repositories and result bundles use the bounded artifact stream rather than inline JSON.
+The parser enforces bounds before dispatch. Invalid frames create no task and start no process. Text read/write limits remain 1 MiB and 2 MiB respectively. Larger source repositories and result bundles use the bounded artifact stream rather than inline JSON. Current dispatcher accepts an empty object for every operation payload and returns `capability_unavailable` for every valid request; no operation backend is enabled. Its focused parser tests do not establish SSH, identity, installation, or route security.
 
 ## Envelope
 
 Request:
 
 ```json
-{"protocol_version":1,"request_id":"<UUIDv4>","operation":"task.submit","task_id":null,"payload":{}}
+{"protocol_version":1,"request_id":"<UUIDv4>","operation":"task.submit","payload":{}}
 ```
 
-`task_id` is omitted for non-task operations and required for task reads, cancellation, or artifact access. The Worker creates opaque task IDs. It binds each task to the authenticated Host credential; a different Host cannot inspect, cancel, or export it. Request IDs correlate frames and are not authentication tokens.
+`task_id` is omitted for `worker.status`, `models.list`, and `task.submit`, and required for `task.get`, `task.cancel`, or `task.artifact.read`. The current dispatcher validates task IDs as 32 lowercase hexadecimal characters; the Worker will create opaque random IDs. It binds each task to the authenticated Host credential; a different Host cannot inspect, cancel, or export it. Request IDs correlate frames and are not authentication tokens.
 
 Success response:
 
@@ -48,7 +48,7 @@ Error response:
 {"protocol_version":1,"request_id":"<same UUIDv4>","ok":false,"error":{"code":"capability_unavailable","message":"Capability is not available on this Worker.","retryable":false}}
 ```
 
-Errors use bounded typed codes such as `invalid_request`, `unsupported_version`, `unauthorized`, `not_found`, `capability_unavailable`, `queue_full`, `resource_limit`, `cancelled`, and `internal_error`. They contain no stack traces, credentials, prompts, or unrelated local paths.
+Errors use bounded typed codes such as `invalid_request`, `unsupported_version`, `unauthorized`, `not_found`, `capability_unavailable`, `queue_full`, `resource_limit`, `cancelled`, and `internal_error`. The standalone parser currently emits `invalid_request`, `unsupported_version`, `capability_unavailable`, and `internal_error`. They contain no stack traces, credentials, prompts, or unrelated local paths.
 
 Progress frame:
 
