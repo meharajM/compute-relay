@@ -158,7 +158,7 @@ def _mac_remote_login_setup() -> tuple[bool, str]:
         )
     except OSError as error:
         return False, f"Could not open Sharing settings: {error}"
-    return False, "Turn on Remote Login in System Settings, then choose Retry. Relay will preserve your SSH settings and keys."
+    return False, "Turn on Remote Login in System Settings, then choose Start Worker again. Relay will preserve your SSH settings and keys."
 
 
 def _mac_worker_command() -> list[str]:

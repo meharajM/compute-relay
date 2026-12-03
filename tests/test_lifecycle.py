@@ -32,6 +32,19 @@ class WorkerLifecycleTests(unittest.TestCase):
         ssh_ready.assert_called_once_with(2222)
         setup.assert_called_once_with()
 
+    def test_macos_remote_login_error_names_the_visible_retry_button(self):
+        with patch.object(lifecycle, "ssh_server_ready", return_value=False):
+            with patch.object(lifecycle.subprocess, "Popen") as open_settings:
+                ok, message = lifecycle._mac_remote_login_setup()
+
+        self.assertFalse(ok)
+        self.assertIn("choose Start Worker again", message)
+        open_settings.assert_called_once_with(
+            ["/usr/bin/open", "x-apple.systempreferences:com.apple.Sharing-Settings.extension"],
+            stdout=lifecycle.subprocess.DEVNULL,
+            stderr=lifecycle.subprocess.DEVNULL,
+        )
+
     def test_worker_gate_tracks_service_identity_and_stop_marker(self):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {"HOME": temporary}):
             state_dir = Path(temporary) / ".local" / "share" / "compute-relay"

@@ -4,6 +4,14 @@
 
 **Product decisions** — macOS + Linux first; either role on either OS; automatic background Worker; system OpenSSH with existing keys/settings preserved; LAN/existing VPN; restrained warm-light UI; guided setup then dashboard; WCAG AA, keyboard/screen-reader access, reduced motion.
 
+## Current checkpoint — 2026-12-03
+
+- Mac and Linux source were synced to `main` at `1f93e87762cebb5de183a444a44480de13c22dc7` for release `0.2.2`. Linux Worker built the DEB and full suite: 97 tests, 96 passed, 1 macOS-only skip. DEB SHA-256: `c7e3221a8d89e94ed0ef7adf9553ca577c68c3577241145441526070173198e0`.
+- Linux `0.2.2` install completed in the visible terminal. Extracted DEB modes were correct, but upgrading preserved existing `0775` app directories; the installed app correctly rejected the helper as unsafe. A Debian `afterInstall` script now repairs those exact paths after upgrade; rebuild, reinstall, and Worker start verification are pending.
+- Mac `0.2.2` DMG and ZIP built. `hdiutil verify` and deep strict code-sign verification passed. DMG SHA-256: `89bb47100c48ba21d5ea828f450d48908fe81f96790d4b6d3effa0bcf13df67b`. Finder replaced the installed app; it visibly reports `v0.2.2`.
+- Mac Host Stop/Start passed in `0.2.2`. Worker Start opened Sharing settings because Remote Login is off; the toggle was left off. The UI said “choose Retry” although its button says “Start Worker.” Source now names the actual button, has a regression test, and is bumped to `0.2.3`; focused lifecycle suite passes (4 tests). A pre-package-fix `0.2.3` Mac build verified successfully; rebuild it with the final synchronized source.
+- Mac Host is running. Configuration and SSH keys were preserved. Old Linux AppImage cleanup and the temporary Mac app backup remain pending latest-build verification.
+
 **Plan** — [Implementation and acceptance plan](plans/no-terminal-desktop-setup.md) · **Updated** 2026-12-03
 
 ## Current source, sync, and build
@@ -34,23 +42,23 @@
 - Added `from app.discovery import worker_ssh_port` to `app/lifecycle.py`. The focused `test_lifecycle.py` suite passes on macOS (2 tests); the new regression test checks that a configured port reaches the macOS SSH readiness check.
 - Added an electron-builder `afterPack` hook that secures the Linux helper (0644) and its parent directories inside the app bundle (0755), with a permission assertion. Updated the Linux helper error copy to distinguish an unsafe/missing helper from an absent package.
 - Bumped the desktop package to `0.2.2`. Mac DMG/ZIP and Linux DEB builds from the fixed commit are pending; Linux tests/build must run on the Compute Relay Worker. Verify extracted DEB modes and real Worker Start before treating the Linux fix as complete.
-- The Mac app is restored to Host mode and running. The previous app bundle is preserved at `/tmp/Compute Relay-0.1.0.app-backup` until `0.2.2` launches successfully.
+- The Mac app is restored to Host mode and running. The previous app bundle is preserved at `/tmp/Compute Relay-0.1.0.app-backup` until `0.2.3` launches successfully.
 
 ## Remaining acceptance work
 
 | Area | Status |
 |---|---|
-| Linux DEB build and unit suite | `0.2.2` pending; Linux Worker is reachable for CLI work |
-| Linux install and Start/Stop UI | `0.2.0` app is installed and launched; Start Worker fails its helper trust check due `0664`/`0775` package modes. Verify `0.2.2` modes and controls after install. |
+| Linux DEB build and unit suite | `0.2.2` build and suite passed; `0.2.3` after-install repair sync/build pending |
+| Linux install and Start/Stop UI | `0.2.2` installed but helper trust fails on preserved `0775` directories; reinstall fixed package and verify Start/Stop, service state, and launcher |
 | Old Linux AppImage cleanup | Pending latest-app verification; preserve config, SSH keys, and workspaces |
 | Fresh-account pairing, retries, rollback, existing-key preservation | Unit checked; cross-machine check pending |
 | Host MCP startup/list and live paired Worker operation | Protocol checked locally; paired live operation pending |
 | Linux service setup, restart, stop, and reboot behavior | Not exercised on the physical desktop |
-| macOS Host Start/Stop | Passed in packaged `0.2.1` app |
-| macOS Worker Start/Stop, SSH setup, pairing | `0.2.1` Worker Start exposed a local error; fixed package and Remote Login path pending |
+| macOS Host Start/Stop | Passed in packaged `0.2.2` app; Host restored running |
+| macOS Worker Start/Stop, SSH setup, pairing | `0.2.2` Worker Start opened Sharing settings for disabled Remote Login; actual availability and pairing remain blocked until user enables Remote Login. Retry copy fixed for `0.2.3`. |
 | Keyboard/screen-reader/reduced-motion acceptance | UI updated; manual acceptance pending |
 | Clean-machine install, upgrade, repair, uninstall | Linux install pending; macOS bundle smoke test only |
-| Signing and notarization | Unsigned macOS smoke build only |
+| Signing and notarization | `0.2.2` passed deep strict code-sign verification; notarization skipped because notarize options were unavailable |
 | Optional A2A local SSH tunnel | Not required for current SSH-stdio MCP workflow; add only if external A2A HTTP clients enter first-release scope |
 
 ## Host/Worker learning and follow-through
@@ -67,6 +75,6 @@
 
 - Linux graphical install is blocked by Mint installer/session behavior and recurring desktop auto-lock; a DEB build does not verify PolicyKit authorization or systemd lifecycle.
 - Linux Mint’s graphical package installer is unresponsive for this DEB; the user opted to install through `apt` in a terminal. The new app still needs Start/Stop verification after installation.
-- The macOS DMG is unsigned and may trigger Gatekeeper warnings when opened.
+- macOS build is signed with an Apple Development identity but not notarized; Gatekeeper may still warn on another machine.
 - If macOS Remote Login is off, Relay opens System Settings for the user to enable it. Pairing still depends on the Worker’s existing SSH account authentication; unrelated SSH policy and keys remain unchanged.
 - Generated `graphify-out/` was preserved outside the repo at `/private/tmp/compute-relay-graphify-out-backup-20261203` so the Mac workspace could safely switch to `main`; it is not part of project source.
