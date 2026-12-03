@@ -6,11 +6,12 @@
 
 ## Current checkpoint — 2026-12-03
 
-- Mac and Linux source were synced to `main` at `1f93e87762cebb5de183a444a44480de13c22dc7` for release `0.2.2`. Linux Worker built the DEB and full suite: 97 tests, 96 passed, 1 macOS-only skip. DEB SHA-256: `c7e3221a8d89e94ed0ef7adf9553ca577c68c3577241145441526070173198e0`.
-- Linux `0.2.2` install completed in the visible terminal. Extracted DEB modes were correct, but upgrading preserved existing `0775` app directories; the installed app correctly rejected the helper as unsafe. A Debian `afterInstall` script now repairs those exact paths after upgrade; rebuild, reinstall, and Worker start verification are pending.
-- Mac `0.2.2` DMG and ZIP built. `hdiutil verify` and deep strict code-sign verification passed. DMG SHA-256: `89bb47100c48ba21d5ea828f450d48908fe81f96790d4b6d3effa0bcf13df67b`. Finder replaced the installed app; it visibly reports `v0.2.2`.
-- Mac Host Stop/Start passed in `0.2.2`. Worker Start opened Sharing settings because Remote Login is off; the toggle was left off. The UI said “choose Retry” although its button says “Start Worker.” Source now names the actual button, has a regression test, and is bumped to `0.2.3`; focused lifecycle suite passes (4 tests). A pre-package-fix `0.2.3` Mac build verified successfully; rebuild it with the final synchronized source.
-- Mac Host is running. Configuration and SSH keys were preserved. Old Linux AppImage cleanup and the temporary Mac app backup remain pending latest-build verification.
+- Source at `c766454f540d3a1b79ef25114f14a9a2bca066f8` is pushed to `main`; both checkouts were synced before release `0.2.3`. Linux Worker ran 98 tests (97 passed, 1 macOS-only skip) and built DEB SHA-256 `3047d84b7cd667daeb4c8224435fc61cf990c5cb6287586aae9003cceb6e4e70`.
+- Linux `0.2.2` remains installed. The `0.2.3` DEB contains the root-run `afterInstall` permission repair; its control script was verified, but the visible install is pending because Linux relocked. The user was asked to unlock; verify installed modes (`0755`) and `_trusted_linux_helper()` after upgrade to restore Worker tools.
+- Mac `0.2.3` DMG and ZIP built from `c766454`. DMG SHA-256: `4757a05a6429273946561b1aa0ca57464d773d835c9aa23bcf44ecf1fd87777f`; Finder installed it and the app visibly reports `v0.2.3`. Code-sign verification passed before launch, then failed after Python created `__pycache__` files inside the signed bundle. Notarization was skipped.
+- Release `0.2.4` now sets `PYTHONDONTWRITEBYTECODE=1` for Electron's Python backend, the macOS LaunchAgent, and the Linux systemd Worker. The local suite passes 99 tests with 7 platform skips; final build, install, and post-launch code-sign verification remain pending.
+- Installed Mac `0.2.3` Host Start passed. Worker Start displayed the corrected “choose Start Worker again” copy and opened Sharing settings with Remote Login off; the setting remains unchanged. Mac Host is restored and running. Configuration and SSH keys were preserved.
+- Old Linux AppImage cleanup and the temporary Mac app backup remain pending latest-build verification.
 
 **Plan** — [Implementation and acceptance plan](plans/no-terminal-desktop-setup.md) · **Updated** 2026-12-03
 
@@ -48,17 +49,17 @@
 
 | Area | Status |
 |---|---|
-| Linux DEB build and unit suite | `0.2.2` build and suite passed; `0.2.3` after-install repair sync/build pending |
-| Linux install and Start/Stop UI | `0.2.2` installed but helper trust fails on preserved `0775` directories; reinstall fixed package and verify Start/Stop, service state, and launcher |
+| Linux DEB build and unit suite | `0.2.3` built from `c766454`; 98 tests, 97 passed, 1 macOS-only skip. `0.2.4` service environment change awaits Worker restore and rebuild. |
+| Linux install and Start/Stop UI | `0.2.2` remains installed; `0.2.3` terminal install awaits unlocked desktop. Verify post-install modes, helper trust, Start/Stop, service state, and launcher. |
 | Old Linux AppImage cleanup | Pending latest-app verification; preserve config, SSH keys, and workspaces |
 | Fresh-account pairing, retries, rollback, existing-key preservation | Unit checked; cross-machine check pending |
 | Host MCP startup/list and live paired Worker operation | Protocol checked locally; paired live operation pending |
 | Linux service setup, restart, stop, and reboot behavior | Not exercised on the physical desktop |
-| macOS Host Start/Stop | Passed in packaged `0.2.2` app; Host restored running |
-| macOS Worker Start/Stop, SSH setup, pairing | `0.2.2` Worker Start opened Sharing settings for disabled Remote Login; actual availability and pairing remain blocked until user enables Remote Login. Retry copy fixed for `0.2.3`. |
+| macOS Host Start/Stop | Passed in installed `0.2.3` app; Host restored running |
+| macOS Worker Start/Stop, SSH setup, pairing | Installed `0.2.3` shows correct recovery copy for disabled Remote Login; security toggle remains off, so Worker availability and pairing are blocked until user enables it. |
 | Keyboard/screen-reader/reduced-motion acceptance | UI updated; manual acceptance pending |
 | Clean-machine install, upgrade, repair, uninstall | Linux install pending; macOS bundle smoke test only |
-| Signing and notarization | `0.2.2` passed deep strict code-sign verification; notarization skipped because notarize options were unavailable |
+| Signing and notarization | `0.2.3` passed before launch but failed after Python bytecode writes; `0.2.4` fix awaits packaged post-launch check. Notarization skipped. |
 | Optional A2A local SSH tunnel | Not required for current SSH-stdio MCP workflow; add only if external A2A HTTP clients enter first-release scope |
 
 ## Host/Worker learning and follow-through

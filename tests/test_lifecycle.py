@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
 from pathlib import Path
 import tempfile
 import unittest
@@ -12,6 +13,21 @@ import compute_relay_worker
 
 
 class WorkerLifecycleTests(unittest.TestCase):
+    def test_macos_launch_agent_disables_bytecode_writes(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {"HOME": temporary}):
+            agent = Path(temporary) / "Library" / "LaunchAgents" / "worker.plist"
+            def launchctl(args, **kwargs):
+                return lifecycle.subprocess.CompletedProcess(args, 1 if args[1] == "print" else 0, "", "")
+
+            with patch.object(lifecycle, "MAC_AGENT", agent):
+                with patch.object(lifecycle, "ssh_server_ready", return_value=True):
+                    with patch.object(lifecycle.subprocess, "run", side_effect=launchctl):
+                        ok, message = lifecycle._write_launch_agent()
+
+            self.assertTrue(ok, message)
+            payload = plistlib.loads(agent.read_bytes())
+            self.assertEqual(payload["EnvironmentVariables"], {"PYTHONDONTWRITEBYTECODE": "1"})
+
     def test_untrusted_linux_helper_reports_reinstall_recovery(self):
         with patch.object(lifecycle, "_trusted_linux_helper", return_value=False):
             self.assertEqual(

@@ -130,6 +130,7 @@ def service_unit(runtime, app):
         "Type=simple",
         "User=%i",
         "WorkingDirectory=~",
+        "Environment=PYTHONDONTWRITEBYTECODE=1",
         f"ExecStart={systemd_quote(str(runtime))} {systemd_quote(str(app))} --worker-service",
         "Restart=on-failure",
         "RestartSec=5s",

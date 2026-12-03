@@ -16,6 +16,7 @@ class LinuxWorkerHelperTests(unittest.TestCase):
         unit = worker_helper.service_unit("/opt/Compute Relay/runtime/bin/python3", "/opt/Compute Relay/app/relay_app.py")
         self.assertIn("User=%i", unit)
         self.assertIn("WorkingDirectory=~", unit)
+        self.assertIn("Environment=PYTHONDONTWRITEBYTECODE=1", unit)
         self.assertNotIn("Environment=HOME=", unit)
         self.assertNotIn("WorkingDirectory=%h", unit)
 

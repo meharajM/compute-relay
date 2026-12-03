@@ -229,6 +229,7 @@ def _write_launch_agent() -> tuple[bool, str]:
             "RunAtLoad": True,
             "KeepAlive": True,
             "ProcessType": "Background",
+            "EnvironmentVariables": {"PYTHONDONTWRITEBYTECODE": "1"},
             "StandardOutPath": str(pathlib.Path.home() / "Library" / "Logs" / "Compute Relay Worker.log"),
             "StandardErrorPath": str(pathlib.Path.home() / "Library" / "Logs" / "Compute Relay Worker.log"),
         }, fmt=plistlib.FMT_XML, sort_keys=True)

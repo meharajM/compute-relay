@@ -111,6 +111,7 @@ function startBackend() {
       cwd: relayRoot,
       env: {
         ...process.env,
+        PYTHONDONTWRITEBYTECODE: "1",
         COMPUTE_RELAY_SESSION_TOKEN: token,
         COMPUTE_RELAY_APP_VERSION: app.getVersion(),
       },
