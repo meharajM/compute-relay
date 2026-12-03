@@ -177,8 +177,21 @@ class HostScanner:
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_REUSEPORT"):
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                except OSError:
+                    pass
+            sock.settimeout(1.0)
+            sock.bind(("", self.port))
+        except OSError:
+            sock.close()
+            raise
         self._stop.clear()
-        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread = threading.Thread(target=self._run, args=(sock,), daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
@@ -195,17 +208,8 @@ class HostScanner:
                 del self._workers[k]
             return list(self._workers.values())
 
-    def _run(self) -> None:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        if hasattr(socket, "SO_REUSEPORT"):
-            try:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-            except Exception:
-                pass
-        sock.settimeout(1.0)
+    def _run(self, sock: socket.socket) -> None:
         try:
-            sock.bind(("", self.port))
             while not self._stop.is_set():
                 try:
                     data, addr = sock.recvfrom(4096)

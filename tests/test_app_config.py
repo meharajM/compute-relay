@@ -78,6 +78,23 @@ class ConfigIOTests(unittest.TestCase):
 
 
 class AgentConfigTests(unittest.TestCase):
+    def test_active_worker_tasks_render_task_name_and_goal_without_changing_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            original = {"ssh_host": "dev@192.0.2.8", "remote_workdir": "~/work", "custom": {"keep": True}}
+            config.write_text(json.dumps(original), encoding="utf-8")
+            response = {"ok": True, "tasks": [{
+                "metadata": {"task_name": "fix-tests", "project_path": "/work/project", "goal": "Repair failing tests"},
+                "status": {"state": "TASK_STATE_WORKING"},
+            }]}
+            with patch.object(relay_app, "CONFIG_PATH", config), patch.object(compute_handoff, "request_worker", return_value=response):
+                tasks = relay_app.active_worker_tasks()
+            self.assertEqual(tasks["tasks"], [{
+                "title": "fix-tests", "project": "/work/project",
+                "description": "Repair failing tests", "state": "Working",
+            }])
+            self.assertEqual(json.loads(config.read_text(encoding="utf-8")), original)
+
     def test_antigravity_mcp_update_preserves_existing_fields_and_adds_mcp_mode(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)

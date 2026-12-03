@@ -6,6 +6,10 @@
 
 ## Current checkpoint — 2026-12-03
 
+- Added `skills/project-learning/SKILL.md` and repository guidance to apply it on every task. It directs future work to check evidence, preserve both machines' changes, turn demonstrated lessons into product fixes, and record verification and open work.
+
+- In progress: Host scanner now binds its LAN socket before reporting startup; bind errors reach the app instead of showing a false scanning state. Focused discovery and app config checks passed (13 tests, 1 skip) on macOS. This source change is not yet packaged or verified on Linux. Existing uncommitted app and test changes were preserved.
+
 - Mac and Linux `0.2.5` artifacts and test suites correspond to source commit `f3368547b4f14df71da95e784515262d972a3002`; follow-up docs and skill updates are pushed to `main` and synced to Linux. Mac and Linux suites each ran 100 tests (7 Mac platform skips; 1 Mac-only Linux skip). The Linux `0.2.5` DEB SHA-256 is `998f669ed7933eb99f15fbb24e1c29a2db51c5e84dba949d90175426994f3104`; its package metadata is `0.2.5`, and the archive contains no Python bytecode.
 - Mac arm64 `0.2.5` DMG and ZIP were built from `f336854`: DMG SHA-256 `00703b71306eb7712294671c97cf3017de33344255b3b3e38452784e0dbbec3f`; ZIP SHA-256 `142703e127ef1f980f3b794e9a363895587a434f408dfd356fcc143651ba0672`.
 - Finder replaced `/Applications/Compute Relay.app` with the `0.2.5` app. The installed bundle plist and visible UI both report `0.2.5`; the running process path is `/Applications/Compute Relay.app`. Deep-strict signature verification passed before and after launch, and the installed bundle still contains zero `__pycache__`, `.pyc`, or `.pyo` files. Host Start changed to Stop Host. Old mounted Compute Relay images were ejected to prevent launching stale copies.

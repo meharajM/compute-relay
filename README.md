@@ -108,6 +108,24 @@ The browser is a separate SSH-managed session, limited to one private-profile se
 
 ## Quick start
 
+### Desktop app installation
+
+Download the desktop installer for your machine from the [latest Compute Relay release](https://github.com/meharajM/compute-relay/releases/latest). These packages are separate from the command-line setup below.
+
+#### macOS (Apple silicon)
+
+Download `Compute Relay-0.2.6-arm64.dmg`, open it, and drag **Compute Relay** into **Applications**. Quit an older copy before replacing it, then open **Applications → Compute Relay**. The app can run as either Host or Worker.
+
+#### Linux (Debian/Ubuntu, amd64)
+
+Download `compute-relay-desktop_0.2.6_amd64.deb`, then install it from the download directory:
+
+```sh
+sudo apt install ./compute-relay-desktop_0.2.6_amd64.deb
+```
+
+Open **Compute Relay** from the applications menu. The package installs its required system dependencies and supports either Host or Worker mode. To upgrade, install the newer `.deb` the same way.
+
 The public repository is [github.com/meharajM/compute-relay](https://github.com/meharajM/compute-relay). Run one setup command from the repository on each machine.
 
 ### 1. Set up the Linux worker

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from unittest.mock import patch
 
 from app.discovery import HostScanner, MAGIC, parse_worker_datagram
 
@@ -36,6 +37,15 @@ class DiscoveryValidationTests(unittest.TestCase):
 
 
 class HostScannerLifecycleTests(unittest.TestCase):
+    def test_bind_failure_is_reported_before_scanner_starts(self):
+        scanner = HostScanner(port=0)
+        with patch("app.discovery.socket.socket") as factory:
+            factory.return_value.bind.side_effect = OSError("bind failed")
+            with self.assertRaisesRegex(OSError, "bind failed"):
+                scanner.start()
+            factory.return_value.close.assert_called_once()
+        self.assertFalse(scanner.is_running())
+
     def test_running_state_supports_saved_host_restart(self):
         scanner = HostScanner(port=0)
         scanner.start()

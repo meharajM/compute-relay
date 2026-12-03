@@ -117,6 +117,9 @@ HTML = """<!doctype html>
   .proc-item { padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-subtle); margin-bottom: 8px; }
   .proc-top { display: flex; justify-content: space-between; gap: 10px; align-items: flex-start; }
   .proc-cmd { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-word; margin-top: 6px; color: var(--muted); }
+  .process-list { max-height: 220px; overflow-y: auto; margin-top: 10px; }
+  .task-item { padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; margin-bottom: 8px; }
+  .task-item p { margin: 4px 0 0; white-space: pre-wrap; }
   .pill { font-size: 12px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border); white-space: nowrap; }
   .pill.ok { color: var(--ok); border-color: var(--ok-line); background:var(--ok-tint); }
   .pill.warn { color: var(--warn); border-color: var(--warn-line); background:var(--warn-tint); }
@@ -173,8 +176,11 @@ HTML = """<!doctype html>
 
   <div id="hostView" style="display:none;">
     <div class="card">
-      <h2 id="workersTitle">Workers on your network</h2>
-      <p class="muted">Choose a computer on this LAN or enter its address over your existing VPN.</p>
+      <h2 id="workersTitle">Worker connection</h2>
+      <div id="activeWorker" class="muted"></div>
+      <button type="button" id="changeWorkerButton" onclick="showWorkerPicker()" hidden>Change worker</button>
+      <div id="workerPicker" hidden>
+      <p class="muted">This app keeps one active Worker connection. Choose a computer on this LAN or enter its address over your existing VPN.</p>
       <div id="workersList" class="muted">Scanning local network...</div>
       <div class="manual-target" role="group" aria-label="Use an existing SSH connection">
         <div class="target-field"><label for="manualTarget">Worker address</label><input id="manualTarget" name="manualTarget" autocomplete="off" spellcheck="false" placeholder="user@192.168.1.24" /></div>
@@ -189,6 +195,7 @@ HTML = """<!doctype html>
         <label class="pair-confirm"><input type="checkbox" id="pairConfirmation" />I compared this fingerprint with the Worker screen.</label>
         <p class="pair-note muted" id="pairFingerprintHelp">Pairing adds a Relay-labeled SSH key to the Worker account. Its displayed fingerprint must match before the key is installed. If needed, the account password is used only for initial authorization and is not saved.</p>
       </div>
+      </div>
     </div>
     <div class="grid">
       <div class="card">
@@ -196,8 +203,11 @@ HTML = """<!doctype html>
         <pre id="hostStatus">Loading...</pre>
       </div>
       <div class="card">
-        <h2>Active Worker Processes</h2>
-        <div id="procOut" class="muted">Loading...</div>
+        <details id="processDetails">
+          <summary><strong>Active Worker Tasks &amp; Processes</strong></summary>
+          <div id="taskOut" class="process-list muted">Open to load delegated tasks.</div>
+          <div id="procOut" class="process-list muted"></div>
+        </details>
       </div>
     </div>
     <div class="card">
@@ -206,15 +216,15 @@ HTML = """<!doctype html>
     </div>
     <div class="card">
       <h2>AI Agent Integrations</h2>
-      <div class="muted" style="margin-bottom:10px;">One-click install for the <code>compute-handoff</code> skill and <code>compute_relay</code> MCP server:</div>
-      <div style="display:flex;flex-wrap:wrap;gap:8px;">
-        <button class="primary" onclick="integrateAgent('antigravity')">Antigravity</button>
-        <button class="primary" onclick="integrateAgent('codex')">Codex</button>
-        <button class="primary" onclick="integrateAgent('claude')">Claude</button>
-        <button class="primary" onclick="integrateAgent('vscode')">VS Code Copilot</button>
-        <button class="primary" onclick="integrateAgent('opencode')">OpenCode</button>
+      <div class="muted" style="margin-bottom:10px;">Apply Compute Relay settings to an AI platform. Existing platform settings are preserved.</div>
+      <div id="integrationButtons" style="display:flex;flex-wrap:wrap;gap:8px;">
+        <button class="primary" onclick="integrateAgent('antigravity')">Apply to Antigravity</button>
+        <button class="primary" onclick="integrateAgent('codex')">Apply to Codex</button>
+        <button class="primary" onclick="integrateAgent('claude')">Apply to Claude</button>
+        <button class="primary" onclick="integrateAgent('vscode')">Apply to VS Code Copilot</button>
+        <button class="primary" onclick="integrateAgent('opencode')">Apply to OpenCode</button>
       </div>
-      <pre id="integrateStatus" style="margin-top:10px;">Click an agent above to configure it.</pre>
+      <pre id="integrateStatus" role="status" aria-live="polite" style="margin-top:10px;">Choose an AI platform to apply Compute Relay settings.</pre>
     </div>
     <div class="card">
       <h2>Worker Local Model Agent</h2>
@@ -381,16 +391,8 @@ function appendWorkerCard(container, { hostname, subtitle, fingerprint, onPair, 
   }
   container.append(card);
 }
-function renderWorkerList(container, workers, current) {
+function renderWorkerList(container, workers) {
   container.replaceChildren();
-  if (current) {
-    appendWorkerCard(container, {
-      hostname: current.hostname,
-      subtitle: current.target,
-      fingerprint: current.fingerprint,
-    });
-    return;
-  }
   if (!workers.length) {
     const empty = document.createElement('p');
     empty.className = 'muted';
@@ -410,9 +412,55 @@ function renderWorkerList(container, workers, current) {
     });
   }
 }
+function showWorkerPicker() {
+  document.getElementById('workerPicker').hidden = false;
+  document.getElementById('changeWorkerButton').hidden = true;
+}
+function renderActiveWorker(host, target, connected) {
+  document.getElementById('activeWorker').textContent = `${host || (target ? 'Saved Worker' : 'No Worker connected')} · ${target || 'Choose a Worker to connect'}`;
+  document.getElementById('changeWorkerButton').hidden = !connected;
+  document.getElementById('workerPicker').hidden = connected;
+}
+function renderTasks(data) {
+  const el = document.getElementById('taskOut');
+  el.replaceChildren();
+  if (!data.ok) { el.textContent = data.error || 'Could not load active tasks.'; return; }
+  if (!data.tasks.length) { el.textContent = 'No active delegated tasks.'; return; }
+  for (const task of data.tasks) {
+    const item = document.createElement('div');
+    item.className = 'task-item';
+    const title = document.createElement('strong');
+    title.textContent = task.title || 'Delegated task';
+    const project = document.createElement('div');
+    project.className = 'muted';
+    project.textContent = [task.project, task.state].filter(Boolean).join(' · ');
+    const description = document.createElement('p');
+    description.textContent = task.description || 'No task description provided.';
+    item.append(title, project, description);
+    el.append(item);
+  }
+}
+let activityLoading = false;
+async function loadWorkerActivity() {
+  if (activityLoading) return;
+  activityLoading = true;
+  const taskOut = document.getElementById('taskOut');
+  taskOut.textContent = 'Loading delegated tasks…';
+  try {
+    const [tasks, processes] = await Promise.all([api('/api/tasks'), api('/api/processes')]);
+    renderTasks(tasks);
+    renderProcesses('procOut', processes);
+  } catch (error) {
+    taskOut.textContent = 'Could not load Worker activity: ' + error.message;
+  } finally {
+    activityLoading = false;
+  }
+}
 async function integrateAgent(agent) {
   const el = document.getElementById('integrateStatus');
-  el.textContent = 'Configuring ' + agent + '...';
+  const buttons = document.querySelectorAll('#integrationButtons button');
+  buttons.forEach(item => { item.disabled = true; });
+  el.textContent = 'Applying Compute Relay settings to ' + agent + '…';
   try {
     const d = await api('/api/integrate', {
       method: 'POST',
@@ -422,6 +470,8 @@ async function integrateAgent(agent) {
     el.textContent = d.message + (d.ok ? ' Restart this client to load the tools.' : '');
   } catch (error) {
     el.textContent = 'Could not configure ' + agent + ': ' + error.message;
+  } finally {
+    buttons.forEach(item => { item.disabled = false; });
   }
 }
 let modelsLoaded = false;
@@ -554,7 +604,11 @@ async function refreshGpu() {
     gpuLoading = false;
   }
 }
+let refreshing = false;
 async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
+  try {
   let s;
   try {
     s = await api('/api/state');
@@ -596,35 +650,24 @@ async function refresh() {
   document.getElementById('workerView').style.display = s.mode === 'worker' ? 'block' : 'none';
 
   if (s.mode === 'host') {
-    const [st, pr, w] = await Promise.all([api('/api/status'), api('/api/processes'), api('/api/workers')]);
-    setupGuide.hidden = false;
-    document.getElementById('setupTitle').textContent = st.ok ? 'SSH access verified' : (s.configured_target ? 'SSH access check' : 'Connect your computers');
-    document.getElementById('setupIntro').textContent = st.ok
-      ? 'Relay reached the saved Worker using this computer’s current OpenSSH settings. Configure your agent below, then restart it to load the tools.'
-      : (s.configured_target
-        ? 'Relay could not reach the saved Worker. Check its address, SSH service, and current OpenSSH access.'
-        : 'Start Worker on the other computer, then select it here or enter its address over your existing VPN.');
-    document.getElementById('setupSteps').innerHTML = st.ok
-      ? '<li>Choose your development agent below.</li><li>Restart that agent so it reloads Compute Relay.</li><li>Check its remote tools before sending work.</li>'
-      : '<li>Start Worker on the other computer.</li><li>Choose it on this LAN, or enter its address over your VPN.</li><li>Verify SSH access before sending work.</li>';
-    document.getElementById('hostStatus').textContent = st.output || 'Not connected';
-    renderProcesses('procOut', pr);
-    const el = document.getElementById('workersList');
+    const [st, w] = await Promise.all([api('/api/status'), api('/api/workers')]);
     const connected = st.ok;
+    setupGuide.hidden = connected;
+    if (!connected) {
+      document.getElementById('setupTitle').textContent = s.configured_target ? 'Worker connection check' : 'Connect your computers';
+      document.getElementById('setupIntro').textContent = s.configured_target
+        ? 'Relay could not reach the saved Worker. Check its address, SSH service, and current OpenSSH access.'
+        : 'Start Worker on the other computer, then select it here or enter its address over your existing VPN.';
+    }
+    document.getElementById('hostStatus').textContent = st.output || 'Not connected';
+    const el = document.getElementById('workersList');
     const target = (s.configured_target || '').trim();
-    document.getElementById('workersTitle').textContent = connected ? 'Worker connection' : 'Workers on your network';
     if (connected) {
       const host = (st.output.match(/^Worker:\\s*(.+)$/m) || [,'Unknown worker'])[1].trim();
-      const match = (w.workers || []).find(x => x.target === target);
-      const fp = match ? match.fingerprint : (s.fingerprint || 'unknown');
-      const ip = match ? match.ip : (target.includes('@') ? target.split('@').pop() : target);
-      renderWorkerList(el, [], {
-        hostname: host,
-        target: target || ip || 'saved worker',
-        fingerprint: fp,
-      });
+      renderActiveWorker(host, target, true);
     } else {
-      renderWorkerList(el, Array.isArray(w.workers) ? w.workers : [], null);
+      renderActiveWorker('', target, false);
+      renderWorkerList(el, Array.isArray(w.workers) ? w.workers : []);
     }
     refreshGpu();
     if (connected) loadModels(false);
@@ -635,7 +678,13 @@ async function refresh() {
       `Target: ${s.user}@${s.ip}:${s.ssh_port}\n` +
       `SSH Fingerprint: ${s.fingerprint}`;
   }
+  } finally {
+    refreshing = false;
+  }
 }
+document.getElementById('processDetails').addEventListener('toggle', event => {
+  if (event.currentTarget.open) loadWorkerActivity();
+});
 refresh();
 setInterval(refresh, 3000);
 </script>
@@ -682,6 +731,38 @@ def process_snapshot() -> dict:
     return {"ok": ok, "processes": procs, "output": out}
 
 
+def active_worker_tasks() -> dict:
+    try:
+        with config_lock(CONFIG_PATH):
+            config = read_json_object(CONFIG_PATH)
+        target = config.get("ssh_host") or config.get("target")
+        if not target:
+            return {"ok": True, "tasks": []}
+        from compute_handoff import request_worker
+        result = request_worker({
+            **config,
+            "ssh_host": target,
+            "remote_workdir": config.get("remote_workdir") or "~/compute-handoff-work",
+        }, {"op": "a2a_list", "state": "TASK_STATE_WORKING", "assigned_to": "worker", "limit": 20})
+        if result.get("ok") is not True:
+            return {"ok": False, "error": str(result.get("error") or "Worker task list is unavailable."), "tasks": []}
+        tasks = []
+        for task in result.get("tasks", []) if isinstance(result.get("tasks", []), list) else []:
+            if not isinstance(task, dict):
+                continue
+            metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+            status = task.get("status") if isinstance(task.get("status"), dict) else {}
+            tasks.append({
+                "title": str(metadata.get("task_name") or metadata.get("project_path") or "Delegated task")[:100],
+                "project": str(metadata.get("project_path") or "")[:200],
+                "description": str(metadata.get("goal") or metadata.get("prompt") or "")[:600],
+                "state": str(status.get("state", "")).replace("TASK_STATE_", "").title(),
+            })
+        return {"ok": True, "tasks": tasks}
+    except (OSError, ValueError, SystemExit) as error:
+        return {"ok": False, "error": str(error), "tasks": []}
+
+
 def gpu_snapshot() -> dict:
     # The CLI is normally fast, but a 5s cache keeps a hung probe off the 3s poll.
     if GPU_CACHE["body"] is not None and time.time() - GPU_CACHE["at"] < 5:
@@ -721,7 +802,11 @@ def start_role() -> tuple[bool, str]:
             STATE["issue"] = message
             return False, message
     else:
-        SCANNER.start()
+        try:
+            SCANNER.start()
+        except OSError as error:
+            STATE["issue"] = f"LAN discovery could not start: {error}"
+            return False, STATE["issue"]
     try:
         persist_role_state(mode, True)
     except (OSError, ValueError) as error:
@@ -867,6 +952,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/processes":
             self._send_json(process_snapshot())
+            return
+
+        if path == "/api/tasks":
+            self._send_json(active_worker_tasks())
             return
 
         if path == "/api/gpu":
@@ -1218,8 +1307,11 @@ def load_saved_role() -> None:
     if STATE["mode"] == "worker":
         STATE["running"] = lifecycle.worker_is_running()
     elif config.get("role_running") is True:
-        SCANNER.start()
-        STATE["running"] = SCANNER.is_running()
+        try:
+            SCANNER.start()
+            STATE["running"] = SCANNER.is_running()
+        except OSError as error:
+            STATE.update(running=False, issue=f"LAN discovery could not start: {error}")
 
 
 def integrate_agent(agent: str) -> tuple[bool, str]:
