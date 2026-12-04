@@ -1304,6 +1304,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/status":
+            try:
+                with config_lock(CONFIG_PATH):
+                    config = read_json_object(CONFIG_PATH)
+            except FileNotFoundError:
+                config = {}
+            except (OSError, ValueError) as error:
+                self._send_json({"ok": False, "code": "config_error", "output": str(error)}, status=409)
+                return
+            if config.get("managed_pairing") is not True:
+                self._send_json({
+                    "ok": False, "code": "unpaired",
+                    "output": "No Relay-managed Worker pairing is active.",
+                })
+                return
             ok, out = run_cmd([sys.executable, str(ROOT / "compute_handoff.py"), "status"], timeout=30)
             self._send_json({"ok": ok, "output": out})
             return

@@ -88,6 +88,20 @@ class DesktopBackendSecurityTests(unittest.TestCase):
         self.assertIn("role_running", state)
         self.assertEqual(state["app_version"], "0.2.0")
 
+    def test_unpaired_status_does_not_read_legacy_owner_ssh_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = pathlib.Path(directory) / "config.json"
+            config_path.write_text(json.dumps({"ssh_host": "owner@worker.example"}), encoding="utf-8")
+            with patch.object(relay_app, "CONFIG_PATH", config_path), \
+                 patch.object(relay_app, "run_cmd") as run_cmd:
+                status, _, body = self.request("/api/status", {"X-Compute-Relay-Token": self.token})
+        result = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "unpaired")
+        self.assertIn("No Relay-managed Worker pairing", result["output"])
+        run_cmd.assert_not_called()
+
     def test_worker_credential_approval_is_visible_only_in_worker_mode_and_requires_checkbox(self):
         self.assertIn('id="workerCredentialsCard"', relay_app.HTML)
         self.assertIn('id="hostKeyConfirmation"', relay_app.HTML)
