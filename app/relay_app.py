@@ -46,7 +46,6 @@ STATE = {
 }
 BEACON = WorkerBeacon()
 SCANNER = HostScanner()
-GPU_CACHE: dict = {"at": 0.0, "body": None}
 WORKER_CREDENTIAL_OPERATION_LOCK = threading.Lock()
 
 
@@ -144,16 +143,13 @@ HTML = """<!doctype html>
   .pill.warn { color: var(--warn); border-color: var(--warn-line); background:var(--warn-tint); }
   .pill.err { color: var(--err); border-color: var(--err-line); background:var(--err-tint); }
   .setup-note { margin:12px 0 0; color:var(--muted); font-size:14px; }
-  .manual-target { display:grid; grid-template-columns:minmax(0,1fr) 120px auto; gap:10px; align-items:end; margin-top:18px; padding-top:16px; border-top:1px solid var(--border); }
-  .manual-target label { margin-top:0; }
-  .manual-target .target-field { min-width:0; }
-  .manual-note { grid-column:1/-1; margin:0; }
   .pair-form { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto; gap:10px; align-items:end; margin-top:16px; padding-top:16px; border-top:1px solid var(--border); }
   .pair-form label { margin-top:0; }
-  .pair-form .pair-confirm { grid-column:1/-1; margin:2px 0; font-weight:450; }
-  .pair-form .pair-note { grid-column:1/-1; margin:0; }
+  .pair-form .pair-confirm, .pair-form .pair-note, .pair-form .pair-key { grid-column:1/-1; }
+  .pair-form .pair-confirm { margin:2px 0; font-weight:450; }
+  .pair-form .pair-note { margin:0; }
   @media (max-width: 700px) { body { padding:18px 16px; } .role-card { align-items:flex-start; flex-direction:column; } .role-actions { width:100%; justify-content:space-between; } .worker-item { align-items:flex-start; flex-direction:column; } }
-  @media (max-width: 560px) { .manual-target, .pair-form { grid-template-columns:1fr; } .manual-note, .pair-form .pair-note, .pair-form .pair-confirm { grid-column:auto; } }
+  @media (max-width: 560px) { .pair-form { grid-template-columns:1fr; } .pair-form .pair-note, .pair-form .pair-confirm, .pair-form .pair-key { grid-column:auto; } }
   @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior:auto !important; animation-duration:.01ms !important; transition-duration:.01ms !important; } }
 </style>
 </head>
@@ -189,7 +185,7 @@ HTML = """<!doctype html>
     <ol class="setup-steps" id="setupSteps">
       <li>Start Worker on the computer that will run your project.</li>
       <li>Choose its LAN address, or enter its address over your VPN.</li>
-      <li>Verify SSH and the selected agent before sending work.</li>
+      <li>Pair a Relay-only identity and verify the status-only connection. Task capabilities are unavailable.</li>
     </ol>
   </section>
 
@@ -199,20 +195,20 @@ HTML = """<!doctype html>
       <div id="activeWorker" class="muted"></div>
       <button type="button" id="changeWorkerButton" onclick="showWorkerPicker()" hidden>Change worker</button>
       <div id="workerPicker" hidden>
-      <p class="muted">This app keeps one active Worker connection. Choose a computer on this LAN or enter its address over your existing VPN.</p>
+      <p class="muted">Choose a Linux Worker on this LAN or enter its hostname over your existing VPN. Mac and Termux Worker roles are unavailable during this status-only cutover. Pairing uses a Relay-only key and the fixed <code>compute-relay</code> SSH account.</p>
       <div id="workersList" class="muted">Scanning local network...</div>
-      <div class="manual-target" role="group" aria-label="Use an existing SSH connection">
-        <div class="target-field"><label for="manualTarget">Worker address</label><input id="manualTarget" name="manualTarget" autocomplete="off" spellcheck="false" placeholder="user@192.168.1.24" /></div>
+      <div class="pair-form" role="group" aria-label="Prepare and verify a Relay-only Worker pairing">
+        <div class="target-field"><label for="manualTarget">Worker hostname or IP</label><input id="manualTarget" name="manualTarget" autocomplete="off" spellcheck="false" placeholder="192.168.1.24" /></div>
         <div><label for="manualPort">SSH port</label><input id="manualPort" name="manualPort" type="number" min="1" max="65535" value="22" /></div>
-        <button type="button" class="primary" onclick="saveManualTarget()">Use existing SSH access</button>
-        <p class="manual-note muted">This saves a target for an SSH connection already authorized on this computer. Discovery alone never approves or pairs a device.</p>
-      </div>
-      <div class="pair-form" role="group" aria-label="Pair a Worker with a managed SSH key">
         <div><label for="pairFingerprint">Worker SSH fingerprint</label><input id="pairFingerprint" autocomplete="off" spellcheck="false" placeholder="SHA256:…" aria-describedby="pairFingerprintHelp" /></div>
-        <div><label for="pairPassword">Worker account password <span class="muted">(only if asked)</span></label><input id="pairPassword" type="password" autocomplete="current-password" /></div>
-        <button type="button" class="primary" id="pairButton" onclick="pairWorker()">Pair Worker</button>
-        <label class="pair-confirm"><input type="checkbox" id="pairConfirmation" />I compared this fingerprint with the Worker screen.</label>
-        <p class="pair-note muted" id="pairFingerprintHelp">Pairing adds a Relay-labeled SSH key to the Worker account. Its displayed fingerprint must match before the key is installed. If needed, the account password is used only for initial authorization and is not saved.</p>
+        <button type="button" class="primary" id="preparePairButton" onclick="prepareWorkerPairing()">Prepare Relay key</button>
+        <label class="pair-confirm"><input type="checkbox" id="pairConfirmation" />I compared this Worker SSH fingerprint with its screen.</label>
+        <p class="pair-note muted" id="pairFingerprintHelp">First prepare the key, then copy its public line into the Worker-local approval screen and approve it there. Relay never asks for a Worker account password or installs a key in an owner account.</p>
+        <div class="pair-key"><label for="relayPublicKey">Relay Host public key</label><textarea id="relayPublicKey" rows="3" readonly autocomplete="off" spellcheck="false" placeholder="Prepare the Relay key to show the public line."></textarea></div>
+        <button type="button" id="copyRelayPublicKeyButton" onclick="copyRelayPublicKey()" disabled>Copy public key</button>
+        <label class="pair-confirm"><input type="checkbox" id="workerApprovalConfirmation" />I pasted this public key into the Worker app and approved it.</label>
+        <button type="button" class="primary" id="pairButton" onclick="verifyWorkerPairing()">Verify after Worker approval</button>
+        <p class="pair-note muted">Only <code>worker.status</code> is granted. Task, model, browser, desktop, Git, and A2A capabilities are not ready.</p>
       </div>
       </div>
     </div>
@@ -220,18 +216,17 @@ HTML = """<!doctype html>
       <div class="card">
         <h2>Host &amp; Worker Status</h2>
         <pre id="hostStatus">Loading...</pre>
+      <p class="setup-note">This is a status-only transport cutover. Task capabilities remain unavailable until their scoped Worker brokers are integrated.</p>
       </div>
       <div class="card">
-        <details id="processDetails">
-          <summary><strong>Active Worker Tasks &amp; Processes</strong></summary>
-          <div id="taskOut" class="process-list muted">Open to load delegated tasks.</div>
-          <div id="procOut" class="process-list muted"></div>
-        </details>
+        <h2>Worker Tasks &amp; Processes</h2>
+        <p class="muted" id="taskOut">Unavailable. Only worker.status is approved; scoped task brokers are not ready.</p>
+        <div id="procOut" class="process-list muted"></div>
       </div>
     </div>
     <div class="card">
       <h2>Worker GPUs</h2>
-      <div id="gpuOut" class="muted">Loading...</div>
+      <div id="gpuOut" class="muted">Unavailable. Only worker.status is approved.</div>
     </div>
     <div class="card">
       <h2>AI Agent Integrations</h2>
@@ -247,32 +242,18 @@ HTML = """<!doctype html>
     </div>
     <div class="card">
       <h2>Worker Local Model Agent</h2>
-      <div class="muted">Worker model commits completed changes on a new branch. Relay fetches that branch into a separate worktree beside your host checkout.</div>
-      <label for="agentProject">Project path on worker</label>
-      <input id="agentProject" placeholder="~/compute-handoff-work/PROJECT" />
-      <label for="agentLocalProject">Matching Git checkout on this host</label>
-      <input id="agentLocalProject" placeholder="/Users/you/Developer/PROJECT" />
-      <label for="agentTask">Task name</label>
-      <input id="agentTask" placeholder="fix-tests" />
-      <label for="agentModel">Model</label>
-      <select id="agentModel"><option value="">Loading worker models...</option></select>
-      <label for="agentPrompt">Prompt</label>
-      <textarea id="agentPrompt" placeholder="Describe the change and which tests to run."></textarea>
-      <div style="display:flex;gap:8px;margin-top:10px;">
-        <button class="primary" onclick="runLocalAgent()">Run on worker</button>
-        <button onclick="loadModels(true)">Refresh models</button>
-      </div>
-      <pre id="agentOut" style="margin-top:10px;">Pick a model and describe a task.</pre>
+      <p class="muted">Unavailable. Only worker.status is approved. Coding, model, browser, desktop, and Git capabilities remain disabled until scoped Worker brokers are integrated.</p>
+      <pre id="agentOut" style="margin-top:10px;">Worker task execution is unavailable.</pre>
     </div>
   </div>
 
   <div id="workerView" style="display:none;">
     <div class="card">
       <h2>Worker readiness</h2>
-      <p class="muted">Start Worker to make this computer available in the background. Relay uses the SSH service and settings already on this computer.</p>
+      <p class="muted">Start the Linux Worker to serve aggregate status in the background. Stopping it stops the Worker service, but approved Relay credentials remain authorized for worker.status until explicitly revoked here.</p>
       <div id="sshReadiness" class="status" role="status" aria-live="polite"><span class="status-dot" aria-hidden="true"></span><span>Checking SSH service…</span></div>
       <pre id="workerInfo">Loading...</pre>
-      <p class="setup-note">If Remote Login is off on macOS, Start Worker opens Sharing settings so you can enable it. On Linux, the graphical authorization dialog handles required packages and service setup.</p>
+      <p class="setup-note">Linux Worker setup uses the graphical authorization dialog for required packages and service setup. Mac and Termux Worker modes are unavailable during this cutover.</p>
     </div>
     <section class="card" id="workerCredentialsCard" aria-labelledby="workerCredentialsTitle" hidden>
       <h2 id="workerCredentialsTitle">Approve a Host credential</h2>
@@ -285,7 +266,7 @@ HTML = """<!doctype html>
       <h3>Approved Hosts</h3>
       <div class="muted">Revoke any Host credential from this Worker.</div>
       <div id="workerCredentialsList" aria-live="polite">Loading approved Hosts…</div>
-      <p class="muted" style="margin-top:12px;">The current Host connection route remains unrestricted and does not use these credential IDs. This approval is not yet the secure Host transport.</p>
+      <p class="muted" style="margin-top:12px;">The Host uses this approved Relay key for the fixed status-only transport. Task capabilities are not ready.</p>
     </section>
   </div>
 </div>
@@ -377,6 +358,10 @@ async function revokeWorkerCredential(credentialId, button) {
   }
 }
 async function setMode(mode) {
+  if (mode === 'worker' && document.getElementById('btnWorker').disabled) {
+    document.getElementById('roleIssue').textContent = 'Worker mode is unavailable on this platform. Use a Linux Worker.';
+    return;
+  }
   try {
     await api('/api/mode', {
       method: 'POST',
@@ -406,60 +391,83 @@ async function toggleRole() {
     if (resultMessage) issue.textContent = resultMessage;
   }
 }
-async function connectWorker(target, sshPort) {
-  try {
-    const d = await api('/api/connect', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ target, ssh_port: sshPort || 22 })
-    });
-    await refresh();
-    document.getElementById('roleIssue').textContent = d.message || 'Worker connection verified.';
-  } catch (error) {
-    document.getElementById('roleIssue').textContent = error.message;
-  }
-}
-async function saveManualTarget() {
-  const target = document.getElementById('manualTarget').value.trim();
-  const port = Number(document.getElementById('manualPort').value);
-  await connectWorker(target, port);
-}
-function preparePair(target, port, fingerprint) {
-  document.getElementById('manualTarget').value = target;
-  document.getElementById('manualPort').value = String(port);
-  document.getElementById('pairFingerprint').value = /^SHA256:[A-Za-z0-9+/]{20,50}$/.test(fingerprint) ? fingerprint : '';
-  document.getElementById('pairConfirmation').checked = false;
-  document.getElementById('pairPassword').value = '';
-  document.getElementById('pairFingerprint').focus();
-}
-async function pairWorker() {
-  const button = document.getElementById('pairButton');
-  const password = document.getElementById('pairPassword');
+async function prepareWorkerPairing() {
+  const button = document.getElementById('preparePairButton');
   const issue = document.getElementById('roleIssue');
+  const host = document.getElementById('manualTarget').value.trim();
+  const port = Number(document.getElementById('manualPort').value);
+  const fingerprint = document.getElementById('pairFingerprint').value.trim();
+  if (!document.getElementById('pairConfirmation').checked) {
+    issue.textContent = 'Compare the Worker fingerprint with its screen and confirm before preparing.';
+    return;
+  }
   button.disabled = true;
-  issue.textContent = 'Verifying the Worker fingerprint and pairing…';
+  issue.textContent = 'Checking the Worker fingerprint and preparing the Relay public key…';
   try {
-    const result = await api('/api/pair', {
+    const result = await api('/api/pair/prepare', {
       method: 'POST',
-      body: JSON.stringify({
-        target: document.getElementById('manualTarget').value.trim(),
-        ssh_port: Number(document.getElementById('manualPort').value),
-        fingerprint: document.getElementById('pairFingerprint').value.trim(),
-        confirmed: document.getElementById('pairConfirmation').checked,
-        password: password.value,
-      })
+      body: JSON.stringify({ host, ssh_port: port, fingerprint, confirmed: true, worker_platform: 'Linux' }),
     });
-    await refresh();
-    issue.textContent = result.message || 'Worker paired.';
+    document.getElementById('relayPublicKey').value = result.public_key;
+    document.getElementById('workerApprovalConfirmation').checked = false;
+    document.getElementById('copyRelayPublicKeyButton').disabled = false;
+    issue.textContent = 'Public key ready. Copy it into the Worker-local approval screen; then verify here.';
   } catch (error) {
     issue.textContent = error.message;
   } finally {
-    password.value = '';
-    document.getElementById('pairConfirmation').checked = false;
     button.disabled = false;
   }
 }
-function appendWorkerCard(container, { hostname, subtitle, fingerprint, onPair, onExisting }) {
+async function copyRelayPublicKey() {
+  const key = document.getElementById('relayPublicKey');
+  const issue = document.getElementById('roleIssue');
+  if (!key.value) return;
+  key.focus();
+  key.select();
+  try {
+    await navigator.clipboard.writeText(key.value);
+    issue.textContent = 'Relay public key copied. Paste it into the Worker-local approval screen.';
+  } catch (_error) {
+    document.execCommand('copy');
+    issue.textContent = 'Relay public key selected. Copy it and paste it into the Worker-local approval screen.';
+  }
+}
+function preparePair(host, port, fingerprint, platform) {
+  if (platform !== 'Linux') {
+    document.getElementById('roleIssue').textContent = 'Only Linux Workers are available for this status-only pairing flow; Mac and Termux Workers are not supported yet.';
+    return;
+  }
+  document.getElementById('manualTarget').value = host;
+  document.getElementById('manualPort').value = String(port);
+  document.getElementById('pairFingerprint').value = /^SHA256:[A-Za-z0-9+/]{20,50}$/.test(fingerprint) ? fingerprint : '';
+  document.getElementById('pairConfirmation').checked = false;
+  document.getElementById('workerApprovalConfirmation').checked = false;
+  document.getElementById('relayPublicKey').value = '';
+  document.getElementById('copyRelayPublicKeyButton').disabled = true;
+  document.getElementById('pairConfirmation').focus();
+}
+async function verifyWorkerPairing() {
+  const button = document.getElementById('pairButton');
+  const issue = document.getElementById('roleIssue');
+  if (!document.getElementById('workerApprovalConfirmation').checked) {
+    issue.textContent = 'Confirm that you approved this Relay key on the Worker first.';
+    return;
+  }
+  button.disabled = true;
+  issue.textContent = 'Verifying the approved Relay key over the fixed status-only transport…';
+  try {
+    const result = await api('/api/pair/verify', {
+      method: 'POST', body: JSON.stringify({ confirmed: true }),
+    });
+    await refresh();
+    issue.textContent = result.message || 'Relay identity verified. Only worker.status is enabled; task capabilities are not ready. Keep the Compute Relay app running in Host mode to use MCP worker.status.';
+  } catch (error) {
+    issue.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+function appendWorkerCard(container, { hostname, subtitle, fingerprint, onPair }) {
   const card = document.createElement('div');
   card.className = 'worker-item';
   const details = document.createElement('div');
@@ -473,28 +481,24 @@ function appendWorkerCard(container, { hostname, subtitle, fingerprint, onPair, 
   identity.textContent = 'SSH fingerprint: ' + fingerprint;
   details.append(name, meta, identity);
   card.append(details);
-  if (onPair || onExisting) {
-    const actions = document.createElement('div');
-    actions.style.display = 'flex';
-    actions.style.flexWrap = 'wrap';
-    actions.style.gap = '8px';
-    if (onPair) {
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'primary';
-      button.textContent = 'Pair Worker';
-      button.addEventListener('click', onPair);
-      actions.append(button);
-    }
-    if (onExisting) {
+  const actions = document.createElement('div');
+  actions.style.display = 'flex';
+  actions.style.flexWrap = 'wrap';
+  actions.style.gap = '8px';
+  if (onPair) {
     const button = document.createElement('button');
     button.type = 'button';
-      button.textContent = 'Use existing SSH access';
-      button.addEventListener('click', onExisting);
-      actions.append(button);
-    }
-    card.append(actions);
+    button.className = 'primary';
+    button.textContent = 'Pair Worker';
+    button.addEventListener('click', onPair);
+    actions.append(button);
+  } else {
+    const unavailable = document.createElement('span');
+    unavailable.className = 'muted';
+    unavailable.textContent = 'Pairing unavailable for this Worker';
+    actions.append(unavailable);
   }
+  card.append(actions);
   container.append(card);
 }
 function renderWorkerList(container, workers) {
@@ -507,14 +511,15 @@ function renderWorkerList(container, workers) {
     return;
   }
   for (const worker of workers) {
-    if (typeof worker.target !== 'string' || typeof worker.hostname !== 'string') continue;
+    if (typeof worker.ip !== 'string' || typeof worker.hostname !== 'string') continue;
     const port = Number.isInteger(worker.ssh_port) && worker.ssh_port >= 1 && worker.ssh_port <= 65535 ? worker.ssh_port : 22;
     appendWorkerCard(container, {
       hostname: worker.hostname,
-      subtitle: `${String(worker.platform || 'Linux')} · ${worker.target} · SSH ${port}`,
+      subtitle: `${String(worker.platform || 'Linux')} · ${worker.ip} · SSH ${port}`,
       fingerprint: String(worker.fingerprint || 'unknown'),
-      onPair: () => preparePair(worker.target, port, String(worker.fingerprint || '')),
-      onExisting: () => connectWorker(worker.target, port),
+      onPair: worker.platform === 'Linux'
+        ? () => preparePair(worker.ip, port, String(worker.fingerprint || ''), worker.platform)
+        : null,
     });
   }
 }
@@ -523,7 +528,9 @@ function showWorkerPicker() {
   document.getElementById('changeWorkerButton').hidden = true;
 }
 function renderActiveWorker(host, target, connected) {
-  document.getElementById('activeWorker').textContent = `${host || (target ? 'Saved Worker' : 'No Worker connected')} · ${target || 'Choose a Worker to connect'}`;
+  document.getElementById('activeWorker').textContent = connected
+    ? `Relay paired · status received · ${host || target || 'Worker'} · worker.status only`
+    : `${target ? 'Pairing needs verification' : 'No Worker paired'} · ${target || 'Choose a Worker to pair'}`;
   document.getElementById('changeWorkerButton').hidden = !connected;
   document.getElementById('workerPicker').hidden = connected;
 }
@@ -728,18 +735,22 @@ async function refresh() {
   document.getElementById('meta').textContent = `${s.hostname} • ${s.os}${appVersion} • IP ${s.ip}`;
   document.getElementById('btnHost').setAttribute('aria-pressed', s.mode === 'host' ? 'true' : 'false');
   document.getElementById('btnWorker').setAttribute('aria-pressed', s.mode === 'worker' ? 'true' : 'false');
+  document.getElementById('btnWorker').disabled = s.worker_mode_supported !== true;
+  document.getElementById('btnWorker').title = s.worker_mode_supported === true
+    ? 'Use this computer as a Linux Worker'
+    : 'Worker mode is unavailable on this platform; use a Linux Worker';
   const roleName = s.mode === 'host' ? 'Host' : 'Worker';
   document.getElementById('roleHeading').textContent = roleName;
   document.getElementById('roleDescription').textContent = s.mode === 'host'
-    ? 'Connect to another computer and send work to its available resources.'
+    ? 'Pair with a Worker using a Relay-only key and verify its status-only transport.'
     : 'Make this computer available to a Host over your LAN or existing VPN.';
   const setupGuide = document.getElementById('setupGuide');
   document.getElementById('setupTitle').textContent = s.mode === 'host' ? 'Connect your computers' : 'Make this computer available';
   document.getElementById('setupIntro').textContent = s.mode === 'host'
-    ? 'Start Worker on the other computer, then choose it here. Relay verifies the SSH connection before work begins.'
+    ? 'Start Worker on the other computer, copy the Relay public key into its local approval screen, then verify the fixed SSH transport.'
     : 'Relay prepares the existing SSH service and keeps its Worker service available after the app window closes.';
   document.getElementById('setupSteps').innerHTML = s.mode === 'host'
-    ? '<li>Start Worker on the computer that will run your project.</li><li>Select it on this LAN, or enter its address over your VPN.</li><li>Verify SSH and the selected agent before sending work.</li>'
+    ? '<li>Start Worker on the other computer.</li><li>Compare its SSH fingerprint and copy the Relay public key into its local approval screen.</li><li>Verify the pairing. Only worker.status is enabled; task capabilities are unavailable.</li>'
     : '<li>Start Worker and approve any operating system setup prompt.</li><li>Confirm that OpenSSH is reachable on this computer.</li><li>Use the Host app to verify SSH access.</li>';
   const roleStatus = document.getElementById('roleStatus');
   roleStatus.className = 'status' + (s.role_running ? (s.mode === 'worker' ? ' ready' : ' active') : '');
@@ -757,32 +768,48 @@ async function refresh() {
   document.getElementById('workerView').style.display = s.mode === 'worker' ? 'block' : 'none';
 
   if (s.mode === 'host') {
+    if (s.pairing_pending_host) {
+      document.getElementById('manualTarget').value = s.pairing_pending_host;
+      document.getElementById('manualPort').value = String(s.pairing_pending_port || 22);
+      document.getElementById('pairFingerprint').value = s.pairing_pending_fingerprint || '';
+      try {
+        const identity = await api('/api/host-identity');
+        document.getElementById('relayPublicKey').value = identity.public_key;
+        document.getElementById('copyRelayPublicKeyButton').disabled = false;
+      } catch (_error) {
+        document.getElementById('relayPublicKey').value = '';
+        document.getElementById('copyRelayPublicKeyButton').disabled = true;
+      }
+    }
     const [st, w] = await Promise.all([api('/api/status'), api('/api/workers')]);
-    const connected = st.ok;
-    setupGuide.hidden = connected;
-    if (!connected) {
+    const authenticated = st.ok;
+    setupGuide.hidden = authenticated;
+    if (!authenticated) {
       document.getElementById('setupTitle').textContent = s.configured_target ? 'Worker connection check' : 'Connect your computers';
       document.getElementById('setupIntro').textContent = s.configured_target
-        ? 'Relay could not reach the saved Worker. Check its address, SSH service, and current OpenSSH access.'
-        : 'Start Worker on the other computer, then select it here or enter its address over your existing VPN.';
+        ? 'Relay could not verify its saved Worker identity. Check the Worker SSH service and Relay key approval.'
+        : 'Start the Linux Worker, compare its SSH fingerprint, and prepare a Relay public key for local approval.';
     }
     document.getElementById('hostStatus').textContent = st.output || 'Not connected';
     const el = document.getElementById('workersList');
     const target = (s.configured_target || '').trim();
-    if (connected) {
+    if (authenticated) {
       const host = (st.output.match(/^Worker:\\s*(.+)$/m) || [,'Unknown worker'])[1].trim();
       renderActiveWorker(host, target, true);
     } else {
       renderActiveWorker('', target, false);
       renderWorkerList(el, Array.isArray(w.workers) ? w.workers : []);
     }
-    refreshGpu();
-    if (connected) loadModels(false);
+    document.getElementById('taskOut').textContent = authenticated
+      ? 'Relay identity authenticated. Tasks and process data are unavailable until scoped Worker brokers are integrated.'
+      : 'Unavailable. Pair a Relay identity first; only worker.status will be enabled.';
+    document.getElementById('gpuOut').textContent = 'GPU access is unavailable during the status-only cutover.';
+    document.getElementById('agentOut').textContent = 'Worker task execution is unavailable.';
   } else {
     setupGuide.hidden = Boolean(s.role_running);
     document.getElementById('workerInfo').textContent =
       `Beacon: ${s.beacon_running ? 'Broadcasting on LAN (UDP 45454)' : 'Stopped'}\n` +
-      `Target: ${s.user}@${s.ip}:${s.ssh_port}\n` +
+      `Relay SSH account: compute-relay\nAddress: ${s.ip}:${s.ssh_port}\n` +
       `SSH Fingerprint: ${s.fingerprint}`;
     const credentialCard = document.getElementById('workerCredentialsCard');
     credentialCard.hidden = s.mode !== 'worker' || s.credential_enrollment_supported !== true;
@@ -792,9 +819,6 @@ async function refresh() {
     refreshing = false;
   }
 }
-document.getElementById('processDetails').addEventListener('toggle', event => {
-  if (event.currentTarget.open) loadWorkerActivity();
-});
 refresh();
 setInterval(refresh, 3000);
 </script>
@@ -810,77 +834,6 @@ def run_cmd(cmd: list[str], timeout: int = 15) -> tuple[bool, str]:
         return proc.returncode == 0, out.strip() or f"(exit {proc.returncode})"
     except Exception as exc:
         return False, str(exc)
-
-
-def parse_process_lines(text: str) -> list[dict[str, str]]:
-    processes = []
-    for raw in (text or "").splitlines():
-        line = raw.strip()
-        if not line or line.lower().startswith("pid "):
-            continue
-        parts = line.split(None, 5)
-        if len(parts) < 6:
-            continue
-        pid, cpu, mem, etime, stat, args = parts
-        processes.append({"pid": pid, "cpu": cpu, "mem": mem, "etime": etime, "stat": stat, "args": args})
-    return processes
-
-
-def process_snapshot() -> dict:
-    if STATE["mode"] == "host":
-        cmd = [sys.executable, str(ROOT / "compute_handoff.py"), "exec",
-               "ps -eo pid=,pcpu=,pmem=,etime=,stat=,args= --sort=-pcpu | head -n 15"]
-    elif platform.system() == "Darwin":
-        cmd = ["ps", "-axo", "pid=,pcpu=,pmem=,etime=,stat=,args="]
-    else:
-        cmd = ["bash", "-lc", "ps -eo pid=,pcpu=,pmem=,etime=,stat=,args= --sort=-pcpu | head -n 15"]
-    ok, out = run_cmd(cmd, timeout=12)
-    procs = parse_process_lines(out) if ok else []
-    if ok and platform.system() == "Darwin" and STATE["mode"] == "worker":
-        procs = sorted(procs, key=lambda p: float(p.get("cpu", "0") or 0), reverse=True)[:15]
-    return {"ok": ok, "processes": procs, "output": out}
-
-
-def active_worker_tasks() -> dict:
-    try:
-        with config_lock(CONFIG_PATH):
-            config = read_json_object(CONFIG_PATH)
-        target = config.get("ssh_host") or config.get("target")
-        if not target:
-            return {"ok": True, "tasks": []}
-        from compute_handoff import request_worker
-        result = request_worker({
-            **config,
-            "ssh_host": target,
-            "remote_workdir": config.get("remote_workdir") or "~/compute-handoff-work",
-        }, {"op": "a2a_list", "state": "TASK_STATE_WORKING", "assigned_to": "worker", "limit": 20})
-        if result.get("ok") is not True:
-            return {"ok": False, "error": str(result.get("error") or "Worker task list is unavailable."), "tasks": []}
-        tasks = []
-        for task in result.get("tasks", []) if isinstance(result.get("tasks", []), list) else []:
-            if not isinstance(task, dict):
-                continue
-            metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
-            status = task.get("status") if isinstance(task.get("status"), dict) else {}
-            tasks.append({
-                "title": str(metadata.get("task_name") or metadata.get("project_path") or "Delegated task")[:100],
-                "project": str(metadata.get("project_path") or "")[:200],
-                "description": str(metadata.get("goal") or metadata.get("prompt") or "")[:600],
-                "state": str(status.get("state", "")).replace("TASK_STATE_", "").title(),
-            })
-        return {"ok": True, "tasks": tasks}
-    except (OSError, ValueError, SystemExit) as error:
-        return {"ok": False, "error": str(error), "tasks": []}
-
-
-def gpu_snapshot() -> dict:
-    # The CLI is normally fast, but a 5s cache keeps a hung probe off the 3s poll.
-    if GPU_CACHE["body"] is not None and time.time() - GPU_CACHE["at"] < 5:
-        return GPU_CACHE["body"]
-    ok, out = run_cmd([sys.executable, str(ROOT / "compute_handoff.py"), "gpu"], timeout=8)
-    body = {"ok": ok, "output": out}
-    GPU_CACHE.update(at=time.time(), body=body)
-    return body
 
 
 def persist_role_state(mode: str, running: bool) -> None:
@@ -1166,6 +1119,8 @@ def _revoke_worker_credential(payload: dict) -> tuple[int, dict]:
 
 def apply_mode(mode: str) -> tuple[bool, str]:
     with WORKER_CREDENTIAL_OPERATION_LOCK:
+        if mode == "worker" and platform.system() != "Linux":
+            return False, "Worker mode is unavailable on this platform. Use a Linux Worker."
         if STATE["running"] and mode != STATE["mode"]:
             return False, "Stop the current role before switching this machine."
         try:
@@ -1178,6 +1133,8 @@ def apply_mode(mode: str) -> tuple[bool, str]:
 
 def start_role() -> tuple[bool, str]:
     mode = STATE["mode"]
+    if mode == "worker" and platform.system() != "Linux":
+        return False, "Worker mode is unavailable on this platform. Use a Linux Worker."
     if STATE["running"]:
         return True, f"{mode.title()} is already running."
     if mode == "worker":
@@ -1226,35 +1183,27 @@ def stop_role() -> tuple[bool, str]:
 
 
 def connect_to_worker(target: str, ssh_port: int = 22) -> tuple[bool, str]:
-    if not isinstance(target, str) or not re.fullmatch(r"[A-Za-z0-9_.@-]+", target) or target.startswith("-"):
-        return False, "Worker target must be an SSH alias or user@host."
+    try:
+        target = pairing._host_name(target)
+    except ValueError as error:
+        return False, str(error)
     if isinstance(ssh_port, bool) or not isinstance(ssh_port, int) or not 1 <= ssh_port <= 65535:
         return False, "SSH port must be an integer from 1 to 65535."
     try:
         with config_lock(CONFIG_PATH):
-            original = read_json_object(CONFIG_PATH)
-        previous_target = (original.get("ssh_host") or original.get("target") or "", original.get("ssh_port", 22))
-        candidate = {**original, "ssh_host": target, "ssh_port": ssh_port,
-                     "remote_workdir": original.get("remote_workdir") or "~/compute-handoff-work"}
+            config = read_json_object(CONFIG_PATH)
+        if (config.get("managed_pairing") is not True or config.get("ssh_host") != target or
+                config.get("ssh_port", 22) != ssh_port):
+            return False, "Only the saved Relay-managed Worker identity can connect. Prepare and verify pairing first."
         from compute_handoff import request_worker
-        response = request_worker(candidate, {"op": "status"})
-        if response.get("ok") is not True:
-            return False, str(response.get("error") or "SSH reached the target, but it is not a ready Compute Relay Worker.")
-        with config_lock(CONFIG_PATH):
-            current = read_json_object(CONFIG_PATH)
-            current_target = (current.get("ssh_host") or current.get("target") or "", current.get("ssh_port", 22))
-            if current_target != previous_target:
-                return False, "The saved Worker changed during this check. Review it and retry."
-            current["target"] = target
-            current["ssh_host"] = target
-            current["ssh_port"] = ssh_port
-            current.setdefault("remote_workdir", "~/compute-handoff-work")
-            atomic_write_json(CONFIG_PATH, current, mode=0o600)
+        response = request_worker(config, {"op": "status"})
+        if response.get("ok") is not True or not isinstance(response.get("status"), dict):
+            return False, str(response.get("error") or "Relay Worker identity verification failed.")
     except SystemExit as error:
-        return False, str(error) or "Could not verify SSH access to this Worker."
+        return False, str(error) or "Could not verify the Relay Worker identity."
     except (OSError, ValueError) as error:
-        return False, f"Worker settings were not saved: {error}"
-    return True, f"Verified SSH and Compute Relay Worker status for {target}. This uses the SSH trust settings already on this computer."
+        return False, f"Relay Worker verification failed: {error}"
+    return True, f"Relay identity verified with {target}. Aggregate worker.status is available; task capabilities are not ready. Keep the Compute Relay app running in Host mode to use MCP worker.status."
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -1297,13 +1246,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/state":
-            import getpass
             cfg = {}
             if CONFIG_PATH.exists():
                 try:
                     cfg = read_json_object(CONFIG_PATH)
                 except (OSError, ValueError) as error:
                     STATE["issue"] = f"Configuration needs attention: {error}"
+            pending = cfg.get("relay_pairing_pending") if isinstance(cfg, dict) else None
+            if not isinstance(pending, dict):
+                pending = {}
             role_running = STATE["running"] if STATE["mode"] == "host" else lifecycle.worker_is_running()
             STATE["running"] = role_running
             self._send_json({
@@ -1314,16 +1265,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "hostname": socket.gethostname(),
                 "os": f"{platform.system()} {platform.release()}",
                 "ip": get_local_ip(),
-                "user": getpass.getuser(),
                 "fingerprint": get_ssh_fingerprint(),
                 "beacon_running": role_running and STATE["mode"] == "worker",
                 "ssh_server_ready": lifecycle.ssh_server_ready(worker_ssh_port()),
                 "ssh_setup_port": worker_ssh_port(),
                 "credential_enrollment_supported": platform.system() == "Linux",
-                "configured_target": (cfg.get("target") or cfg.get("ssh_host") or ""),
+                "worker_mode_supported": platform.system() == "Linux",
+                "configured_target": (cfg.get("ssh_host") or "") if cfg.get("managed_pairing") is True else "",
                 "configured_ssh_port": cfg.get("ssh_port", 22),
+                "pairing_pending_host": pending.get("host", ""),
+                "pairing_pending_port": pending.get("ssh_port", 22),
+                "pairing_pending_fingerprint": pending.get("fingerprint", ""),
+                "task_capabilities_ready": False,
                 "ssh_port": worker_ssh_port(),
             })
+            return
+
+        if path == "/api/host-identity":
+            if STATE["mode"] != "host":
+                self._send_json({"error": "Host identity is available only in Host mode."}, status=409)
+                return
+            try:
+                self._send_json(pairing.current_host_identity())
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                self._send_json({"error": str(error)}, status=409)
             return
 
         if path == "/api/workers":
@@ -1338,25 +1303,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/status":
-            ok, out = run_cmd([sys.executable, str(ROOT / "compute_handoff.py"), "status"], timeout=10)
+            ok, out = run_cmd([sys.executable, str(ROOT / "compute_handoff.py"), "status"], timeout=30)
             self._send_json({"ok": ok, "output": out})
             return
 
-        if path == "/api/processes":
-            self._send_json(process_snapshot())
-            return
-
-        if path == "/api/tasks":
-            self._send_json(active_worker_tasks())
-            return
-
-        if path == "/api/gpu":
-            self._send_json(gpu_snapshot())
-            return
-
-        if path == "/api/local-models":
-            ok, out = run_cmd([sys.executable, str(ROOT / "compute_handoff.py"), "models"], timeout=30)
-            self._send_json({"ok": ok, "output": out})
+        if path in ("/api/tasks", "/api/processes", "/api/gpu", "/api/local-models"):
+            self._send_json({
+                "ok": False, "code": "capability_unavailable",
+                "error": "Only worker.status is enabled. Task, process, GPU, and model capabilities are not ready.",
+            }, status=503)
             return
 
         self._send_json({"error": "Not found"}, status=404)
@@ -1371,11 +1326,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             credential_routes = {
                 "/api/worker-credentials/enroll", "/api/worker-credentials/revoke",
             }
-            max_length = 16 * 1024 if path in credential_routes else 65536
+            pair_routes = {"/api/pair/prepare", "/api/pair/verify"}
+            max_length = 16 * 1024 if path in credential_routes | pair_routes else 65536
             if length < 0 or length > max_length:
                 raise ValueError("Request is too large")
             raw = self.rfile.read(length).decode("utf-8", errors="strict") if length else "{}"
-            parse_options = {"object_pairs_hook": _unique_request_object} if path in credential_routes else {}
+            parse_options = {"object_pairs_hook": _unique_request_object} if path in credential_routes | pair_routes else {}
             payload = json.loads(raw or "{}", **parse_options)
             if not isinstance(payload, dict):
                 raise ValueError("Request must be a JSON object")
@@ -1421,19 +1377,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
             return
 
-        if path == "/api/pair":
-            target = payload.get("target")
-            fingerprint = payload.get("fingerprint")
-            confirmed = payload.get("confirmed")
-            password = payload.get("password", "")
-            if not isinstance(target, str) or not target.strip():
-                self._send_json({"ok": False, "error": "Enter the Worker address in user@host format."}, status=400)
+        if path == "/api/pair/prepare":
+            if STATE["mode"] != "host":
+                self._send_json({"ok": False, "error": "Pairing can be prepared only in Host mode."}, status=409)
                 return
-            ok, msg = pairing.pair_worker(
-                target.strip(), payload.get("ssh_port", 22), fingerprint, confirmed, password,
+            if set(payload) != {"host", "ssh_port", "fingerprint", "confirmed", "worker_platform"}:
+                self._send_json({"ok": False, "error": "Only host, ssh_port, fingerprint, Worker platform, and explicit confirmation are accepted."}, status=400)
+                return
+            ok, result = pairing.prepare_worker_pairing(
+                payload.get("host"), payload.get("ssh_port"), payload.get("fingerprint"), payload.get("confirmed"),
+                payload.get("worker_platform"),
                 config_path=CONFIG_PATH,
             )
-            self._send_json({"ok": ok, "message": msg, "error": None if ok else msg}, status=200 if ok else 400)
+            self._send_json({"ok": ok, **(result if isinstance(result, dict) else {"error": result})},
+                            status=200 if ok else 400)
+            return
+
+        if path == "/api/pair/verify":
+            if STATE["mode"] != "host":
+                self._send_json({"ok": False, "error": "Pairing can be verified only in Host mode."}, status=409)
+                return
+            if set(payload) != {"confirmed"}:
+                self._send_json({"ok": False, "error": "Only explicit Worker approval confirmation is accepted."}, status=400)
+                return
+            ok, message = pairing.verify_worker_pairing(payload.get("confirmed"), config_path=CONFIG_PATH)
+            self._send_json({"ok": ok, "message": message, "error": None if ok else message},
+                            status=200 if ok else 409)
             return
 
         if path == "/api/doctor":
@@ -1451,31 +1420,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/local-agent":
-            project = str(payload.get("project_path", "")).strip()
-            task = str(payload.get("task_name", "")).strip()
-            prompt = str(payload.get("prompt", ""))
-            if not project or not task or not prompt.strip():
-                self._send_json({"ok": False, "error": "project_path, task_name, and prompt are required."}, status=400)
-                return
-            if len(prompt) > 8000:
-                self._send_json({"ok": False, "error": "The prompt is limited to 8000 characters."}, status=400)
-                return
-            try:
-                max_steps = int(payload.get("max_steps") or 12)
-                timeout = int(payload.get("timeout_seconds") or 1800)
-            except (TypeError, ValueError):
-                self._send_json({"ok": False, "error": "max_steps and timeout_seconds must be integers."}, status=400)
-                return
-            cmd = [sys.executable, str(ROOT / "compute_handoff.py"), "local-agent", project, task,
-                   "--prompt", prompt, "--max-steps", str(max_steps), "--timeout-seconds", str(timeout)]
-            local_project = str(payload.get("local_project_path") or "").strip()
-            if local_project:
-                cmd.extend(["--local-project-path", local_project])
-            model = str(payload.get("model") or "").strip()
-            if model:
-                cmd.extend(["--model", model])
-            ok, out = run_cmd(cmd, timeout=max(60, min(7200, timeout) + 120))
-            self._send_json({"ok": ok, "output": out})
+            self._send_json({
+                "ok": False, "code": "capability_unavailable",
+                "error": "Worker task execution is disabled. Only worker.status is available until scoped brokers are integrated.",
+            }, status=503)
             return
 
         self._send_json({"error": "Not found"}, status=404)
@@ -1493,8 +1441,6 @@ A2A_METHODS = {
 }
 A2A_PORT = int(os.environ.get("COMPUTE_RELAY_A2A_PORT", "8767"))
 A2A_RUNNING = {"active": False}
-A2A_SERVER = None
-A2A_STOP = threading.Event()
 A2A_DEFAULT_LIMITS = {
     "min_available_mib": 1536,
     "min_free_gib": 2.0,
@@ -1524,21 +1470,11 @@ def a2a_limits() -> dict:
 
 
 def run_worker_op(payload: dict, timeout: int = 60) -> dict:
-    request = {"workspace": a2a_workspace(), "limits": a2a_limits(), **payload}
-    try:
-        proc = subprocess.run(
-            [sys.executable, str(ROOT / "compute_relay_worker.py")],
-            input=json.dumps(request), capture_output=True, text=True, timeout=timeout,
-        )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        return {"ok": False, "error": "Worker operation failed: " + str(error)}
-    lines = (proc.stdout or "").strip().splitlines()
-    if not lines:
-        return {"ok": False, "error": (proc.stderr or "Worker returned no output").strip()[:2000]}
-    try:
-        return json.loads(lines[-1])
-    except ValueError:
-        return {"ok": False, "error": "Worker returned invalid JSON"}
+    return {
+        "ok": False,
+        "code": "capability_unavailable",
+        "error": "A2A and loopback task execution are unavailable until scoped Worker brokers are integrated.",
+    }
 
 
 def a2a_token() -> str | None:
@@ -1604,42 +1540,16 @@ class A2AHandler(http.server.BaseHTTPRequestHandler):
         return "http://" + host + "/"
 
     def do_GET(self) -> None:
-        path = urllib.parse.urlparse(self.path).path
-        if path == "/.well-known/agent-card.json":
-            self._send_json(run_worker_op({"op": "a2a_card", "url": self._card_url()}))
-            return
-        self._send_json({"error": "Not found"}, status=404)
+        self._send_json({
+            "ok": False, "code": "capability_unavailable",
+            "error": "A2A is unavailable until scoped Worker brokers are integrated.",
+        }, status=503)
 
     def do_POST(self) -> None:
-        path = urllib.parse.urlparse(self.path).path
-        if path not in ("/", "/a2a"):
-            self._send_json({"error": "Not found"}, status=404)
-            return
-        if not self._authorized():
-            self._rpc_error(None, -32600, "Unauthorized", status=401)
-            return
-        length = int(self.headers.get("Content-Length", "0") or 0)
-        raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
-        try:
-            payload = json.loads(raw)
-        except ValueError:
-            self._rpc_error(None, -32700, "Parse error")
-            return
-        if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0" or not isinstance(payload.get("method"), str):
-            self._rpc_error(payload.get("id") if isinstance(payload, dict) else None, -32600, "Invalid Request")
-            return
-        request_id = payload.get("id")
-        method = payload["method"]
-        op_payload = a2a_rpc_payload(method, payload.get("params"))
-        if op_payload is None:
-            self._rpc_error(request_id, -32601, "Method not found")
-            return
-        result = run_worker_op(op_payload, timeout=60)
-        body, error, code = a2a_rpc_result(method, result)
-        if error is not None:
-            self._rpc_error(request_id, code, error)
-            return
-        self._send_json({"jsonrpc": "2.0", "id": request_id, "result": body})
+        self._send_json({
+            "ok": False, "code": "capability_unavailable",
+            "error": "A2A task submission and execution are unavailable until scoped Worker brokers are integrated.",
+        }, status=503)
 
 
 def a2a_run_task(task_id: str) -> None:
@@ -1651,30 +1561,13 @@ def a2a_run_task(task_id: str) -> None:
 
 
 def a2a_queue_loop() -> None:
-    while not A2A_STOP.wait(5):
-        try:
-            if A2A_RUNNING["active"]:
-                continue
-            listing = run_worker_op({"op": "a2a_list", "state": "TASK_STATE_SUBMITTED", "limit": 100}, timeout=30)
-            for task in listing.get("tasks", []):
-                if (task.get("metadata") or {}).get("assigned_to") == "worker":
-                    A2A_RUNNING["active"] = True
-                    threading.Thread(target=a2a_run_task, args=(task["id"],), daemon=True).start()
-                    break
-        except Exception:
-            continue
-
-
-def start_a2a_server():
-    A2A_STOP.clear()
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", A2A_PORT), A2AHandler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    threading.Thread(target=a2a_queue_loop, daemon=True).start()
-    print(f"A2A agent endpoint on http://127.0.0.1:{A2A_PORT}")
-    return server
+    return
 
 
 def worker_service_main() -> int:
+    if platform.system() != "Linux":
+        print("Worker mode is available only on Linux during the status-only cutover.", file=sys.stderr)
+        return 1
     if not lifecycle.ssh_server_ready(worker_ssh_port()):
         print("SSH service is not reachable on the configured local port.", file=sys.stderr)
         return 1
@@ -1682,13 +1575,8 @@ def worker_service_main() -> int:
     if not active:
         print(message, file=sys.stderr)
         return 1
-    server = None
     try:
         BEACON.start()
-        try:
-            server = start_a2a_server()
-        except OSError as error:
-            print(f"Optional A2A endpoint is unavailable: {error}", file=sys.stderr)
         stopped = threading.Event()
         import signal
         for signum in (signal.SIGTERM, signal.SIGINT):
@@ -1696,11 +1584,7 @@ def worker_service_main() -> int:
         while not stopped.wait(1):
             pass
     finally:
-        A2A_STOP.set()
         BEACON.stop()
-        if server is not None:
-            server.shutdown()
-            server.server_close()
         lifecycle.set_worker_service_active(False)
     return 0
 
@@ -1714,6 +1598,10 @@ def load_saved_role() -> None:
     mode = config.get("selected_role")
     if mode in ("host", "worker"):
         STATE["mode"] = mode
+    if STATE["mode"] == "worker" and platform.system() != "Linux":
+        STATE.update(mode="host", running=False,
+                     issue="Saved Worker mode is unavailable on this platform. Use a Linux Worker.")
+        return
     if STATE["mode"] == "worker":
         STATE["running"] = lifecycle.worker_is_running()
     elif config.get("role_running") is True:
@@ -1732,8 +1620,6 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
     home = pathlib.Path.home()
 
     def _verify_mcp_server() -> tuple[bool, str]:
-        if not CONFIG_PATH.is_file():
-            return False, "Pair a Worker first. Relay checks the MCP server using the saved Worker settings."
         client = {"name": "Compute Relay setup", "version": "1.0.0"}
         request_meta = {
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
@@ -2007,7 +1893,6 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
 
 
 def main() -> int:
-    global A2A_SERVER
     parser = argparse.ArgumentParser(description="Compute Relay Host/Worker App")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8766)
@@ -2042,10 +1927,6 @@ def main() -> int:
         BEACON.stop()
         SCANNER.stop()
         server.server_close()
-        A2A_STOP.set()
-        if A2A_SERVER is not None:
-            A2A_SERVER.shutdown()
-            A2A_SERVER.server_close()
     return 0
 
 

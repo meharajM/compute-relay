@@ -2,23 +2,18 @@
 """Read-only setup checks for a Compute Relay controller or worker."""
 
 import argparse
-import getpass
 import ipaddress
 import json
 import os
 import pathlib
 import re
 import shutil
-import socket
 import subprocess
 import sys
-import threading
-import time
 
 
 ROOT = pathlib.Path(__file__).resolve().parent
 CONFIG = pathlib.Path.home() / ".config/compute-handoff/config.json"
-TARGET_RE = re.compile(r"[A-Za-z0-9_.@-]+\Z")
 
 
 def run(argv, timeout=8, input_text=None):
@@ -30,66 +25,6 @@ def run(argv, timeout=8, input_text=None):
 
 def report(level, message):
     print(f"[{level}] {message}")
-
-
-def valid_target(target):
-    return isinstance(target, str) and bool(TARGET_RE.fullmatch(target)) and not target.startswith("-")
-
-
-def ssh_settings(target):
-    result = run(["ssh", "-G", "-o", "BatchMode=yes", target])
-    if result.returncode:
-        raise ValueError(result.stderr.strip() or "could not read SSH configuration")
-    settings = {}
-    for line in result.stdout.splitlines():
-        key, _, value = line.partition(" ")
-        if key in ("hostname", "port", "user", "proxycommand", "proxyjump") and key not in settings:
-            settings[key] = value.strip()
-    try:
-        port = int(settings.get("port", "22"))
-    except ValueError:
-        raise ValueError("SSH configuration has an invalid port")
-    if not settings.get("hostname") or not 1 <= port <= 65535:
-        raise ValueError("SSH configuration has an invalid hostname or port")
-    return settings["hostname"], port, any(settings.get(k, "none").lower() != "none" for k in ("proxycommand", "proxyjump"))
-
-
-def network_probe(host, port, timeout=5):
-    """Bound DNS and connection time; UDP connect only selects the local route."""
-    result = {}
-
-    def probe():
-        try:
-            addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-            deadline = time.monotonic() + timeout
-            for family, socktype, protocol, _, address in addresses:
-                try:
-                    with socket.socket(family, socket.SOCK_DGRAM) as route:
-                        route.connect(address)
-                        result["local_ip"] = route.getsockname()[0]
-                except OSError:
-                    pass
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                try:
-                    with socket.socket(family, socktype, protocol) as connection:
-                        connection.settimeout(remaining)
-                        connection.connect(address)
-                    result.update(ok=True, remote_ip=address[0])
-                    return
-                except OSError as error:
-                    result["error"] = str(error)
-            result.setdefault("error", "no reachable address")
-        except OSError as error:
-            result["error"] = str(error)
-
-    thread = threading.Thread(target=probe, daemon=True)
-    thread.start()
-    thread.join(timeout + 1)
-    if thread.is_alive():
-        return {"ok": False, "local_ip": result.get("local_ip"), "error": "name lookup or connection timed out"}
-    return {"ok": False, **result}
 
 
 def fingerprint(host, port=22):
@@ -118,87 +53,49 @@ def mac_doctor(target, config_path=CONFIG, preflight=False, port_override=None):
     if sys.platform != "darwin":
         report("ERROR", "Mac checks must run on macOS.")
         return 1
-    missing = [name for name in ("ssh", "python3", "git") if not shutil.which(name)]
+    missing = [name for name in ("ssh", "python3") if not shutil.which(name)]
     if missing or sys.version_info < (3, 10):
-        report("ERROR", "Mac needs Python 3.10+, Git, and OpenSSH; missing: " + (", ".join(missing) or "a supported Python version"))
-        return 1
-
-    config = {}
-    if config_path.exists():
-        try:
-            config = json.loads(config_path.read_text(encoding="utf-8"))
-            if not isinstance(config, dict):
-                raise ValueError("config root is not an object")
-        except (OSError, ValueError) as error:
-            report("ERROR", f"Cannot read {config_path}: {error}")
-            return 1
-    target = target or config.get("ssh_host")
-    if not valid_target(target):
-        report("ERROR", "Provide an SSH alias or Linux username@address, for example: ./doctor.py mac user@192.168.1.42")
-        return 1
-    report("OK", f"SSH target: {target}")
-    configured_port = port_override if port_override is not None else (config.get("ssh_port", 22) if config.get("ssh_host") == target else 22)
-    if isinstance(configured_port, bool) or not isinstance(configured_port, int) or not 1 <= configured_port <= 65535:
-        report("ERROR", "Configured SSH port must be an integer from 1 to 65535.")
-        return 1
-    try:
-        host, port, proxy = ssh_settings(target)
-        if configured_port != 22:
-            port = configured_port
-    except ValueError as error:
-        report("ERROR", str(error))
+        report("ERROR", "Mac needs Python 3.10+ and OpenSSH; missing: " + (", ".join(missing) or "a supported Python version"))
         return 1
 
     try:
-        address = ipaddress.ip_address(host)
-        if not address.is_private and not address.is_loopback:
-            report("NOTE", "This is not a private LAN address; check it if the worker is on your local Wi-Fi.")
-    except ValueError:
-        pass
-
-    if not proxy:
-        network = network_probe(host, port)
-        if network.get("local_ip"):
-            report("OK", "Mac address used for this connection: " + network["local_ip"])
-        if not network["ok"]:
-            report("ERROR", f"Cannot reach {host} on SSH port {port}: {network.get('error', 'connection failed')}")
-            print("Check the worker address, SSH service, Wi-Fi isolation, and firewall. Run ./doctor.py worker on Linux.")
-            firewall_hint(network.get("local_ip"), port)
-            return 1
-        report("OK", f"SSH port {port} is reachable")
-        key = fingerprint(host, port)
-        if key:
-            report("NOTE", "Unverified network ED25519 fingerprint: " + key)
-            print("Compare it with the local fingerprint shown by ./doctor.py worker before trusting it.")
-        else:
-            report("NOTE", "Could not obtain an ED25519 fingerprint; verify the SSH prompt against the worker before accepting it.")
-    else:
-        report("NOTE", "SSH uses a proxy or jump host; direct port and fingerprint checks are skipped.")
-
-    identity = config.get("identity_file") if config.get("ssh_host") == target else None
-    command = ["ssh", "-T", "-p", str(port), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=5", "-o", "ConnectionAttempts=1"]
-    if isinstance(identity, str) and identity:
-        command += ["-i", os.path.expanduser(identity), "-o", "IdentitiesOnly=yes"]
-    command += [target, "true"]
-    auth = run(command, timeout=8)
-    error = auth.stderr.lower()
-    if "remote host identification has changed" in error or "offending" in error or "revoked" in error:
-        report("ERROR", "SSH host key changed or was revoked. Verify the worker identity before updating known_hosts.")
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(config, dict):
+            raise ValueError("config root is not an object")
+    except (OSError, ValueError) as error:
+        report("ERROR", f"Cannot read {config_path}: {error}")
         return 1
-    if auth.returncode:
-        if "host key verification failed" in error or "host key is known" in error:
-            report("NOTE", "SSH host key is not verified. Compare fingerprints, then run setup to confirm it.")
-        elif "permission denied" in error:
-            report("NOTE", "SSH key login is not ready. Run setup and enter the worker account password when prompted.")
-        else:
-            report("NOTE", "SSH login is not ready: " + (auth.stderr.strip().splitlines()[-1] if auth.stderr.strip() else "connection failed"))
-        if not preflight:
-            return 1
-    else:
-        report("OK", "SSH host key and key-based login are verified")
 
+    saved_host = config.get("ssh_host")
+    if target is not None and target != saved_host:
+        report("ERROR", "The requested target is not the saved Relay pairing. Pair through the Host app first.")
+        return 1
+    try:
+        from app.pairing import _host_name
+        _host_name(saved_host)
+    except (ImportError, ValueError):
+        report("ERROR", "Saved Worker address is invalid. Pair through the Host app first.")
+        return 1
+    port = config.get("ssh_port", 22)
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        report("ERROR", "Saved Worker SSH port is invalid.")
+        return 1
+    if port_override is not None and port_override != port:
+        report("ERROR", "The requested port does not match the saved Relay pairing.")
+        return 1
+    if config.get("managed_pairing") is not True or type(config.get("pairing_protocol")) is not int or config.get("pairing_protocol") != 1:
+        report("ERROR", "No verified Relay-managed Worker pairing is saved. Pair through the Host app first.")
+        return 1
+
+    status = run([sys.executable, str(ROOT / "compute_handoff.py"), "--config", str(config_path), "status"], timeout=30)
+    if status.returncode:
+        report("ERROR", "Saved Relay worker.status check failed: " + (status.stderr.strip() or "transport unavailable"))
+        return 1
+    report("OK", "Relay-only identity and aggregate worker.status verified")
+    print(status.stdout.strip())
     if preflight:
         return 0
+
     codex_config = pathlib.Path.home() / ".codex/config.toml"
     try:
         text = codex_config.read_text(encoding="utf-8")
@@ -207,18 +104,9 @@ def mac_doctor(target, config_path=CONFIG, preflight=False, port_override=None):
     entry = re.search(r'^\s*\[mcp_servers\.(?:compute_relay|"compute_relay")\]\s*$(.*?)(?=^\s*\[|\Z)', text, re.M | re.S)
     mcp_missing = not entry or bool(re.search(r'^\s*enabled\s*=\s*false\b', entry.group(1), re.M))
     if mcp_missing:
-        report("WARN", "Codex MCP entry is missing or disabled; rerun setup and restart Codex.")
+        report("WARN", "Codex MCP entry is missing or disabled; rerun local integration and restart Codex.")
     else:
         report("OK", "Codex MCP entry exists; restart Codex after changing it.")
-    if config.get("ssh_host") == target:
-        status = run([sys.executable, str(ROOT / "compute_handoff.py"), "--config", str(config_path), "status"], timeout=30)
-        if status.returncode:
-            report("ERROR", "Worker status failed: " + (status.stderr.strip() or "unknown error"))
-            return 1
-        print(status.stdout.strip())
-    else:
-        report("NOTE", "Target differs from saved config; run setup before using Compute Relay tools.")
-        return 1
     return 1 if mcp_missing else 0
 
 
@@ -228,22 +116,25 @@ def worker_doctor():
         and (bool(os.environ.get("TERMUX_VERSION")) or pathlib.Path(os.environ["PREFIX"], "etc/ssh/sshd_config").is_file())
     ) or pathlib.Path("/data/data/com.termux/files/usr/etc/ssh/sshd_config").is_file()
     if is_termux:
-        return termux_worker_doctor()
+        report("ERROR", "Termux Workers are unavailable during the status-only transport cutover.")
+        return 1
     if not sys.platform.startswith("linux"):
         report("ERROR", "Worker checks must run on Linux.")
         return 1
-    missing = [name for name in ("python3", "bash", "git", "ssh-keyscan", "ssh-keygen", "systemctl") if not shutil.which(name)]
+    missing = [name for name in ("python3", "ssh-keyscan", "ssh-keygen", "systemctl") if not shutil.which(name)]
     if missing:
         report("ERROR", "Missing dependencies: " + ", ".join(missing) + ". Run ./setup.sh worker.")
         return 1
     service = run(["systemctl", "is-active", "ssh"])
-    if service.stdout.strip() != "active":
-        report("ERROR", "SSH service is not active. Run ./setup.sh worker.")
-        return 1
-    report("OK", "SSH service is active")
-    enabled = run(["systemctl", "is-enabled", "ssh"])
-    if enabled.stdout.strip() != "enabled":
-        report("WARN", "SSH service may not start automatically; check systemctl is-enabled ssh.")
+    service_active = service.returncode == 0 and service.stdout.strip() == "active"
+    if service_active:
+        report("OK", "SSH service is active")
+        enabled = run(["systemctl", "is-enabled", "ssh"])
+        if enabled.stdout.strip() != "enabled":
+            report("WARN", "SSH service may not start automatically; check systemctl is-enabled ssh.")
+    else:
+        service_state = service.stdout.strip() or "not active"
+        report("NOTE", f"SSH service is {service_state}; Start Worker in the Compute Relay app to apply its SSH policy before starting the service.")
 
     addresses = run(["hostname", "-I"]).stdout.split()
     ips = []
@@ -268,10 +159,12 @@ def worker_doctor():
     report("OK", "Worker IPv4 address(es): " + ", ".join(ips))
     if default_ip:
         print("Default-route address: " + default_ip)
-    print(f"On the Mac, use ./setup.sh mac {getpass.getuser()}@WORKER_IP with the reachable address above.")
+    print("On the Host, pair in the Compute Relay desktop app using this address and the Worker-local key approval screen.")
 
     listener_ok = True
-    if shutil.which("ss"):
+    if not service_active:
+        report("NOTE", "SSH listener and fingerprint checks are deferred until the Compute Relay app applies its policy and starts SSH.")
+    elif shutil.which("ss"):
         listening = run(["ss", "-H", "-ltn", "( sport = :22 )"])
         rows = [line.split() for line in listening.stdout.splitlines() if len(line.split()) >= 4]
         local = [row[3] for row in rows]
@@ -286,12 +179,13 @@ def worker_doctor():
     else:
         report("WARN", "Cannot check listening ports because ss is unavailable.")
 
-    key = fingerprint(ips[0]) or fingerprint("127.0.0.1")
-    if key:
-        report("OK", "Local SSH ED25519 fingerprint: " + key)
-        print("Compare this with the Mac's network fingerprint before accepting the SSH host key.")
-    else:
-        report("WARN", "Could not read an ED25519 host fingerprint from the local SSH service.")
+    if service_active:
+        key = fingerprint(ips[0]) or fingerprint("127.0.0.1")
+        if key:
+            report("OK", "Local SSH ED25519 fingerprint: " + key)
+            print("Compare this with the Host app before preparing a Relay-only pairing.")
+        else:
+            report("WARN", "Could not read an ED25519 host fingerprint from the local SSH service.")
 
     if shutil.which("ufw"):
         command = ["ufw", "status"] if os.geteuid() == 0 else ["sudo", "-n", "ufw", "status"]
@@ -300,62 +194,19 @@ def worker_doctor():
             status = next((line.strip() for line in firewall.stdout.splitlines() if line.lower().startswith("status:")), "unknown")
             report("NOTE", "UFW " + status)
             if status.lower() == "status: active":
-                print("If SSH from the Mac times out, allow its address with: ./setup.sh worker --allow-from MAC_IP")
+                print("If the Host cannot connect, review the firewall rule for the Worker's SSH port.")
         else:
             report("NOTE", "UFW status needs permission; run sudo ufw status on this worker.")
     else:
         report("NOTE", "UFW is not installed; another firewall may still be active.")
-    accessibility = run(["/usr/bin/python3", "-c", "import pyatspi, gi; gi.require_version('Gdk', '3.0'); from gi.repository import Gdk"])
-    if accessibility.returncode == 0:
-        report("OK", "Linux accessibility libraries are installed; desktop control also needs an active X11 session.")
-    else:
-        report("NOTE", "Linux accessibility libraries are missing; rerun ./setup.sh worker.")
-    browser = pathlib.Path.home() / ".local/share/compute-relay-browser/relay_browser.py"
-    if browser.is_file() and not browser.is_symlink() and shutil.which("firefox"):
-        report("OK", "Dedicated Firefox browser bridge is installed.")
-    else:
-        report("NOTE", "Browser bridge is not installed; install Firefox and run ./setup.sh browser.")
-    authorized = pathlib.Path.home() / ".ssh/authorized_keys"
-    report("OK" if authorized.is_file() else "NOTE", "Login key file " + ("exists" if authorized.is_file() else "is not present yet; Mac setup can create it") + ": " + str(authorized))
+    report("NOTE", "Task, browser, process, GPU, model, Git, and A2A capabilities remain unavailable.")
     return 0 if listener_ok else 1
-
-
-def termux_worker_doctor():
-    prefix = pathlib.Path(os.environ["PREFIX"])
-    missing = [name for name in ("python3", "bash", "git", "sshd", "ssh-keygen") if not shutil.which(name)]
-    if missing:
-        report("ERROR", "Missing Termux packages: " + ", ".join(missing) + ". Run ./setup.sh termux-worker.")
-        return 1
-    host_key = prefix / "etc/ssh/ssh_host_ed25519_key.pub"
-    if not host_key.is_file():
-        report("ERROR", "Termux SSH host key is missing. Run ./setup.sh termux-worker.")
-        return 1
-    result = run(["sshd", "-t"])
-    if result.returncode:
-        report("ERROR", "Termux sshd configuration is invalid: " + (result.stderr.strip() or "sshd -t failed"))
-        return 1
-    report("OK", "Termux worker packages and sshd configuration are ready (SSH port 8022).")
-    key = run(["ssh-keygen", "-lf", str(host_key)])
-    if key.returncode == 0:
-        parts = key.stdout.split()
-        report("OK", "Local SSH ED25519 fingerprint: " + (parts[1] if len(parts) > 1 else key.stdout.strip()))
-    battery = run(["termux-battery-status"], timeout=4) if shutil.which("termux-battery-status") else None
-    try:
-        battery_data = json.loads(battery.stdout) if battery and battery.returncode == 0 else {}
-    except ValueError:
-        battery_data = {}
-    if not isinstance(battery_data.get("percentage"), int) or not isinstance(battery_data.get("status"), str):
-        report("WARN", "Battery gating needs the Termux:API companion app and `pkg install termux-api`.")
-    else:
-        report("OK", "Termux battery reporting is available.")
-    report("NOTE", "Android may stop background processes. Start the worker from Termux when you want this device available.")
-    return 0
 
 
 def main():
     parser = argparse.ArgumentParser(description="Check Compute Relay setup without changing keys or firewall rules.")
     parser.add_argument("mode", choices=("mac", "worker"), help="machine to diagnose")
-    parser.add_argument("target", nargs="?", help="worker SSH alias or user@host (Mac only)")
+    parser.add_argument("target", nargs="?", help="saved Worker hostname or IP; must already be Relay-paired (Mac only)")
     parser.add_argument("--config", type=pathlib.Path, default=CONFIG, help="Mac controller config path")
     parser.add_argument("--port", type=int, help="SSH port override")
     parser.add_argument("--preflight", action="store_true", help=argparse.SUPPRESS)

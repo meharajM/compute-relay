@@ -11,6 +11,7 @@ import app.discovery as discovery
 import app.relay_app as relay_app
 import compute_handoff
 import compute_relay_worker as worker
+from app import pairing
 
 
 class AndroidWorkerTests(unittest.TestCase):
@@ -24,20 +25,20 @@ class AndroidWorkerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"TERMUX_VERSION": "test", "PREFIX": directory}, clear=True):
             self.assertEqual(discovery.ssh_host_key_path(), str(Path(directory) / "etc/ssh/ssh_host_ed25519_key.pub"))
 
-    def test_host_connection_saves_termux_ssh_port(self):
-        with tempfile.TemporaryDirectory() as directory:
+    def test_termux_owner_account_pairing_is_rejected_without_config_change(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(compute_handoff, "request_worker") as request:
             config_path = Path(directory) / "config.json"
-            with patch.object(relay_app, "CONFIG_PATH", config_path), patch.object(relay_app, "AGY_MCP_PATH", Path(directory) / "missing/mcp.json"), patch.object(compute_handoff, "request_worker", return_value={"ok": True}):
-                ok, _ = relay_app.connect_to_worker("u0_a123@192.168.1.20", 8022)
-            self.assertTrue(ok)
-            config = json.loads(config_path.read_text())
-            self.assertEqual(config["ssh_host"], "u0_a123@192.168.1.20")
-            self.assertEqual(config["ssh_port"], 8022)
+            with patch.object(relay_app, "CONFIG_PATH", config_path):
+                ok, message = relay_app.connect_to_worker("u0_a123@192.168.1.20", 8022)
+            self.assertFalse(ok)
+            self.assertIn("without a user name", message)
+            self.assertFalse(config_path.exists())
+            request.assert_not_called()
 
     def test_ssh_port_validation_and_legacy_default(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
-            path.write_text(json.dumps({"ssh_host": "worker", "remote_workdir": "~/work"}))
+            path.write_text(json.dumps({"ssh_host": "worker"}))
             self.assertEqual(compute_handoff.load_config(path)["ssh_port"], 22)
             config = compute_handoff.default_config()
             config["ssh_port"] = 8022
@@ -47,15 +48,11 @@ class AndroidWorkerTests(unittest.TestCase):
             path.write_text(json.dumps(config))
             with self.assertRaises(SystemExit):
                 compute_handoff.load_config(path)
-        self.assertEqual(compute_handoff.ssh_port_options({"ssh_port": 8022}), ["-p", "8022"])
-        self.assertEqual(compute_handoff.ssh_port_options({"ssh_port": 22}), [])
 
-    def test_managed_ssh_transport_pins_host_and_identity(self):
-        options = compute_handoff.ssh_identity_options({
-            "identity_file": "/secure/relay-key",
-            "known_hosts_file": "/secure/worker-known-hosts",
-        })
+    def test_managed_ssh_transport_pins_identity_and_known_hosts(self):
+        options = pairing._ssh_options(8022, Path("/secure/worker-known-hosts"), Path("/secure/relay-key"))
         self.assertIn("-F", options)
+        self.assertIn("/dev/null", options)
         self.assertIn("StrictHostKeyChecking=yes", options)
         self.assertIn("UserKnownHostsFile=/secure/worker-known-hosts", options)
         self.assertIn("IdentitiesOnly=yes", options)

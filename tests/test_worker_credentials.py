@@ -466,6 +466,7 @@ class WorkerCredentialTests(unittest.TestCase):
              patch.object(worker_helper, "trusted_install", return_value=(runtime, app)), \
              patch.object(worker_helper, "validate_runtime", return_value=runtime), \
              patch.object(worker_helper, "validate_protocol_script", return_value=pathlib.Path("/package/app/worker_protocol.py")), \
+             patch.object(worker_helper, "ensure_relay_sshd_policy") as ensure_policy, \
              patch.object(worker_helper, "load_worker_credentials", return_value=credential_module):
             add_frame = json.dumps({"action": "credential-add", "public_key": public_key()}).encode() + b"\n"
             with patch.object(worker_helper.sys, "argv", ["helper", "credential-add"]), \
@@ -481,6 +482,7 @@ class WorkerCredentialTests(unittest.TestCase):
                  contextlib.redirect_stdout(io.StringIO()) as output:
                 worker_helper.main()
             self.assertTrue(json.loads(output.getvalue())["revoked"])
+            ensure_policy.assert_called_once_with()
         self.assertIsNone(self.store.load_credential(credential_id))
 
     def test_identity_ensure_helper_reports_machine_readable_success(self):
@@ -491,12 +493,14 @@ class WorkerCredentialTests(unittest.TestCase):
              patch.object(worker_helper, "trusted_install", return_value=(runtime, app)), \
              patch.object(worker_helper, "validate_runtime", return_value=runtime), \
              patch.object(worker_helper, "validate_protocol_script", return_value=app.with_name("worker_protocol.py")), \
+             patch.object(worker_helper, "ensure_relay_sshd_policy") as ensure_policy, \
              patch.object(worker_helper, "ensure_relay_identity") as ensure, \
              patch.object(worker_helper.sys, "argv", ["helper", "identity-ensure"]), \
              patch("sys.stdout", output):
             worker_helper.main()
 
         ensure.assert_called_once_with(runtime, app.with_name("worker_protocol.py"))
+        ensure_policy.assert_called_once_with()
         self.assertEqual(json.loads(output.getvalue()), {"ok": True, "identity_ready": True})
 
     def test_protocol_authorization_uses_registry_grants_and_revocation(self):
@@ -511,7 +515,9 @@ class WorkerCredentialTests(unittest.TestCase):
         output = io.BytesIO()
         worker_protocol.main(io.BytesIO(status), output, io.StringIO(), credential_id=credential_id,
                              credential_loader=self.store.load_credential)
-        self.assertEqual(json.loads(output.getvalue())["error"]["code"], "capability_unavailable")
+        status_response = json.loads(output.getvalue())
+        self.assertTrue(status_response["ok"])
+        self.assertIn("status", status_response["result"])
         models = json.dumps({
             "protocol_version": 1, "request_id": str(uuid.uuid4()),
             "operation": "models.list", "payload": {},

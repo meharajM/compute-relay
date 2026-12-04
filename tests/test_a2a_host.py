@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 import io
-import json
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,15 +26,6 @@ def make_task(**overrides):
     }
     task.update(overrides)
     return task
-
-
-def make_agent_card():
-    return {
-        "name": "Compute Relay Worker",
-        "supportedInterfaces": [{"url": "http://127.0.0.1:8767/", "protocolBinding": "JSONRPC"}],
-        "skills": [],
-        "metadata": {"models": [{"name": "qwen2.5-coder:1.5b"}]},
-    }
 
 
 class A2AHostTests(unittest.TestCase):
@@ -100,67 +90,33 @@ class A2AHostTests(unittest.TestCase):
         self.assertIn("Fix the failing test in demo.py", text)
         self.assertIn("d", text)  # age renders in days for an old timestamp
 
-    def test_mcp_list_payload_and_rendering(self):
+    def test_a2a_mcp_tools_fail_closed_without_request_or_ledger_side_effect(self):
         config = compute_handoff.default_config()
-        response = {"ok": True, "tasks": [make_task()]}
-        with patch.object(compute_handoff, "request_worker", return_value=response) as request:
-            result = compute_handoff.mcp_tool_call("remote_a2a_tasks", {"state": "TASK_STATE_WORKING", "assigned_to": "worker"}, config)
-        payload = request.call_args.args[1]
-        self.assertEqual(payload["op"], "a2a_list")
-        self.assertEqual(payload["state"], "TASK_STATE_WORKING")
-        self.assertEqual(payload["assigned_to"], "worker")
-        self.assertIn("12345678", result["content"][0]["text"])
-        self.assertNotIn("isError", result)
+        calls = (
+            ("remote_a2a_card", {}),
+            ("remote_a2a_tasks", {"state": "TASK_STATE_WORKING", "assigned_to": "worker"}),
+            ("remote_a2a_task", {"task_id": "task-1"}),
+            ("remote_a2a_decide", {"task_id": "task-1", "executor": "worker"}),
+            ("remote_a2a_run", {"task_id": "task-1"}),
+        )
+        with patch.object(compute_handoff, "request_worker") as request:
+            for name, arguments in calls:
+                with self.subTest(name=name):
+                    result = compute_handoff.mcp_tool_call(name, arguments, config)
+                    self.assertTrue(result["isError"])
+                    self.assertIn("capability_unavailable", result["content"][0]["text"])
+        request.assert_not_called()
+        self.assertFalse(compute_handoff.delegations_path().exists())
 
-    def test_mcp_card_and_task_payloads(self):
-        config = compute_handoff.default_config()
-        with patch.object(compute_handoff, "request_worker", return_value={"ok": True, "hostname": "dell"}) as request:
-            compute_handoff.mcp_tool_call("remote_a2a_card", {}, config)
-        self.assertEqual(request.call_args.args[1], {"op": "a2a_card"})
-        with patch.object(compute_handoff, "request_worker", return_value={"ok": True, "task": make_task()}) as request:
-            result = compute_handoff.mcp_tool_call("remote_a2a_task", {"task_id": "x"}, config)
-        self.assertEqual(request.call_args.args[1], {"op": "a2a_get", "task_id": "x"})
-        self.assertIn("fix-tests", result["content"][0]["text"])
-
-    def test_mcp_card_accepts_a2a_agent_card_without_ok_envelope(self):
-        card = make_agent_card()
-        with patch.object(compute_handoff, "request_worker", return_value=card):
-            result = compute_handoff.mcp_tool_call("remote_a2a_card", {}, compute_handoff.default_config())
-        self.assertNotIn("isError", result)
-        self.assertEqual(json.loads(result["content"][0]["text"]), card)
-
-    def test_cli_a2a_response_accepts_agent_card_without_ok_envelope(self):
-        card = make_agent_card()
-        with patch.object(compute_handoff, "request_worker", return_value=card):
+    def test_cli_a2a_response_fails_closed_before_starting_ssh(self):
+        error = io.StringIO()
+        with patch.object(compute_handoff.subprocess, "Popen") as popen, redirect_stderr(error):
             result = compute_handoff.a2a_response(compute_handoff.default_config(), {"op": "a2a_card"})
-        self.assertEqual(result, card)
-
-    def test_mcp_decide_records_ledger(self):
-        config = compute_handoff.default_config()
-        task = make_task(status={"state": "TASK_STATE_SUBMITTED"})
-        with patch.object(compute_handoff, "request_worker", return_value={"ok": True, "task": task}) as request:
-            result = compute_handoff.mcp_tool_call(
-                "remote_a2a_decide",
-                {"task_id": task["id"], "executor": "worker", "model": "qwen2.5-coder:3b", "reason": "small fix"},
-                config,
-            )
-        payload = request.call_args.args[1]
-        self.assertEqual(payload["op"], "a2a_decide")
-        self.assertEqual(payload["executor"], "worker")
-        self.assertNotIn("isError", result)
-        records = compute_handoff.read_delegations()
-        self.assertEqual(records[-1]["executor"], "worker")
-        self.assertEqual(records[-1]["reason"], "small fix")
-
-    def test_mcp_run_records_outcome(self):
-        config = compute_handoff.default_config()
-        task = make_task(status={"state": "TASK_STATE_COMPLETED", "timestamp": "2026-01-01T00:05:00+00:00"})
-        with patch.object(compute_handoff, "request_worker", return_value={"ok": True, "task": task}) as request:
-            result = compute_handoff.mcp_tool_call("remote_a2a_run", {"task_id": task["id"]}, config)
-        self.assertEqual(request.call_args.args[1], {"op": "a2a_run", "task_id": task["id"]})
-        self.assertIn("COMPLETED", result["content"][0]["text"])
-        records = compute_handoff.read_delegations()
-        self.assertEqual(records[-1]["outcome"], "completed")
+        self.assertIsNone(result)
+        self.assertIn("task capabilities are not ready", error.getvalue())
+        self.assertEqual(compute_handoff.request_worker(
+            compute_handoff.default_config(), {"op": "a2a_card"})["code"], "capability_unavailable")
+        popen.assert_not_called()
 
     def test_mcp_tools_are_strict_and_annotated(self):
         tools = {tool["name"]: tool for tool in compute_handoff.MCP_TOOLS}
@@ -172,37 +128,6 @@ class A2AHostTests(unittest.TestCase):
         self.assertTrue(tools["remote_a2a_task"]["annotations"]["readOnlyHint"])
         self.assertFalse(tools["remote_a2a_decide"]["annotations"]["readOnlyHint"])
         self.assertTrue(tools["remote_a2a_run"]["annotations"]["destructiveHint"])
-
-    def test_mcp_failure_is_error(self):
-        config = compute_handoff.default_config()
-        with patch.object(compute_handoff, "request_worker", return_value={"ok": False, "error": "Task not found"}):
-            result = compute_handoff.mcp_tool_call("remote_a2a_task", {"task_id": "missing"}, config)
-        self.assertTrue(result["isError"])
-        self.assertIn("Task not found", result["content"][0]["text"])
-
-    def test_mcp_empty_error_has_worker_recovery_hint(self):
-        config = compute_handoff.default_config()
-        with patch.object(compute_handoff, "request_worker", return_value={"ok": False, "error": ""}):
-            result = compute_handoff.mcp_tool_call("remote_a2a_card", {}, config)
-        self.assertTrue(result["isError"])
-        self.assertIn("Worker is running", result["content"][0]["text"])
-        self.assertIn("SSH is reachable", result["content"][0]["text"])
-
-    def test_mcp_transport_error_does_not_look_like_empty_a2a_history(self):
-        config = compute_handoff.default_config()
-        with patch.object(compute_handoff, "request_worker", side_effect=SystemExit("Remote operation failed")):
-            result = compute_handoff.mcp_tool_call("remote_a2a_tasks", {}, config)
-        self.assertTrue(result["isError"])
-        self.assertIn("Remote operation failed", result["content"][0]["text"])
-        self.assertIn("not evidence that the task list is empty", result["content"][0]["text"])
-
-    def test_mcp_worker_error_does_not_look_like_empty_a2a_history(self):
-        config = compute_handoff.default_config()
-        with patch.object(compute_handoff, "request_worker", return_value={"ok": False, "error": "Remote operation failed"}):
-            result = compute_handoff.mcp_tool_call("remote_a2a_tasks", {}, config)
-        self.assertTrue(result["isError"])
-        self.assertIn("not evidence that the task list is empty", result["content"][0]["text"])
-
 
 if __name__ == "__main__":
     unittest.main()

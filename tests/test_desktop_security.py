@@ -92,33 +92,82 @@ class DesktopBackendSecurityTests(unittest.TestCase):
         self.assertIn('id="workerCredentialsCard"', relay_app.HTML)
         self.assertIn('id="hostKeyConfirmation"', relay_app.HTML)
         self.assertIn("credentialCard.hidden = s.mode !== 'worker' || s.credential_enrollment_supported !== true", relay_app.HTML)
+        self.assertIn("worker.platform === 'Linux'", relay_app.HTML)
+        self.assertIn("Pairing unavailable for this Worker", relay_app.HTML)
         self.assertIn("Check the approval box after verifying this Host key.", relay_app.HTML)
         self.assertIn("window.confirm(`Revoke Worker credential", relay_app.HTML)
+        self.assertIn("worker_mode_supported", relay_app.HTML)
+        self.assertIn("Worker mode is unavailable on this platform", relay_app.HTML)
+        self.assertIn("approved Relay credentials remain authorized for worker.status until explicitly revoked here", relay_app.HTML)
 
-    def test_pair_api_requires_session_token_and_forwards_confirmation(self):
-        payload = {
-            "target": "dev@192.0.2.8", "ssh_port": 2222,
-            "fingerprint": "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDE",
-            "confirmed": True, "password": "temporary-secret",
-        }
-        request = Request(
-            self.base + "/api/pair", data=json.dumps(payload).encode(), method="POST",
-            headers={"Content-Type": "application/json"},
-        )
-        with self.assertRaises(HTTPError) as denied:
-            urlopen(request, timeout=3)
-        self.assertEqual(denied.exception.code, 403)
-        with patch.object(relay_app.pairing, "pair_worker", return_value=(True, "paired")) as pair:
-            request = Request(
-                self.base + "/api/pair", data=json.dumps(payload).encode(), method="POST",
-                headers={"Content-Type": "application/json", "X-Compute-Relay-Token": self.token},
-            )
-            with urlopen(request, timeout=3) as response:
-                body = json.loads(response.read())
-        self.assertEqual(body["message"], "paired")
-        self.assertEqual(pair.call_args.args[:4], ("dev@192.0.2.8", 2222, payload["fingerprint"], True))
-        self.assertEqual(pair.call_args.args[4], payload["password"])
-        self.assertEqual(pair.call_args.kwargs["config_path"], relay_app.CONFIG_PATH)
+    def test_non_linux_platform_cannot_select_or_start_worker_mode(self):
+        with patch.object(relay_app.platform, "system", return_value="Darwin"), \
+             patch.dict(relay_app.STATE, {"mode": "host", "running": False}):
+            ok, message = relay_app.apply_mode("worker")
+            self.assertFalse(ok)
+            self.assertIn("Use a Linux Worker", message)
+            self.assertEqual(relay_app.STATE["mode"], "host")
+            with patch.object(relay_app.lifecycle, "start_worker") as start_worker:
+                relay_app.STATE["mode"] = "worker"
+                ok, message = relay_app.start_role()
+            self.assertFalse(ok)
+            self.assertIn("Use a Linux Worker", message)
+            start_worker.assert_not_called()
+
+    def test_host_pairing_uses_local_token_and_prepare_then_verify_routes(self):
+        prepare = {"host": "192.0.2.8", "ssh_port": 2222,
+                   "fingerprint": "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDE", "confirmed": True,
+                   "worker_platform": "Linux"}
+        with patch.dict(relay_app.STATE, {"mode": "host"}):
+            status, _ = self.post("/api/pair/prepare", prepare)
+            self.assertEqual(status, 403)
+            with patch.object(relay_app.pairing, "prepare_worker_pairing", return_value=(
+                True, {"public_key": "ssh-ed25519 AAAA", "host": prepare["host"]},
+            )) as prepare_pair:
+                status, body = self.post("/api/pair/prepare", prepare, {"X-Compute-Relay-Token": self.token})
+            self.assertEqual(status, 200)
+            self.assertEqual(body["public_key"], "ssh-ed25519 AAAA")
+            self.assertEqual(prepare_pair.call_args.args[:4], (
+                prepare["host"], prepare["ssh_port"], prepare["fingerprint"], True,
+            ))
+            self.assertEqual(prepare_pair.call_args.args[4], "Linux")
+            self.assertEqual(prepare_pair.call_args.kwargs["config_path"], relay_app.CONFIG_PATH)
+
+            with patch.object(relay_app.pairing, "verify_worker_pairing", return_value=(True, "status received")) as verify_pair:
+                status, body = self.post("/api/pair/verify", {"confirmed": True}, {"X-Compute-Relay-Token": self.token})
+            self.assertEqual(status, 200)
+            self.assertEqual(body["message"], "status received")
+            verify_pair.assert_called_once_with(True, config_path=relay_app.CONFIG_PATH)
+
+            # The old password/owner-account route is no longer registered.
+            status, _ = self.post("/api/pair", {**prepare, "password": "secret"}, {"X-Compute-Relay-Token": self.token})
+            self.assertEqual(status, 404)
+
+    def test_host_pairing_routes_are_disabled_in_worker_mode(self):
+        with patch.dict(relay_app.STATE, {"mode": "worker"}), \
+             patch.object(relay_app.pairing, "prepare_worker_pairing") as prepare_pair:
+            status, body = self.post("/api/pair/prepare", {
+                "host": "192.0.2.8", "ssh_port": 22,
+                "fingerprint": "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDE", "confirmed": True,
+                "worker_platform": "Linux",
+            }, {"X-Compute-Relay-Token": self.token})
+        self.assertEqual(status, 409)
+        self.assertIn("Host mode", body["error"])
+        prepare_pair.assert_not_called()
+
+    def test_pairing_prepare_rejects_non_linux_worker_platform(self):
+        with patch.dict(relay_app.STATE, {"mode": "host"}), \
+             patch.object(relay_app.pairing, "prepare_worker_pairing", return_value=(
+                 False, "Only Linux Workers are available for this status-only pairing flow."
+             )) as prepare_pair:
+            status, body = self.post("/api/pair/prepare", {
+                "host": "192.0.2.8", "ssh_port": 22,
+                "fingerprint": "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDE", "confirmed": True,
+                "worker_platform": "Darwin",
+            }, {"X-Compute-Relay-Token": self.token})
+        self.assertEqual(status, 400)
+        self.assertIn("Only Linux Workers", body["error"])
+        self.assertEqual(prepare_pair.call_args.args[4], "Darwin")
 
     def test_worker_credential_routes_require_local_session_and_same_origin(self):
         payload = {"public_key": host_public_key(), "confirmed": True}

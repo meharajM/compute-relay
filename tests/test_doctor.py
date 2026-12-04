@@ -1,7 +1,6 @@
 import io
 import json
 import os
-import socket
 import subprocess
 import sys
 import tempfile
@@ -14,59 +13,46 @@ import doctor
 
 
 class DoctorTests(unittest.TestCase):
-    def test_network_probe_reports_real_open_and_closed_port(self):
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            port = listener.getsockname()[1]
-            listener.listen(1)
-            self.assertTrue(doctor.network_probe("127.0.0.1", port, 1)["ok"])
-        self.assertFalse(doctor.network_probe("127.0.0.1", port, 1)["ok"])
-
-    def test_unreachable_worker_suggests_only_the_mac_address(self):
+    def test_mac_doctor_unpaired_fails_without_network_or_remote_shell(self):
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as directory, patch.object(sys, "platform", "darwin"), \
              patch.object(doctor.shutil, "which", return_value="/bin/tool"), \
-             patch.object(doctor, "ssh_settings", return_value=("192.168.29.126", 22, False)), \
-             patch.object(doctor, "network_probe", return_value={"ok": False, "local_ip": "192.168.29.230", "error": "timed out"}), \
-             patch.object(doctor, "fingerprint") as scan, redirect_stdout(out):
-            result = doctor.mac_doctor("meharaj@192.168.29.126", Path(directory) / "config.json", True)
+             patch.object(doctor, "run") as run, \
+             redirect_stdout(out):
+            result = doctor.mac_doctor("192.168.29.126", Path(directory) / "config.json", True)
         self.assertEqual(result, 1)
-        self.assertIn("from 192.168.29.230 to any port 22", out.getvalue())
-        scan.assert_not_called()
+        self.assertIn("Cannot read", out.getvalue())
+        run.assert_not_called()
 
-    def test_preflight_never_accepts_an_unverified_or_changed_key(self):
+    def test_mac_doctor_rejects_unpaired_target_username_without_ssh(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "config.json"
-            auth = subprocess.CompletedProcess([], 255, "", "No ED25519 host key is known. Host key verification failed.")
+            config.write_text(json.dumps({"ssh_host": "user@127.0.0.1"}), encoding="utf-8")
             with patch.object(sys, "platform", "darwin"), patch.object(doctor.shutil, "which", return_value="/bin/tool"), \
-                 patch.object(doctor, "ssh_settings", return_value=("127.0.0.1", 22, False)), \
-                 patch.object(doctor, "network_probe", return_value={"ok": True, "local_ip": "127.0.0.1"}), \
-                 patch.object(doctor, "fingerprint", return_value="SHA256:example"), \
-                 patch.object(doctor, "run", return_value=auth) as command, redirect_stdout(io.StringIO()):
-                self.assertEqual(doctor.mac_doctor("user@127.0.0.1", config, True), 0)
-                self.assertIn("StrictHostKeyChecking=yes", command.call_args.args[0])
-                self.assertNotIn("StrictHostKeyChecking=accept-new", command.call_args.args[0])
-                command.return_value = subprocess.CompletedProcess([], 255, "", "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!")
+                 patch.object(doctor, "run") as command, redirect_stdout(io.StringIO()):
                 self.assertEqual(doctor.mac_doctor("user@127.0.0.1", config, True), 1)
-            self.assertFalse(config.exists())
+            command.assert_not_called()
 
-    def test_mac_doctor_requires_mcp_registration_after_login(self):
-        target = "user@127.0.0.1"
+    def test_mac_doctor_uses_saved_status_only_transport_and_checks_mcp_registration(self):
+        target = "127.0.0.1"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config = root / "config.json"
-            config.write_text(json.dumps({"ssh_host": target}), encoding="utf-8")
+            config.write_text(json.dumps({"ssh_host": target, "ssh_port": 22,
+                "managed_pairing": True, "pairing_protocol": 1,
+                "selected_role": "host", "role_running": True,
+            }), encoding="utf-8")
 
             def fake_run(argv, **kwargs):
-                return subprocess.CompletedProcess(argv, 0, "Worker: example\n" if "status" in argv else "", "")
+                return subprocess.CompletedProcess(argv, 0, "Worker: example (Linux)\n", "")
 
             with patch.object(sys, "platform", "darwin"), patch.dict(os.environ, {"HOME": directory}), \
                  patch.object(doctor.shutil, "which", return_value="/bin/tool"), \
-                 patch.object(doctor, "ssh_settings", return_value=("127.0.0.1", 22, False)), \
-                 patch.object(doctor, "network_probe", return_value={"ok": True, "local_ip": "127.0.0.1"}), \
-                 patch.object(doctor, "fingerprint", return_value="SHA256:example"), \
                  patch.object(doctor, "run", side_effect=fake_run), redirect_stdout(io.StringIO()):
                 self.assertEqual(doctor.mac_doctor(target, config), 1)
+                status_command = doctor.run.call_args.args[0]
+                self.assertEqual(status_command[-1], "status")
+                self.assertNotIn("ssh", status_command)
                 codex = root / ".codex/config.toml"
                 codex.parent.mkdir()
                 codex.write_text('[mcp_servers.compute_relay]\ncommand = "compute-handoff"\nargs = ["mcp"]\n', encoding="utf-8")
@@ -99,9 +85,55 @@ class DoctorTests(unittest.TestCase):
             self.assertEqual(doctor.worker_doctor(), 0)
         self.assertIn("192.168.29.126", out.getvalue())
         self.assertIn("UFW Status: active", out.getvalue())
-        self.assertIn("Linux accessibility libraries are installed", out.getvalue())
-        self.assertIn("Browser bridge is not installed", out.getvalue())
         self.assertIn("Local SSH ED25519 fingerprint: SHA256:example", out.getvalue())
+        self.assertIn("Task, browser, process, GPU, model, Git, and A2A capabilities remain unavailable.", out.getvalue())
+        self.assertNotIn("authorized_keys", out.getvalue())
+
+    def test_status_only_worker_doctor_does_not_require_bash_or_git(self):
+        def fake_run(argv, **kwargs):
+            if argv[:2] == ["systemctl", "is-active"]:
+                output = "active\n"
+            elif argv[:2] == ["systemctl", "is-enabled"]:
+                output = "enabled\n"
+            elif argv[0] == "hostname":
+                output = "192.0.2.9\n"
+            else:
+                output = ""
+            return subprocess.CompletedProcess(argv, 0, output, "")
+
+        required = {"python3", "ssh-keyscan", "ssh-keygen", "systemctl"}
+        out = io.StringIO()
+        with patch.object(sys, "platform", "linux"), patch.dict(os.environ, {"PREFIX": ""}), \
+             patch.object(doctor.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}" if name in required else None), \
+             patch.object(doctor, "run", side_effect=fake_run), \
+             patch.object(doctor, "fingerprint", return_value="SHA256:worker"), redirect_stdout(out):
+            self.assertEqual(doctor.worker_doctor(), 0)
+        self.assertNotIn("Missing dependencies", out.getvalue())
+        self.assertIn("capabilities remain unavailable", out.getvalue())
+
+    def test_inactive_worker_ssh_is_nonfatal_and_keeps_network_checks(self):
+        def fake_run(argv, **kwargs):
+            if argv[:3] == ["systemctl", "is-active", "ssh"]:
+                return subprocess.CompletedProcess(argv, 3, "inactive\n", "")
+            if argv[:2] == ["hostname", "-I"]:
+                return subprocess.CompletedProcess(argv, 0, "192.0.2.9\n", "")
+            if argv[:4] == ["ip", "-4", "route", "get"]:
+                return subprocess.CompletedProcess(argv, 0, "1.1.1.1 via 192.0.2.1 src 192.0.2.9\n", "")
+            return subprocess.CompletedProcess(argv, 0, "Status: inactive\n", "")
+
+        out = io.StringIO()
+        with patch.object(sys, "platform", "linux"), patch.dict(os.environ, {"PREFIX": ""}), \
+             patch.object(doctor.shutil, "which", return_value="/usr/bin/tool"), \
+             patch.object(doctor, "run", side_effect=fake_run), \
+             patch.object(doctor, "fingerprint") as fingerprint, redirect_stdout(out):
+            result = doctor.worker_doctor()
+
+        self.assertEqual(result, 0)
+        self.assertIn("192.0.2.9", out.getvalue())
+        self.assertIn("SSH service is inactive", out.getvalue())
+        self.assertIn("app to apply its SSH policy", out.getvalue())
+        self.assertIn("SSH listener and fingerprint checks are deferred", out.getvalue())
+        fingerprint.assert_not_called()
 
     def test_worker_rejects_a_loopback_only_listener(self):
         def fake_run(argv, **kwargs):
@@ -125,57 +157,30 @@ class DoctorTests(unittest.TestCase):
             self.assertEqual(doctor.worker_doctor(), 1)
         self.assertIn("only on loopback", out.getvalue())
 
-    @unittest.skipUnless(sys.platform == "darwin", "Mac setup requires macOS")
-    def test_mac_setup_updates_target_after_ssh_and_keeps_existing_recipes(self):
+    def test_mac_setup_rejects_legacy_target_without_ssh_or_authorized_keys_changes(self):
         setup = Path(__file__).resolve().parents[1] / "setup.sh"
-        with tempfile.TemporaryDirectory() as directory, socket.socket() as listener:
+        with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             bin_dir = root / "bin"
             bin_dir.mkdir()
             ssh_dir = root / ".ssh"
             ssh_dir.mkdir()
-            (ssh_dir / "id_ed25519").write_text("test private key", encoding="utf-8")
-            (ssh_dir / "id_ed25519.pub").write_text("test public key", encoding="utf-8")
+            authorized = ssh_dir / "authorized_keys"
+            authorized.write_text("ssh-ed25519 AAAA existing-key\n", encoding="utf-8")
             config = root / ".config/compute-handoff/config.json"
             config.parent.mkdir(parents=True)
-            config.write_text(json.dumps({"ssh_host": "user@192.186.29.126", "remote_workdir": "~/compute-handoff-work", "recipes": {"keep": {"argv": ["true"]}}}), encoding="utf-8")
-            listener.bind(("127.0.0.1", 0))
-            listener.listen(4)
-            port = listener.getsockname()[1]
-            scripts = {
-                "ssh": f'''#!/usr/bin/env python3
-import json, os, pathlib, sys
-args = sys.argv[1:]
-if "-G" in args:
-    print("hostname 127.0.0.1\\nport {port}\\nuser user")
-elif args[-1] == "true":
-    if not (pathlib.Path.home()/".ssh/fake_authorized").exists():
-        print("Permission denied", file=sys.stderr); sys.exit(255)
-elif args[-1].startswith("bash -lc"):
-    sys.stdin.readline()
-    print(json.dumps({{"ok": True, "status": {{"hostname":"test-worker", "cpu_count":2, "load":[0,0,0], "memory_available_mib":4096, "memory_total_mib":8192, "swap_free_mib":0, "disk_free_gib":20, "battery":None, "top_processes":[]}}}}))
-''',
-                "ssh-copy-id": '''#!/usr/bin/env python3
-import pathlib, sys
-assert "StrictHostKeyChecking=ask" in sys.argv
-assert "ConnectTimeout=7" in sys.argv
-assert "ConnectionAttempts=1" in sys.argv
-(pathlib.Path.home()/".ssh/fake_authorized").touch()
-''',
-                "ssh-add": "#!/bin/sh\nexit 0\n",
-                "ssh-keyscan": "#!/bin/sh\nexit 1\n",
-            }
-            for name, text in scripts.items():
-                path = bin_dir / name
-                path.write_text(text, encoding="utf-8")
-                path.chmod(0o755)
+            original = {"ssh_host": "old", "remote_workdir": "~/compute-handoff-work", "recipes": {"keep": {"argv": ["true"]}}}
+            config.write_text(json.dumps(original), encoding="utf-8")
+            ssh = bin_dir / "ssh"
+            ssh.write_text("#!/bin/sh\ntouch \"$HOME/ssh-was-run\"\nexit 0\n", encoding="utf-8")
+            ssh.chmod(0o755)
             env = {**os.environ, "HOME": directory, "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", "")}
-            result = subprocess.run([str(setup), "mac", "user@127.0.0.1"], env=env, capture_output=True, text=True, timeout=25)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            saved = json.loads(config.read_text(encoding="utf-8"))
-            self.assertEqual(saved["ssh_host"], "user@127.0.0.1")
-            self.assertIn("keep", saved["recipes"])
-            self.assertIn("[mcp_servers.compute_relay]", (root / ".codex/config.toml").read_text(encoding="utf-8"))
+            result = subprocess.run([str(setup), "mac", "user@127.0.0.1"], env=env, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Target-based SSH setup is disabled", result.stderr)
+            self.assertFalse((root / "ssh-was-run").exists())
+            self.assertEqual(authorized.read_text(encoding="utf-8"), "ssh-ed25519 AAAA existing-key\n")
+            self.assertEqual(json.loads(config.read_text(encoding="utf-8")), original)
 
     def test_worker_setup_rejects_invalid_firewall_source_before_sudo(self):
         setup = Path(__file__).resolve().parents[1] / "setup.sh"

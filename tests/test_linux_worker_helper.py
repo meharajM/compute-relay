@@ -2,16 +2,589 @@ from __future__ import annotations
 
 import sys
 import os
+import errno
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging" / "linux"))
 import worker_helper
 
+_read_sshd_config_xattrs = worker_helper._read_sshd_config_xattrs
+_validate_systemd_manager_environment = worker_helper._validate_systemd_manager_environment
+
 
 class LinuxWorkerHelperTests(unittest.TestCase):
+    def setUp(self):
+        self.systemd_env_patch = patch.object(
+            worker_helper, "_validate_systemd_manager_environment", return_value=True,
+        )
+        self.systemd_env_patch.start()
+        self.addCleanup(self.systemd_env_patch.stop)
+        if not (hasattr(worker_helper.os, "listxattr") and hasattr(worker_helper.os, "getxattr")):
+            self.xattr_compat = patch.object(
+                worker_helper, "_read_sshd_config_xattrs", return_value={},
+            )
+            self.xattr_compat.start()
+            self.addCleanup(self.xattr_compat.stop)
+        if not hasattr(worker_helper.os, "removexattr"):
+            self.removexattr_compat = patch.object(
+                worker_helper.os, "removexattr",
+                side_effect=OSError(errno.ENOTSUP, "unsupported"), create=True,
+            )
+            self.removexattr_compat.start()
+            self.addCleanup(self.removexattr_compat.stop)
+
+    @staticmethod
+    def _state(services=(), sockets=()):
+        return {"services": list(services), "sockets": list(sockets)}
+
+    @staticmethod
+    def _systemd_output(unit, value):
+        if unit.endswith(".service") and "LoadState=loaded" in value:
+            if "ActiveState=active" in value:
+                value += "MainPID=123\n"
+            else:
+                value += "MainPID=0\n"
+            value += (
+                "ExecStart={ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D $SSHD_OPTS ; "
+                "ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n"
+                "Environment=\nEnvironmentFiles=\n"
+            )
+        if unit.endswith(".socket") and "ActiveState=active" in value and "Triggers=" not in value:
+            value += "Triggers=ssh.service\n"
+        return value
+
+    def test_relay_sshd_policy_is_appended_once_and_preserves_existing_bytes(self):
+        original = b"# keep this comment\nPort 22\n"
+        updated, changed = worker_helper._with_relay_sshd_policy(original)
+        self.assertTrue(changed)
+        self.assertTrue(updated.startswith(original))
+        self.assertEqual(updated.count(worker_helper.SSHD_POLICY_BEGIN), 1)
+        again, changed_again = worker_helper._with_relay_sshd_policy(updated)
+        self.assertFalse(changed_again)
+        self.assertEqual(again, updated)
+
+    def test_relay_sshd_policy_refuses_settings_after_its_managed_block(self):
+        source = worker_helper.SSHD_POLICY + b"Port 2222\n"
+        with self.assertRaisesRegex(RuntimeError, "not at the end"):
+            worker_helper._with_relay_sshd_policy(source)
+
+    def test_prior_applicable_match_is_rejected_but_other_user_match_is_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            root.chmod(0o755)
+            config = root / "sshd_config"
+            config.write_bytes(b"Port 22\n")
+            config.chmod(0o644)
+            with self.assertRaisesRegex(RuntimeError, "earlier OpenSSH Match block"):
+                worker_helper._reject_prior_relay_match(
+                    config, b"Match User *\n  AuthorizedKeysCommand /tmp/key-command\n",
+                    trusted_root=root, owner_uid=os.getuid(),
+                )
+            worker_helper._reject_prior_relay_match(
+                config, b"Match User other\n  AuthorizedKeysCommand /tmp/key-command\n",
+                trusted_root=root, owner_uid=os.getuid(),
+            )
+
+    def test_prior_match_in_included_config_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            root.chmod(0o755)
+            fragments = root / "sshd_config.d"
+            fragments.mkdir(mode=0o755)
+            included = fragments / "10-relay.conf"
+            included.write_text("Match User compute-relay\n  TrustedUserCAKeys /tmp/ca\n", encoding="utf-8")
+            included.chmod(0o644)
+            config = root / "sshd_config"
+            config.write_text(f"Include {fragments}/*.conf\nPort 22\n", encoding="utf-8")
+            config.chmod(0o644)
+            with self.assertRaisesRegex(RuntimeError, "earlier OpenSSH Match block"):
+                worker_helper._reject_prior_relay_match(
+                    config, config.read_bytes(), trusted_root=root, owner_uid=os.getuid(),
+                )
+
+    def test_effective_sshd_policy_is_checked_including_accepted_environment(self):
+        expected = worker_helper.SSHD_EFFECTIVE_POLICY
+        effective = "\n".join(
+            f"{name} {value}" for name, value in expected.items() if name != "acceptenv"
+        ) + "\nacceptenv LANG LC_*\n"
+
+        def fake_run(argv, **kwargs):
+            output = "port 22\n" if "-C" not in argv and "-t" not in argv else (
+                effective if "-C" in argv else ""
+            )
+            return subprocess.CompletedProcess(argv, 0, output, "")
+
+        with patch.object(worker_helper.subprocess, "run", side_effect=fake_run) as run:
+            worker_helper._validate_relay_sshd_policy("/tmp/sshd_config", "/usr/sbin/sshd")
+        self.assertEqual(run.call_count, 3)
+
+        unsafe_effective = effective + "acceptenv LD_PRELOAD\n"
+        with patch.object(
+                worker_helper, "_run_sshd_test",
+                side_effect=["", "port 22\n", unsafe_effective]):
+            with self.assertRaisesRegex(RuntimeError, "acceptenv"):
+                worker_helper._validate_relay_sshd_policy("/tmp/sshd_config", "/usr/sbin/sshd")
+
+    def test_policy_is_installed_idempotently_and_rolled_back_on_validation_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            root.chmod(0o755)
+            config = root / "sshd_config"
+            original = b"# preserve\nPort 22\n"
+            config.write_bytes(original)
+            config.chmod(0o644)
+            with patch.object(worker_helper, "_ssh_systemd_state", return_value=self._state()), \
+                    patch.object(worker_helper, "_validate_relay_sshd_policy") as validate, \
+                    patch.object(worker_helper, "run") as run:
+                self.assertTrue(worker_helper.ensure_relay_sshd_policy(
+                    config_path=config, trusted_root=root, owner_uid=os.getuid(),
+                ))
+                self.assertFalse(worker_helper.ensure_relay_sshd_policy(
+                    config_path=config, trusted_root=root, owner_uid=os.getuid(),
+                ))
+            self.assertTrue(config.read_bytes().startswith(original))
+            self.assertEqual(config.stat().st_uid, os.getuid())
+            self.assertEqual(config.stat().st_gid, os.getgid())
+            self.assertEqual(config.stat().st_mode & 0o777, 0o644)
+            self.assertEqual(validate.call_count, 2)
+            run.assert_not_called()
+
+            config.write_bytes(original)
+            with patch.object(worker_helper, "_ssh_systemd_state", return_value=self._state()), \
+                    patch.object(worker_helper, "_validate_relay_sshd_policy",
+                                 side_effect=RuntimeError("bad effective policy")):
+                with self.assertRaisesRegex(RuntimeError, "bad effective policy"):
+                    worker_helper.ensure_relay_sshd_policy(
+                        config_path=config, trusted_root=root, owner_uid=os.getuid(),
+                    )
+            self.assertEqual(config.read_bytes(), original)
+
+    def test_sshd_config_must_be_root_owned_nonwritable_and_not_symlinked(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            root.chmod(0o755)
+            config = root / "sshd_config"
+            config.write_text("Port 22\n", encoding="utf-8")
+            config.chmod(0o644)
+            worker_helper._sshd_config_bytes(
+                config, trusted_root=root, owner_uid=os.getuid(),
+            )
+
+            config.chmod(0o664)
+            with self.assertRaisesRegex(RuntimeError, "root-owned, non-writable"):
+                worker_helper._sshd_config_bytes(
+                    config, trusted_root=root, owner_uid=os.getuid(),
+                )
+            config.chmod(0o644)
+            symlink = root / "sshd_link"
+            symlink.symlink_to(config)
+            with self.assertRaises(RuntimeError):
+                worker_helper._sshd_config_bytes(
+                    symlink, trusted_root=root, owner_uid=os.getuid(),
+                )
+
+    def test_sshd_config_xattrs_survive_policy_update_and_rollback(self):
+        if not all(hasattr(worker_helper.os, name) for name in ("listxattr", "getxattr", "setxattr")):
+            self.skipTest("Python does not expose filesystem xattr APIs")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            root.chmod(0o755)
+            config = root / "sshd_config"
+            original = b"Port 22\n"
+            config.write_bytes(original)
+            config.chmod(0o644)
+            attribute = "user.compute_relay_test"
+            try:
+                os.setxattr(config, attribute, b"preserve-label")
+            except OSError as error:
+                self.skipTest(f"filesystem does not support user xattrs: {error}")
+
+            with patch.object(worker_helper, "_ssh_systemd_state", return_value=self._state()), \
+                    patch.object(worker_helper, "_validate_relay_sshd_policy") as validate:
+                self.assertTrue(worker_helper.ensure_relay_sshd_policy(
+                    config_path=config, trusted_root=root, owner_uid=os.getuid(),
+                ))
+                self.assertEqual(os.getxattr(config, attribute), b"preserve-label")
+
+                config.write_bytes(original)
+                validate.side_effect = RuntimeError("validation failed")
+                with self.assertRaisesRegex(RuntimeError, "validation failed"):
+                    worker_helper.ensure_relay_sshd_policy(
+                        config_path=config, trusted_root=root, owner_uid=os.getuid(),
+                    )
+            self.assertEqual(config.read_bytes(), original)
+            self.assertEqual(os.getxattr(config, attribute), b"preserve-label")
+
+    def test_sshd_config_xattr_enumeration_only_ignores_unsupported_filesystem(self):
+        with patch.object(worker_helper.os, "listxattr", side_effect=OSError(errno.ENOTSUP, "unsupported"), create=True), \
+                patch.object(worker_helper.os, "getxattr", create=True):
+            self.assertEqual(_read_sshd_config_xattrs(0), {})
+
+        with patch.object(worker_helper.os, "listxattr", side_effect=OSError(errno.EIO, "I/O error"), create=True), \
+                patch.object(worker_helper.os, "getxattr", create=True):
+            with self.assertRaisesRegex(RuntimeError, "preserve OpenSSH configuration metadata"):
+                _read_sshd_config_xattrs(0)
+
+    def test_sshd_config_xattr_read_errors_and_missing_api_fail_closed(self):
+        with patch.object(worker_helper.os, "listxattr", return_value=["security.selinux"], create=True), \
+                patch.object(worker_helper.os, "getxattr", side_effect=OSError(errno.EACCES, "denied"), create=True):
+            with self.assertRaisesRegex(RuntimeError, "preserve OpenSSH configuration metadata"):
+                _read_sshd_config_xattrs(0)
+
+        with patch.object(worker_helper.os, "listxattr", None, create=True), \
+                patch.object(worker_helper.os, "getxattr", None, create=True):
+            with self.assertRaisesRegex(RuntimeError, "xattr APIs are unavailable"):
+                _read_sshd_config_xattrs(0)
+
+    def test_sshd_tempfile_clears_inherited_acl_unless_source_has_access_acl(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "sshd_config"
+            config.write_text("Port 22\n", encoding="utf-8")
+            config.chmod(0o644)
+            info = config.stat()
+            with patch.object(worker_helper.os, "removexattr",
+                              side_effect=OSError(errno.ENODATA, "no access ACL"), create=True) as remove, \
+                    patch.object(worker_helper.os, "setxattr", create=True) as setxattr:
+                worker_helper._replace_sshd_config(
+                    config, b"Port 22\n# managed\n", mode=0o644, group=info.st_gid,
+                    owner_uid=info.st_uid, xattrs={},
+                )
+                remove.assert_called_once()
+                setxattr.assert_not_called()
+
+            info = config.stat()
+            access_acl = b"synthetic-acl"
+            with patch.object(worker_helper.os, "removexattr", create=True) as remove, \
+                    patch.object(worker_helper.os, "setxattr", create=True) as setxattr:
+                worker_helper._replace_sshd_config(
+                    config, b"Port 22\n# managed again\n", mode=0o644, group=info.st_gid,
+                    owner_uid=info.st_uid, xattrs={"system.posix_acl_access": access_acl},
+                )
+                remove.assert_not_called()
+                setxattr.assert_called_once()
+                self.assertEqual(setxattr.call_args.args[1:], ("system.posix_acl_access", access_acl))
+
+    def test_policy_uses_absolute_disabled_key_sources_even_if_global_paths_exist(self):
+        source = (
+            b"TrustedUserCAKeys /etc/ssh/global_ca_keys\n"
+            b"AuthorizedPrincipalsFile /etc/ssh/global_principals\n"
+            b"AuthorizedKeysCommand /usr/local/bin/global-key-source\n"
+        )
+        updated, changed = worker_helper._with_relay_sshd_policy(source)
+        self.assertTrue(changed)
+        self.assertTrue(updated.startswith(source))
+        relay_block = updated[updated.index(worker_helper.SSHD_POLICY_BEGIN):]
+        self.assertIn(b"TrustedUserCAKeys /dev/null", relay_block)
+        self.assertIn(b"AuthorizedPrincipalsFile /dev/null", relay_block)
+        self.assertIn(b"AuthorizedKeysCommand /bin/false", relay_block)
+        self.assertIn(b"AuthorizedPrincipalsCommand /bin/false", relay_block)
+        self.assertNotIn(b"TrustedUserCAKeys none", relay_block)
+        self.assertEqual(worker_helper.SSHD_EFFECTIVE_POLICY["trustedusercakeys"], "/dev/null")
+
+
+    def test_changed_active_sshd_policy_reloads_once_before_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            root.chmod(0o755)
+            config = root / "sshd_config"
+            config.write_text("Port 22\n", encoding="utf-8")
+            config.chmod(0o644)
+            calls = []
+            with patch.object(worker_helper, "_ssh_systemd_state", return_value=self._state(
+                    services=("ssh.service",))), \
+                    patch.object(worker_helper, "run", side_effect=lambda argv: calls.append(argv) or True), \
+                    patch.object(worker_helper, "_validate_relay_sshd_policy") as validate:
+                self.assertTrue(worker_helper.ensure_relay_sshd_policy(
+                    config_path=config, trusted_root=root, owner_uid=os.getuid(),
+                ))
+            self.assertEqual(calls, [["/usr/bin/systemctl", "reload", "ssh.service"]])
+            validate.assert_called_once_with(config, worker_helper.SSHD)
+
+    def test_unchanged_active_policy_still_reloads_after_interrupted_prior_update(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            root.chmod(0o755)
+            config = root / "sshd_config"
+            config.write_bytes(b"Port 22\n" + worker_helper.SSHD_POLICY)
+            config.chmod(0o644)
+            calls = []
+            with patch.object(worker_helper, "_ssh_systemd_state", return_value=self._state(
+                    services=("ssh.service",))), \
+                    patch.object(worker_helper, "run", side_effect=lambda argv: calls.append(argv) or True), \
+                    patch.object(worker_helper, "_validate_relay_sshd_policy") as validate:
+                self.assertFalse(worker_helper.ensure_relay_sshd_policy(
+                    config_path=config, trusted_root=root, owner_uid=os.getuid(),
+                ))
+            self.assertEqual(calls, [["/usr/bin/systemctl", "reload", "ssh.service"]])
+            validate.assert_called_once_with(config, worker_helper.SSHD)
+
+    def test_reload_failure_restores_original_config_and_retries_reload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            root.chmod(0o755)
+            config = root / "sshd_config"
+            original = b"Port 22\n"
+            config.write_bytes(original)
+            config.chmod(0o644)
+            with patch.object(worker_helper, "_ssh_systemd_state", return_value=self._state(
+                    services=("ssh.service",))), \
+                    patch.object(worker_helper, "run", side_effect=[False, True]) as run, \
+                    patch.object(worker_helper, "_validate_relay_sshd_policy") as validate:
+                with self.assertRaisesRegex(RuntimeError, "could not reload the Relay-only"):
+                    worker_helper.ensure_relay_sshd_policy(
+                        config_path=config, trusted_root=root, owner_uid=os.getuid(),
+                    )
+            self.assertEqual(config.read_bytes(), original)
+            self.assertEqual([call.args[0] for call in run.call_args_list], [
+                ["/usr/bin/systemctl", "reload", "ssh.service"],
+                ["/usr/bin/systemctl", "reload", "ssh.service"],
+            ])
+            validate.assert_not_called()
+
+    def test_systemd_state_detects_active_non_loopback_service(self):
+        values = {
+            "ssh.service": "Id=ssh.service\nLoadState=loaded\nActiveState=active\nControlGroup=/system.slice/ssh.service\n",
+            "sshd.service": "Id=sshd.service\nLoadState=not-found\nActiveState=inactive\nControlGroup=\n",
+            "ssh.socket": "Id=ssh.socket\nLoadState=loaded\nActiveState=inactive\nControlGroup=\n",
+            "sshd.socket": "Id=sshd.socket\nLoadState=not-found\nActiveState=inactive\nControlGroup=\n",
+        }
+
+        def fake_systemctl(argv, **kwargs):
+            return subprocess.CompletedProcess(
+                argv, 0, self._systemd_output(argv[-1], values[argv[-1]]), "",
+            )
+
+        with patch.object(worker_helper.subprocess, "run", side_effect=fake_systemctl), \
+                patch.object(worker_helper, "_sshd_processes", return_value=[
+                    ("123", ["/system.slice/ssh.service"]),
+                ]), patch.object(worker_helper, "_validate_live_sshd_process") as validate_process:
+            self.assertEqual(worker_helper._ssh_systemd_state(), {
+                "services": ["ssh.service"], "sockets": [],
+            })
+            self.assertTrue(worker_helper.ssh_active())
+        self.assertEqual(validate_process.call_args.args, (123, "/system.slice/ssh.service"))
+
+    def test_systemd_stopped_and_socket_activated_states(self):
+        def state_output(service="inactive", socket="inactive"):
+            return {
+                "ssh.service": f"Id=ssh.service\nLoadState=loaded\nActiveState={service}\nControlGroup=/system.slice/ssh.service\n",
+                "sshd.service": "Id=sshd.service\nLoadState=not-found\nActiveState=inactive\nControlGroup=\n",
+                "ssh.socket": f"Id=ssh.socket\nLoadState=loaded\nActiveState={socket}\nControlGroup=/system.slice/ssh.socket\n",
+                "sshd.socket": "Id=sshd.socket\nLoadState=not-found\nActiveState=inactive\nControlGroup=\n",
+            }
+
+        for service, socket, expected in (
+                ("inactive", "inactive", {"services": [], "sockets": []}),
+                ("inactive", "active", {"services": [], "sockets": ["ssh.socket"]}),
+        ):
+            values = state_output(service, socket)
+
+            def fake_systemctl(argv, **kwargs):
+                return subprocess.CompletedProcess(
+                    argv, 0, self._systemd_output(argv[-1], values[argv[-1]]), "",
+                )
+
+            with patch.object(worker_helper.subprocess, "run", side_effect=fake_systemctl), \
+                    patch.object(worker_helper, "_sshd_processes", return_value=[]):
+                state = worker_helper._ssh_systemd_state()
+                self.assertEqual(state, expected)
+                self.assertEqual(worker_helper.ssh_active(), bool(expected["services"] or expected["sockets"]))
+
+    def test_active_ssh_socket_must_trigger_exactly_one_validated_service(self):
+        for triggers in ("untrusted.service", "ssh.service sshd.service", ""):
+            with self.subTest(triggers=triggers):
+                values = {
+                    "ssh.service": "Id=ssh.service\nLoadState=loaded\nActiveState=inactive\nControlGroup=/system.slice/ssh.service\n",
+                    "sshd.service": "Id=sshd.service\nLoadState=not-found\nActiveState=inactive\nControlGroup=\n",
+                    "ssh.socket": "Id=ssh.socket\nLoadState=loaded\nActiveState=active\nControlGroup=/system.slice/ssh.socket\n"
+                                  f"Triggers={triggers}\n",
+                    "sshd.socket": "Id=sshd.socket\nLoadState=not-found\nActiveState=inactive\nControlGroup=\n",
+                }
+
+                def fake_systemctl(argv, **kwargs):
+                    return subprocess.CompletedProcess(
+                        argv, 0, self._systemd_output(argv[-1], values[argv[-1]]), "",
+                    )
+
+                with patch.object(worker_helper.subprocess, "run", side_effect=fake_systemctl), \
+                        patch.object(worker_helper, "_sshd_processes", return_value=[]):
+                    with self.assertRaisesRegex(RuntimeError, "does not trigger exactly one validated sshd service"):
+                        worker_helper._ssh_systemd_state()
+
+    def test_unmanaged_sshd_process_fails_closed(self):
+        values = {
+            "ssh.service": "Id=ssh.service\nLoadState=loaded\nActiveState=inactive\nControlGroup=/system.slice/ssh.service\n",
+            "sshd.service": "Id=sshd.service\nLoadState=not-found\nActiveState=inactive\nControlGroup=\n",
+            "ssh.socket": "Id=ssh.socket\nLoadState=not-found\nActiveState=inactive\nControlGroup=\n",
+            "sshd.socket": "Id=sshd.socket\nLoadState=not-found\nActiveState=inactive\nControlGroup=\n",
+        }
+
+        def fake_systemctl(argv, **kwargs):
+            return subprocess.CompletedProcess(
+                argv, 0, self._systemd_output(argv[-1], values[argv[-1]]), "",
+            )
+
+        with patch.object(worker_helper.subprocess, "run", side_effect=fake_systemctl), \
+                patch.object(worker_helper, "_sshd_processes", return_value=[
+                    ("999", ["/user.slice/user-1000.slice/session-2.scope"]),
+                ]):
+            with self.assertRaisesRegex(RuntimeError, "unmanaged OpenSSH process"):
+                worker_helper._ssh_systemd_state()
+
+    def test_sshd_systemd_command_and_environment_reject_config_overrides(self):
+        base = {
+            "ExecStart": "{ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D $SSHD_OPTS ; ignore_errors=no }",
+            "Environment": "",
+            "EnvironmentFiles": "",
+        }
+        self.assertIsNone(worker_helper._validate_sshd_service_command(
+            base, trusted_root=Path("/etc"), owner_uid=0,
+        ))
+        for argv in (
+                "/usr/sbin/sshd -D -f /etc/ssh/other.conf",
+                "/usr/sbin/sshd -D -o PermitRootLogin=yes",
+                "/usr/sbin/sshd -D --unrecognized",
+        ):
+            with self.subTest(argv=argv), self.assertRaisesRegex(RuntimeError, "ExecStart"):
+                worker_helper._validate_sshd_service_command(
+                    {**base, "ExecStart": f"{{ path=/usr/sbin/sshd ; argv[]={argv} ; ignore_errors=no }}"},
+                    trusted_root=Path("/etc"), owner_uid=0,
+                )
+        with self.assertRaisesRegex(RuntimeError, "SSHD_OPTS contains"):
+            worker_helper._validate_sshd_service_command(
+                {**base, "Environment": 'SSHD_OPTS="-o PermitRootLogin=yes"'},
+                trusted_root=Path("/etc"), owner_uid=0,
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            root.chmod(0o755)
+            env_file = root / "ssh.env"
+            env_file.write_text('SSHD_OPTS=""\n', encoding="utf-8")
+            env_file.chmod(0o644)
+            values = {**base, "EnvironmentFiles": f"{env_file} (ignore_errors=no)"}
+            worker_helper._validate_sshd_service_command(
+                values, trusted_root=root, owner_uid=os.getuid(),
+            )
+            env_file.write_text('SSHD_OPTS="-o PermitRootLogin=yes"\n', encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "SSHD_OPTS contains"):
+                worker_helper._validate_sshd_service_command(
+                    values, trusted_root=root, owner_uid=os.getuid(),
+                )
+
+    def test_systemd_manager_environment_is_bounded_and_rejects_sshd_opts(self):
+        with patch.object(worker_helper, "_run_bounded_systemd_environment",
+                          return_value=b"LANG=C.UTF-8\nSSHD_OPTS=\n"):
+            self.assertTrue(_validate_systemd_manager_environment())
+        for malformed in (
+                b"SSHD_OPTS=-f /etc/ssh/other.conf\n",
+                b"broken-line\n",
+                b"SSHD_OPTS=\nSSHD_OPTS=\n",
+                b"SSHD_OPTS=\xff\n",
+        ):
+            with self.subTest(malformed=malformed), \
+                    patch.object(worker_helper, "_run_bounded_systemd_environment", return_value=malformed), \
+                    self.assertRaises(RuntimeError):
+                _validate_systemd_manager_environment()
+
+        real_popen = subprocess.Popen
+
+        def oversized_output(argv, **kwargs):
+            return real_popen(
+                [sys.executable, "-c", "import sys; sys.stdout.write('x' * 2048)"], **kwargs,
+            )
+
+        with patch.object(worker_helper.subprocess, "Popen", side_effect=oversized_output):
+            with self.assertRaisesRegex(RuntimeError, "exceeded its output limit"):
+                worker_helper._run_bounded_systemd_environment(timeout=3, max_bytes=1024)
+
+    def test_selector_failure_does_not_spawn_systemd_environment_probe(self):
+        with patch.object(worker_helper.selectors, "DefaultSelector",
+                          side_effect=OSError("selector unavailable")), \
+             patch.object(worker_helper.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(RuntimeError, "selector unavailable"):
+                worker_helper._run_bounded_systemd_environment()
+        popen.assert_not_called()
+
+    def test_manager_sshd_opts_fail_before_policy_write_or_service_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            root.chmod(0o755)
+            config = root / "sshd_config"
+            original = b"Port 22\n"
+            config.write_bytes(original)
+            config.chmod(0o644)
+            with patch.object(
+                    worker_helper, "_validate_systemd_manager_environment",
+                    side_effect=RuntimeError("manager SSHD_OPTS contains overrides")), \
+                    patch.object(worker_helper, "_replace_sshd_config") as replace:
+                with self.assertRaisesRegex(RuntimeError, "manager SSHD_OPTS"):
+                    worker_helper.ensure_relay_sshd_policy(
+                        config_path=config, trusted_root=root, owner_uid=os.getuid(),
+                    )
+            self.assertEqual(config.read_bytes(), original)
+            replace.assert_not_called()
+
+        with patch.object(
+                worker_helper, "_validate_systemd_manager_environment",
+                side_effect=RuntimeError("manager SSHD_OPTS contains overrides")), \
+                patch.object(worker_helper, "ensure_relay_sshd_policy",
+                             side_effect=RuntimeError("manager SSHD_OPTS contains overrides")), \
+                patch.object(worker_helper, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "manager SSHD_OPTS"):
+                worker_helper.prepare_ssh()
+        run.assert_not_called()
+
+    def test_live_sshd_process_rejects_alternate_config_and_option_flags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            process = Path(directory) / "123"
+            process.mkdir()
+            (process / "cmdline").write_bytes(
+                b"sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups\0",
+            )
+            (process / "cgroup").write_text("0::/system.slice/ssh.service\n", encoding="utf-8")
+            with patch.object(worker_helper.os, "readlink", return_value=worker_helper.SSHD):
+                worker_helper._validate_live_sshd_process(
+                    123, "/system.slice/ssh.service", proc_root=directory,
+                )
+
+            (process / "cmdline").write_bytes(
+                b"sshd: /usr/sbin/sshd -D -f /etc/ssh/other.conf [listener] 0 of 10 startups\0",
+            )
+            with patch.object(worker_helper.os, "readlink", return_value=worker_helper.SSHD):
+                with self.assertRaisesRegex(RuntimeError, "unapproved config or command-line overrides"):
+                    worker_helper._validate_live_sshd_process(
+                        123, "/system.slice/ssh.service", proc_root=directory,
+                    )
+
+    def test_prepare_ssh_validates_policy_before_active_listener_shortcut(self):
+        with patch.object(worker_helper, "ensure_relay_sshd_policy") as ensure, \
+                patch.object(worker_helper, "_ssh_systemd_state", return_value=self._state(
+                    services=("ssh.service",),
+                )), \
+                patch.object(worker_helper, "run") as run:
+            worker_helper.prepare_ssh()
+        ensure.assert_called_once_with()
+        run.assert_not_called()
+
+    def test_status_only_install_requires_only_openssh_server(self):
+        commands = []
+        with patch.object(worker_helper, "supported_linux"), \
+             patch.object(worker_helper.shutil, "which", return_value=None) as which, \
+             patch.object(worker_helper, "run", side_effect=lambda argv: commands.append(argv) or True):
+            worker_helper.install_packages()
+
+        which.assert_called_once_with("sshd")
+        self.assertEqual(commands, [
+            ["/usr/bin/apt-get", "update"],
+            ["/usr/bin/apt-get", "install", "-y", "openssh-server"],
+        ])
+
     def test_system_service_uses_target_users_home(self):
         unit = worker_helper.service_unit("/opt/Compute Relay/runtime/bin/python3", "/opt/Compute Relay/app/relay_app.py")
         self.assertIn("User=%i", unit)
@@ -34,6 +607,20 @@ class LinuxWorkerHelperTests(unittest.TestCase):
                 patch.object(worker_helper.subprocess, "run", return_value=completed):
             self.assertEqual(worker_helper.main(), None)
         self.assertIn(["/usr/bin/systemctl", "restart", f"compute-relay-worker@{worker_helper.pwd.getpwuid(os.getuid()).pw_name}.service"], commands)
+
+    def test_start_validates_existing_relay_identity_before_package_install(self):
+        with patch.dict(os.environ, {"PKEXEC_UID": str(os.getuid())}), \
+                patch.object(worker_helper.sys, "argv", ["worker-helper", "start"]), \
+                patch.object(worker_helper.os, "geteuid", return_value=0), \
+                patch.object(worker_helper, "trusted_install", return_value=(Path("/runtime"), Path("/app"))), \
+                patch.object(worker_helper.pwd, "getpwnam", return_value=object()), \
+                patch.object(worker_helper, "ensure_relay_sshd_policy",
+                             side_effect=RuntimeError("unsafe existing Relay SSH state")) as ensure, \
+                patch.object(worker_helper, "install_packages") as install_packages:
+            with self.assertRaisesRegex(RuntimeError, "unsafe existing Relay SSH state"):
+                worker_helper.main()
+        ensure.assert_called_once_with()
+        install_packages.assert_not_called()
 
 
 if __name__ == "__main__":

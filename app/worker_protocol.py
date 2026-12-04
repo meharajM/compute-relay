@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed JSONL parser for the proposed Worker protocol v1.
-
-This standalone dispatcher is not installed or called by current Worker routes.
-No operation backend is enabled; valid requests return capability_unavailable.
-"""
+"""Fail-closed JSONL dispatcher for the Worker protocol v1 status cutover."""
 
 from __future__ import annotations
 
@@ -11,11 +7,14 @@ import json
 import math
 import os
 import pathlib
+import platform
 import re
+import shutil
 import stat
 import sys
 import types
 import uuid
+import time
 from typing import Any, BinaryIO, TextIO
 
 
@@ -190,19 +189,60 @@ def _unauthorized(request_id: str | None) -> dict[str, Any]:
 
 
 def dispatch_request(request: dict[str, Any], credential: dict[str, Any] | None) -> dict[str, Any]:
-    """Check grants from root-managed credentials; no operation backend is enabled."""
+    """Check root-managed grants and expose only aggregate Worker status."""
     grants = credential.get("grants") if isinstance(credential, dict) else None
     if not isinstance(grants, list) or request["operation"] not in grants:
         return _unauthorized(request["request_id"])
+    if request["operation"] == "worker.status":
+        return {
+            "protocol_version": 1,
+            "request_id": request["request_id"],
+            "ok": True,
+            "result": {"status": _sample_worker_status()},
+        }
     return {
         "protocol_version": 1,
         "request_id": request["request_id"],
         "ok": False,
         "error": {
             "code": "capability_unavailable",
-            "message": "No Worker protocol capability is enabled.",
+            "message": "This Worker protocol capability is not enabled.",
             "retryable": False,
         },
+    }
+
+
+def _sample_worker_status() -> dict[str, Any]:
+    """Return bounded aggregate host resources; never inspect processes or owner paths."""
+    memory: dict[str, int] = {}
+    try:
+        with open("/proc/meminfo", "r", encoding="ascii") as stream:
+            for line in stream:
+                name, separator, value = line.partition(":")
+                if separator and name in {"MemTotal", "MemAvailable", "SwapFree"}:
+                    fields = value.split()
+                    if fields and fields[0].isdigit():
+                        memory[name] = int(fields[0]) * 1024
+    except (OSError, UnicodeError):
+        pass
+    try:
+        load = [round(value, 2) for value in os.getloadavg()]
+    except (AttributeError, OSError):
+        load = None
+    try:
+        disk_free_gib = round(shutil.disk_usage("/").free / (1024 ** 3), 2)
+    except OSError:
+        disk_free_gib = None
+    return {
+        "platform": platform.system(),
+        "cpu_count": os.cpu_count() or 1,
+        "load": load,
+        "memory_total_mib": round(memory.get("MemTotal", 0) / 1048576),
+        "memory_available_mib": round(memory.get("MemAvailable", 0) / 1048576),
+        "swap_free_mib": round(memory.get("SwapFree", 0) / 1048576),
+        "disk_free_gib": disk_free_gib,
+        "battery": None,
+        "sampled_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
 
 

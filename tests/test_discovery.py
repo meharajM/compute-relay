@@ -12,7 +12,6 @@ class DiscoveryValidationTests(unittest.TestCase):
         payload = {
             "magic": MAGIC,
             "hostname": "build-machine",
-            "user": "dev",
             "ip": "198.51.100.99",
             "platform": "Linux",
             "ssh_port": 22,
@@ -24,10 +23,14 @@ class DiscoveryValidationTests(unittest.TestCase):
     def test_uses_packet_source_ip_instead_of_claimed_ip(self):
         worker = parse_worker_datagram(self.packet(), "192.0.2.14")
         self.assertEqual(worker["ip"], "192.0.2.14")
-        self.assertEqual(worker["target"], "dev@192.0.2.14")
+        self.assertEqual(worker["target"], "192.0.2.14")
 
-    def test_rejects_malformed_identity_and_invalid_port(self):
-        self.assertIsNone(parse_worker_datagram(self.packet(user="dev';alert(1)//"), "192.0.2.14"))
+    def test_owner_account_is_not_required_or_returned(self):
+        worker = parse_worker_datagram(self.packet(user="dev';alert(1)//"), "192.0.2.14")
+        self.assertEqual(worker["target"], "192.0.2.14")
+        self.assertNotIn("user", worker)
+
+    def test_rejects_invalid_port(self):
         self.assertIsNone(parse_worker_datagram(self.packet(ssh_port=True), "192.0.2.14"))
         self.assertIsNone(parse_worker_datagram(b"{bad json", "192.0.2.14"))
 

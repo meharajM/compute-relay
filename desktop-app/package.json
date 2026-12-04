@@ -50,26 +50,6 @@
         ]
       },
       {
-        "from": "../desktop",
-        "to": "relay/desktop",
-        "filter": [
-          "**/*",
-          "!**/__pycache__/**",
-          "!**/*.pyc",
-          "!**/*.pyo"
-        ]
-      },
-      {
-        "from": "../browser",
-        "to": "relay/browser",
-        "filter": [
-          "**/*",
-          "!**/__pycache__/**",
-          "!**/*.pyc",
-          "!**/*.pyo"
-        ]
-      },
-      {
         "from": "../skills",
         "to": "relay/skills",
         "filter": [
@@ -82,10 +62,6 @@
       {
         "from": "../compute_handoff.py",
         "to": "relay/compute_handoff.py"
-      },
-      {
-        "from": "../compute_relay_worker.py",
-        "to": "relay/compute_relay_worker.py"
       },
       {
         "from": "../doctor.py",
@@ -123,7 +99,6 @@
     },
     "deb": {
       "depends": [
-        "git",
         "openssh-client",
         "policykit-1",
         "python3"

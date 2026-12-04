@@ -1,18 +1,4 @@
 {
   "ssh_host": "dell",
-  "ssh_port": 22,
-  "remote_workdir": "~/compute-handoff-work",
-  "limits": {
-    "min_available_mib": 1536,
-    "min_free_gib": 2.0,
-    "max_load_per_cpu": 1.0,
-    "min_battery_percent": 30
-  },
-  "recipes": {
-    "example": {
-      "description": "Replace with a repeatable task expressed as an argv array.",
-      "argv": ["python3", "--version"],
-      "timeout_seconds": 3600
-    }
-  }
+  "ssh_port": 22
 }

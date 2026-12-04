@@ -3,12 +3,10 @@
 
 from __future__ import annotations
 
-import getpass
 import ipaddress
 import json
 import os
 import platform
-import re
 import shutil
 import socket
 import subprocess
@@ -67,9 +65,6 @@ def parse_worker_datagram(data: bytes, source_ip: str) -> dict | None:
         return None
     if not isinstance(msg, dict) or msg.get("magic") != MAGIC:
         return None
-    user = msg.get("user")
-    if not isinstance(user, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", user):
-        return None
     ssh_port = msg.get("ssh_port", 22)
     if isinstance(ssh_port, bool) or not isinstance(ssh_port, int) or not 1 <= ssh_port <= 65535:
         return None
@@ -82,14 +77,16 @@ def parse_worker_datagram(data: bytes, source_ip: str) -> dict | None:
     worker_platform = msg.get("platform", "Linux")
     if not isinstance(worker_platform, str) or len(worker_platform) > 64:
         worker_platform = "Linux"
-    msg.update(
-        ip=source_ip,
-        target=f"{user}@{source_ip}",
-        ssh_port=ssh_port,
-        platform=worker_platform,
-        last_seen=time.time(),
-    )
-    return msg
+    return {
+        "magic": MAGIC,
+        "hostname": hostname,
+        "ip": source_ip,
+        "target": source_ip,
+        "ssh_port": ssh_port,
+        "platform": worker_platform,
+        "fingerprint": fingerprint,
+        "last_seen": time.time(),
+    }
 
 
 def get_local_ip() -> str:
@@ -146,7 +143,6 @@ class WorkerBeacon:
                 payload = json.dumps({
                     "magic": MAGIC,
                     "hostname": socket.gethostname(),
-                    "user": getpass.getuser(),
                     "ip": get_local_ip(),
                     "platform": worker_platform(),
                     "ssh_port": self.ssh_port,

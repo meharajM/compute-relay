@@ -63,10 +63,45 @@ def _set_worker_stopping(stopping: bool) -> None:
         marker.unlink(missing_ok=True)
 
 
+def process_start_ticks(pid: int) -> int | str | None:
+    if sys.platform == "darwin":
+        try:
+            result = subprocess.run(
+                ["/bin/ps", "-p", str(pid), "-o", "lstart="],
+                capture_output=True, text=True, timeout=2, check=False,
+            )
+            return result.stdout.strip() or None
+        except (OSError, subprocess.SubprocessError):
+            return None
+    try:
+        value = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        fields = value[value.rfind(")") + 2:].split()
+        return int(fields[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def worker_service_active() -> bool:
+    state_dir, _, active_file = _worker_paths()
+    if _worker_stopping() or state_dir.is_symlink() or active_file.is_symlink():
+        return False
+    try:
+        info = active_file.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return False
+        state = json.loads(active_file.read_text(encoding="utf-8"))
+        pid = state.get("pid")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid < 1:
+            return False
+        os.kill(pid, 0)
+        return state.get("start_ticks") == process_start_ticks(pid)
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return False
+
+
 def set_worker_service_active(active: bool) -> tuple[bool, str]:
     try:
         from app.config_io import atomic_write_json, read_json_object
-        from compute_relay_worker import process_start_ticks
 
         _, _, active_file = _worker_paths()
         _ensure_worker_state_dir()
@@ -86,18 +121,21 @@ def set_worker_service_active(active: bool) -> tuple[bool, str]:
         return False, f"Could not update Relay Worker state: {error}"
 
 
-def _cancel_worker_jobs() -> tuple[int, list[str]]:
-    try:
-        from compute_relay_worker import cancel_all_jobs
-
-        result = cancel_all_jobs()
-        return int(result.get("stopped", 0)), list(result.get("errors", []))
-    except (OSError, ValueError, RuntimeError) as error:
-        return 0, [str(error)]
-
-
 def _worker_stopping() -> bool:
-    _, marker, _ = _worker_paths()
+    current = pathlib.Path.home()
+    for part in (".local", "share", "compute-relay"):
+        current = current / part
+        if current.is_symlink():
+            return True
+        if not current.exists():
+            return False
+        try:
+            info = current.stat()
+        except OSError:
+            return True
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            return True
+    marker = current / "worker-stopping"
     return marker.is_symlink() or marker.exists()
 
 
@@ -146,16 +184,20 @@ def _run_bounded_credential_helper(
     argv: list[str], input_text: str | None, *, timeout: float = 300,
 ) -> tuple[int | None, str, str, str | None]:
     try:
+        selector = selectors.DefaultSelector()
+    except (OSError, RuntimeError) as error:
+        return None, "", "", f"Could not set up Linux authorization supervision: {error}"
+    try:
         process = subprocess.Popen(
             argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             start_new_session=True,
         )
     except OSError as error:
+        selector.close()
         return None, "", "", f"Linux authorization did not complete: {error}"
 
     stdout = bytearray()
     stderr = bytearray()
-    selector = selectors.DefaultSelector()
     timed_out = False
     oversized = False
     streams = ((process.stdout, stdout), (process.stderr, stderr))
@@ -470,19 +512,22 @@ def stop_worker() -> tuple[bool, str]:
     try:
         _set_worker_stopping(True)
     except (OSError, ValueError) as error:
-        return False, f"Could not block new Worker jobs: {error}"
-    stopped_jobs, job_errors = _cancel_worker_jobs()
+        return False, f"Could not mark Worker as stopping: {error}"
     if platform.system() == "Linux":
         stopped, detail = _linux_helper("stop")
         if not stopped:
-            return False, f"Worker jobs were blocked, but the service could not be stopped: {detail}"
+            return False, f"Worker was marked as stopping, but its service could not be stopped: {detail}"
         ok, message = _remove_managed_ssh_keys()
         if not ok:
-            return False, f"Worker service stopped, but Relay keys could not be removed: {message}"
-        suffix = f" {stopped_jobs} Relay job(s) stopped."
-        if job_errors:
-            return False, "Worker service stopped and Relay keys removed, but some jobs could not be confirmed stopped: " + "; ".join(job_errors)
-        return True, "Worker stopped and Relay keys removed." + suffix + " OpenSSH and unrelated SSH sessions are unchanged."
+            return False, (
+                f"Worker service stopped, but legacy owner-account Relay-key cleanup failed: {message} "
+                "Approved Relay credentials remain authorized for worker.status until explicitly revoked."
+            )
+        return True, (
+            "Worker service stopped."
+            " Approved Relay credentials remain authorized for worker.status until explicitly revoked in the Worker credential screen. "
+            "Any legacy owner-account Relay entries were cleaned up; OpenSSH and unrelated SSH sessions are unchanged."
+        )
     if platform.system() == "Darwin":
         uid = os.getuid()
         if MAC_AGENT.is_symlink():
@@ -500,22 +545,20 @@ def stop_worker() -> tuple[bool, str]:
             MAC_AGENT.unlink(missing_ok=True)
         ok, message = _remove_managed_ssh_keys()
         if not ok:
-            return False, f"Worker service stopped, but Relay keys could not be removed: {message}"
-        if job_errors:
-            return False, "Worker service stopped and Relay keys removed, but some jobs could not be confirmed stopped: " + "; ".join(job_errors)
-        return True, f"Worker stopped and Relay keys removed. {stopped_jobs} Relay job(s) stopped. Remote Login and unrelated SSH sessions are unchanged."
+            return False, (
+                f"Worker service stopped, but legacy owner-account Relay-key cleanup failed: {message} "
+                "Approved Relay credentials remain authorized for worker.status until explicitly revoked."
+            )
+        return True, (
+            "Worker service stopped. "
+            "Approved Relay credentials remain authorized for worker.status until explicitly revoked in the Worker credential screen. "
+            "Any legacy owner-account Relay entries were cleaned up; Remote Login and unrelated SSH sessions are unchanged."
+        )
     return False, "Worker mode is supported on macOS and Linux."
 
 
 def worker_is_running() -> bool:
-    if _worker_stopping():
-        return False
-    try:
-        from compute_relay_worker import worker_service_active
-
-        if not worker_service_active():
-            return False
-    except (OSError, ValueError, RuntimeError):
+    if not worker_service_active():
         return False
     if platform.system() == "Linux":
         try:

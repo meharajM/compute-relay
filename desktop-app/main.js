@@ -51,9 +51,11 @@ ipcMain.handle("compute-relay:retry", async () => {
 const API_ROUTES = new Map([
   ["GET /api/state", true], ["GET /api/workers", true], ["GET /api/status", true],
   ["GET /api/worker-credentials", true],
+  ["GET /api/host-identity", true],
   ["GET /api/processes", true], ["GET /api/tasks", true], ["GET /api/gpu", true], ["GET /api/local-models", true],
   ["POST /api/mode", true], ["POST /api/role/start", true], ["POST /api/role/stop", true],
-  ["POST /api/connect", true], ["POST /api/pair", true], ["POST /api/doctor", true], ["POST /api/integrate", true],
+  ["POST /api/connect", true], ["POST /api/pair/prepare", true], ["POST /api/pair/verify", true],
+  ["POST /api/doctor", true], ["POST /api/integrate", true],
   ["POST /api/worker-credentials/enroll", true], ["POST /api/worker-credentials/revoke", true],
   ["POST /api/local-agent", true],
 ]);

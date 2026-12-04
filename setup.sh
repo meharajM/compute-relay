@@ -12,36 +12,9 @@ fail() {
 usage() {
     cat <<'EOF'
 Usage:
-  ./setup.sh worker [--allow-from MAC_IP]  Install worker dependencies and enable SSH
-  ./setup.sh termux-worker                 Install the Termux worker on Android
-  ./setup.sh mac [--termux] [user@host|alias] Install the Mac CLI; optionally connect to a worker
-  ./setup.sh browser                     Install the optional Linux browser bridge
+  ./setup.sh worker [--allow-from HOST_IP]  Install Linux Worker prerequisites (status-only flow)
+  ./setup.sh mac                            Install/refresh the local CLI, Codex MCP config, and skill
 EOF
-}
-
-setup_termux_worker() {
-    [ -n "${PREFIX:-}" ] && [ -x "$PREFIX/bin/pkg" ] || fail "run this command inside the Termux app on Android."
-    pkg update -y
-    pkg install -y openssh python git termux-api
-    mkdir -p "$HOME/compute-handoff-work" "$PREFIX/etc/ssh/sshd_config.d"
-    ssh-keygen -A
-    TERMUX_SSH_CONF="$PREFIX/etc/ssh/sshd_config.d/compute-relay.conf"
-    if [ -L "$TERMUX_SSH_CONF" ]; then fail "refusing to replace a symlinked Termux SSH config."; fi
-    if [ ! -e "$TERMUX_SSH_CONF" ]; then
-        cat > "$TERMUX_SSH_CONF" <<'EOF'
-Port 8022
-PubkeyAuthentication yes
-PasswordAuthentication yes
-PermitRootLogin no
-EOF
-        chmod 600 "$TERMUX_SSH_CONF"
-    fi
-    python3 "$ROOT/doctor.py" worker || fail "Termux worker checks failed; run ./doctor.py worker for details."
-    printf '\nSet a strong temporary Termux password with `passwd` for key pairing.\n'
-    printf 'Then run `./termux/worker.sh` in the foreground and connect from the host with:\n'
-    printf '  ./setup.sh mac --termux %s@ANDROID_IP\n' "$(id -un)"
-    printf 'Host pairing installs your key and disables password login.\n'
-    printf 'Install the Termux:API companion app from the same source as Termux for battery gating.\n'
 }
 
 setup_worker() {
@@ -71,22 +44,19 @@ PY
         *) fail "worker installer supports Debian/Ubuntu-based Mint only." ;;
     esac
     command -v sudo >/dev/null 2>&1 || fail "sudo is required to install system packages."
+    command -v getent >/dev/null 2>&1 || fail "getent is required to check for an existing Relay identity before package setup."
+    if getent passwd compute-relay >/dev/null 2>&1 || getent group compute-relay >/dev/null 2>&1; then
+        fail "A compute-relay identity already exists; use the Compute Relay app to apply SSH policy before starting the service."
+    fi
     sudo apt-get update
-    sudo apt-get install -y openssh-server python3 git bash python3-gi python3-pyatspi gir1.2-atspi-2.0 gir1.2-gtk-3.0
-    sudo systemctl enable --now ssh
-    mkdir -p "$HOME/compute-handoff-work"
+    sudo apt-get install -y openssh-server python3
     if [ -n "$ALLOW_FROM" ]; then
         sudo ufw allow proto tcp from "$ALLOW_FROM" to any port 22
     fi
     python3 "$ROOT/doctor.py" worker || fail "worker checks failed; run ./doctor.py worker for details."
-    if command -v firefox >/dev/null 2>&1; then
-        if ! command -v npm >/dev/null 2>&1; then sudo apt-get install -y npm; fi
-        python3 "$ROOT/browser/relay_browser.py" install || fail "browser setup failed; rerun ./setup.sh browser for details."
-    else
-        printf 'Firefox not found; CLI worker is ready. Install Firefox and run ./setup.sh browser for browser control.\n'
-    fi
-    printf '\nWorker ready. No Codex process or worker daemon was installed.\n'
-    printf 'Use the address and fingerprint above when running Mac setup.\n'
+    printf '\nLinux Worker prerequisites are ready. This does not install or verify the packaged forced-command helper.\n'
+    printf 'When a compatible Worker package is installed, approve the Host Relay key locally and verify status from Host mode.\n'
+    printf 'Task, browser, model, process, GPU, Git, and A2A capabilities remain unavailable in this source-stage cutover.\n'
 }
 
 install_cli() {
@@ -94,16 +64,19 @@ install_cli() {
     command -v python3 >/dev/null 2>&1 || fail "Python 3 is required. Install it first, then rerun setup."
     command -v ssh >/dev/null 2>&1 || fail "OpenSSH client is required."
     command -v ssh-keygen >/dev/null 2>&1 || fail "OpenSSH ssh-keygen is required."
-    command -v git >/dev/null 2>&1 || fail "Git is required. Install it first, then rerun setup."
+    command -v ssh-keyscan >/dev/null 2>&1 || fail "OpenSSH ssh-keyscan is required."
     python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' || fail "Python 3.10 or newer is required."
 
     BIN_DIR="$HOME/.local/bin"
     COMMAND_PATH="$BIN_DIR/compute-handoff"
     mkdir -p "$BIN_DIR"
+    CLI_ALIAS_NOTE=
     if [ -L "$COMMAND_PATH" ]; then
-        python3 -c 'import os,sys; sys.exit(0 if os.path.samefile(sys.argv[1],sys.argv[2]) else 1)' "$COMMAND_PATH" "$ROOT/compute_handoff.py" || fail "$COMMAND_PATH already points to another file; leaving it unchanged."
+        if ! python3 -c 'import os,sys; sys.exit(0 if os.path.samefile(sys.argv[1],sys.argv[2]) else 1)' "$COMMAND_PATH" "$ROOT/compute_handoff.py"; then
+            CLI_ALIAS_NOTE="$COMMAND_PATH is a different symlink and was left unchanged; MCP now launches the current source directly."
+        fi
     elif [ -e "$COMMAND_PATH" ]; then
-        fail "$COMMAND_PATH already exists and is not a symlink; leaving it unchanged."
+        CLI_ALIAS_NOTE="$COMMAND_PATH already exists and was left unchanged; MCP now launches the current source directly."
     else
         ln -s "$ROOT/compute_handoff.py" "$COMMAND_PATH"
     fi
@@ -126,8 +99,7 @@ install_cli() {
 }
 
 install_mcp_config() {
-    BROWSER_MODE=$1
-    python3 - "$HOME/.codex/config.toml" "$COMMAND_PATH" "$BROWSER_MODE" <<'PY'
+    python3 - "$HOME/.codex/config.toml" "$HOME/.config/compute-handoff/config.json" "$ROOT/compute_handoff.py" <<'PY'
 import json
 import os
 import pathlib
@@ -135,187 +107,129 @@ import re
 import sys
 import tempfile
 
-config_path = pathlib.Path(sys.argv[1])
-command = sys.argv[2]
-browser_enabled = sys.argv[3] == "browser"
+config_path = pathlib.Path(sys.argv[1]).expanduser()
 if config_path.is_symlink():
     raise SystemExit("Refusing to edit a symlinked Codex config file.")
+config_path = config_path.resolve()
+relay_config = pathlib.Path(sys.argv[2]).resolve()
+source_script = pathlib.Path(sys.argv[3]).resolve()
+command = sys.executable
+arguments = ["-B", str(source_script), "--config", str(relay_config), "mcp"]
 text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-servers = [("compute_relay", "mcp", 10, 87000)]
-if browser_enabled:
-    servers.append(("compute_relay_browser", "browser-mcp", 30, 300))
-missing = []
-for name, argument, startup, timeout in servers:
-    section = re.compile(r'^\s*\[mcp_servers\.(?:' + re.escape(name) + r'|"' + re.escape(name) + r'")\]\s*$', re.MULTILINE)
-    if section.search(text):
-        print("Existing " + name + " MCP entry left unchanged in " + str(config_path))
-        continue
-    missing.append(
-        "\n[mcp_servers." + name + "]\n"
-        "command = " + json.dumps(command) + "\n"
-        "args = [" + json.dumps(argument) + "]\n"
-        "enabled = true\n"
-        "startup_timeout_sec = " + str(startup) + "\n"
-        "tool_timeout_sec = " + str(timeout) + "\n"
-    )
-if missing:
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix="config.", dir=str(config_path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(text.rstrip() + "\n" + "".join(missing))
-        os.chmod(temp_name, 0o600)
-        os.replace(temp_name, config_path)
-    finally:
-        if os.path.exists(temp_name):
-            os.unlink(temp_name)
-    print("Added " + str(len(missing)) + " Compute Relay MCP server(s) to " + str(config_path))
-print("Restart Codex to load or reload the Linux workstation tools.")
-PY
-}
+lines = text.splitlines(keepends=True)
+server_name = "compute_relay"
+header = re.compile(r'^\s*\[mcp_servers\.(?:compute_relay|"compute_relay")\]\s*(?:#.*)?$')
+section_start = next((i for i, line in enumerate(lines) if header.match(line.rstrip("\r\n"))), None)
+created = section_start is None
+if created:
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    if lines and lines[-1].strip():
+        lines.append("\n")
+    lines.extend(["[mcp_servers.compute_relay]\n"])
+    section_start = len(lines) - 1
 
-write_config() {
-    TARGET=$1
-    KEY=$2
-    SSH_PORT=$3
-    CONFIG="$HOME/.config/compute-handoff/config.json"
-    mkdir -p "$(dirname "$CONFIG")"
-    python3 - "$CONFIG" "$ROOT/config.example.json" "$TARGET" "$KEY" "$SSH_PORT" <<'PY'
-import json
-import os
-import pathlib
-import sys
-import tempfile
+def assignment_end(start):
+    depth = 0
+    quote = None
+    escaped = False
+    for index in range(start, len(lines)):
+        line = lines[index]
+        source = line.split("=", 1)[1] if index == start else line
+        for char in source:
+            if quote:
+                if quote == '"' and escaped:
+                    escaped = False
+                elif quote == '"' and char == "\\":
+                    escaped = True
+                elif char == quote:
+                    quote = None
+                continue
+            if char == "#":
+                break
+            if char in ('"', "'"):
+                quote = char
+            elif char in ("[", "{"):
+                depth += 1
+            elif char in ("]", "}"):
+                depth -= 1
+                if depth < 0:
+                    raise SystemExit("Invalid TOML array or inline table in Compute Relay MCP config.")
+        if depth == 0 and quote is None:
+            return index
+    raise SystemExit("Incomplete TOML value in Compute Relay MCP config; leaving it unchanged.")
 
-config_path = pathlib.Path(sys.argv[1])
-example_path = pathlib.Path(sys.argv[2])
-target, identity_file, ssh_port = sys.argv[3:6]
-if config_path.is_symlink():
-    raise SystemExit("Refusing to replace a symlinked config file.")
-if config_path.exists():
-    data = json.loads(config_path.read_text(encoding="utf-8"))
-else:
-    data = json.loads(example_path.read_text(encoding="utf-8"))
-existing_host = data.get("ssh_host")
-if existing_host not in (None, "dell", target):
-    print(f"Updating configured worker from {existing_host!r} to {target!r}.")
-data["ssh_host"] = target
-data["ssh_port"] = int(ssh_port)
-data["identity_file"] = identity_file
-if data.get("remote_workdir") in (None, "/home/your-user/compute-handoff-work"):
-    data["remote_workdir"] = "~/compute-handoff-work"
+def section_end(start):
+    table_header = re.compile(r'^\s*(?:\[\[[^\[\]\r\n]+\]\]|\[[^\[\]\r\n]+\])\s*(?:#.*)?$')
+    assignment = re.compile(r'^\s*[A-Za-z0-9_."-]+\s*=')
+    index = start + 1
+    while index < len(lines):
+        candidate = lines[index].rstrip("\r\n")
+        if table_header.match(candidate):
+            return index
+        if assignment.match(candidate):
+            index = assignment_end(index) + 1
+        else:
+            index += 1
+    return len(lines)
+
+def set_assignment(name, value):
+    start = section_start
+    end = section_end(start)
+    key_pattern = re.compile(r'^\s*' + re.escape(name) + r'\s*=')
+    assignment = next((i for i in range(start + 1, end) if key_pattern.match(lines[i])), None)
+    replacement = name + " = " + value + "\n"
+    if assignment is None:
+        lines.insert(end, replacement)
+    else:
+        last = assignment_end(assignment)
+        lines[assignment:last + 1] = [replacement]
+
+set_assignment("command", json.dumps(command, ensure_ascii=False))
+set_assignment("args", json.dumps(arguments, ensure_ascii=False))
+if created:
+    set_assignment("enabled", "true")
+    set_assignment("startup_timeout_sec", "10")
+    set_assignment("tool_timeout_sec", "87000")
 config_path.parent.mkdir(parents=True, exist_ok=True)
 fd, temp_name = tempfile.mkstemp(prefix="config.", dir=str(config_path.parent))
 try:
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        json.dump(data, stream, indent=2)
-        stream.write("\n")
+        stream.writelines(lines)
     os.chmod(temp_name, 0o600)
     os.replace(temp_name, config_path)
 finally:
     if os.path.exists(temp_name):
         os.unlink(temp_name)
-print(config_path)
+print(("Added" if created else "Updated") + " Compute Relay MCP command/args in " + str(config_path))
+print("Restart Codex to load or reload the Compute Relay status tools.")
 PY
 }
 
 setup_mac() {
-    [ "$1" = mac ] || fail "invalid Mac setup arguments."
-    shift
-    TERMUX_WORKER=0
-    SSH_PORT=22
-    SSH_PORT_EXPLICIT=0
-    TARGET=
-    while [ "$#" -gt 0 ]; do
-        case "$1" in
-            --termux) TERMUX_WORKER=1; SSH_PORT=8022; SSH_PORT_EXPLICIT=1 ;;
-            --port)
-                [ "$#" -ge 2 ] || fail "--port needs a TCP port."
-                SSH_PORT=$2
-                SSH_PORT_EXPLICIT=1
-                shift
-                case "$SSH_PORT" in *[!0-9]*|"") fail "SSH port must be 1-65535." ;; esac
-                [ "$SSH_PORT" -ge 1 ] 2>/dev/null && [ "$SSH_PORT" -le 65535 ] 2>/dev/null || fail "SSH port must be 1-65535."
-                ;;
-            -*) fail "unknown Mac setup option: $1" ;;
-            *) [ -z "$TARGET" ] || fail "provide only one worker address."; TARGET=$1 ;;
-        esac
-        shift
-    done
-    [ "$TERMUX_WORKER" -eq 0 ] || [ "$SSH_PORT" -eq 8022 ] || fail "Termux workers use SSH port 8022."
+    if [ "$#" -ne 0 ]; then
+        fail "Target-based SSH setup is disabled. Pair a Worker in the Compute Relay desktop app using the Relay-only key flow."
+    fi
+    CONFIG="$HOME/.config/compute-handoff/config.json"
+    if [ ! -e "$CONFIG" ]; then
+        mkdir -p "$(dirname "$CONFIG")"
+        cp "$ROOT/config.example.json" "$CONFIG"
+        chmod 600 "$CONFIG"
+    fi
+    install_mcp_config
     install_cli
-    if [ -z "$TARGET" ]; then
-        CONFIG="$HOME/.config/compute-handoff/config.json"
-        if [ ! -e "$CONFIG" ]; then
-            mkdir -p "$(dirname "$CONFIG")"
-            cp "$ROOT/config.example.json" "$CONFIG"
-            chmod 600 "$CONFIG"
-        fi
-        printf 'Mac CLI installed. Add ssh_host and remote_workdir in %s to connect a worker.\n' "$CONFIG"
-        printf 'Run it with: %s status\n' "$HOME/.local/bin/compute-handoff"
-        return
+    if [ -n "$CLI_ALIAS_NOTE" ]; then
+        printf '%s\n' "$CLI_ALIAS_NOTE" >&2
     fi
-    case "$TARGET" in
-        -*|*[!A-Za-z0-9_.@-]*) fail "worker must be an SSH alias or user@host without spaces." ;;
-    esac
-
-    if [ "$SSH_PORT_EXPLICIT" -eq 0 ]; then
-        SSH_PORT=$(ssh -G "$TARGET" | awk '$1 == "port" { print $2; exit }')
-        case "$SSH_PORT" in *[!0-9]*|"") fail "could not resolve the SSH port for $TARGET." ;; esac
-        [ "$SSH_PORT" -ge 1 ] 2>/dev/null && [ "$SSH_PORT" -le 65535 ] 2>/dev/null || fail "SSH config has an invalid port."
-    fi
-
-    python3 "$ROOT/doctor.py" mac "$TARGET" --preflight --port "$SSH_PORT" || fail "worker preflight failed; run ./doctor.py mac $TARGET for details."
-
-    mkdir -p "$HOME/.ssh"
-    chmod 700 "$HOME/.ssh"
-    KEY="$HOME/.ssh/id_ed25519"
-    if [ ! -f "$KEY" ]; then
-        KEY="$HOME/.ssh/compute-handoff_ed25519"
-        if [ ! -f "$KEY" ]; then
-            ssh-keygen -t ed25519 -C "compute-handoff@$(hostname)" -f "$KEY"
-        fi
-    fi
-    [ -f "$KEY.pub" ] || fail "public key is missing: $KEY.pub"
-
-    if command -v ssh-add >/dev/null 2>&1; then
-        ssh-add --apple-use-keychain "$KEY" >/dev/null 2>&1 || ssh-add "$KEY" >/dev/null 2>&1 || true
-    fi
-
-    if ! ssh -p "$SSH_PORT" -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 "$TARGET" true >/dev/null 2>&1; then
-        if command -v ssh-copy-id >/dev/null 2>&1; then
-            ssh-copy-id -p "$SSH_PORT" -o StrictHostKeyChecking=ask -o ConnectTimeout=7 -o ConnectionAttempts=1 -i "$KEY.pub" "$TARGET" || fail "SSH key installation failed; run ./doctor.py mac $TARGET for details."
-        else
-            cat "$KEY.pub" | ssh -p "$SSH_PORT" -o StrictHostKeyChecking=ask -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive -o ConnectTimeout=7 "$TARGET" 'umask 077; mkdir -p "$HOME/.ssh"; touch "$HOME/.ssh/authorized_keys"; key=$(cat); grep -qxF "$key" "$HOME/.ssh/authorized_keys" || printf "%s\n" "$key" >> "$HOME/.ssh/authorized_keys"; chmod 700 "$HOME/.ssh"; chmod 600 "$HOME/.ssh/authorized_keys"'
-        fi
-    fi
-
-    ssh -p "$SSH_PORT" -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=7 "$TARGET" 'command -v python3 >/dev/null && command -v git >/dev/null && command -v bash >/dev/null && mkdir -p "$HOME/compute-handoff-work"' || fail "worker setup is incomplete; run the matching worker setup on the device, then rerun this command."
-    if [ "$TERMUX_WORKER" -eq 1 ]; then
-        ssh -p "$SSH_PORT" -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=7 "$TARGET" 'printf "Port 8022\nPubkeyAuthentication yes\nPasswordAuthentication no\nPermitRootLogin no\n" > "$PREFIX/etc/ssh/sshd_config.d/compute-relay.conf" && sshd -t && kill -HUP "$(cat "$HOME/.cache/compute-relay/sshd.pid")"' || fail "could not harden and reload Termux sshd."
-    fi
-    write_config "$TARGET" "$KEY" "$SSH_PORT"
-    BROWSER_MODE=
-    if [ "$TERMUX_WORKER" -eq 1 ]; then
-        printf 'Linux browser and desktop tools are unavailable on Termux.\n'
-    elif ssh -p "$SSH_PORT" -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=7 "$TARGET" 'test -f "$HOME/.local/share/compute-relay-browser/relay_browser.py"'; then
-        BROWSER_MODE=browser
-    else
-        printf 'Linux browser bridge is not installed. Run ./setup.sh browser on Linux to enable it.\n'
-    fi
-    install_mcp_config "$BROWSER_MODE"
-    "$HOME/.local/bin/compute-handoff" status
-    printf '\nMac controller connected to %s.\n' "$TARGET"
+    printf 'Local Compute Relay CLI installed. Pair and verify a Worker in the desktop app; this script does not connect to a Worker.\n'
 }
 
 case "$MODE" in
     worker) setup_worker "$@" ;;
-    termux-worker) [ "$#" -eq 1 ] || fail "Termux setup takes no extra arguments."; setup_termux_worker ;;
-    mac) setup_mac "$@" ;;
+    termux-worker) fail "Termux Worker setup is unavailable during the status-only transport cutover." ;;
+    mac) shift; setup_mac "$@" ;;
     browser)
-        [ "$#" -eq 1 ] || fail "browser setup takes no extra arguments."
-        [ "$(uname -s)" = "Linux" ] || fail "browser setup must run on Linux."
-        python3 "$ROOT/browser/relay_browser.py" install
+        fail "Browser setup is unavailable during the status-only transport cutover."
         ;;
     -h|--help|help) usage ;;
     *) usage >&2; exit 2 ;;

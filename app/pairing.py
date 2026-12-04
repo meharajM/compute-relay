@@ -1,4 +1,4 @@
-"""Managed OpenSSH pairing for Compute Relay workers."""
+"""Relay-only OpenSSH identity enrollment for Compute Relay Workers."""
 
 from __future__ import annotations
 
@@ -7,36 +7,43 @@ import hmac
 import os
 from pathlib import Path
 import re
-import shlex
-import shutil
-import socket
+import selectors
 import stat
 import subprocess
 import tempfile
-import threading
 import time
 import uuid
 
+from app.config_io import atomic_write_json, config_lock, read_json_object
+
 
 MANAGED_MARKER = "compute-relay:"
-_TARGET = re.compile(r"(?:(?P<user>[A-Za-z_][A-Za-z0-9_.-]{0,31})@)?(?P<host>[A-Za-z0-9.-]{1,253})\Z")
+HOST_IDENTITY_NAME = "host-ed25519"
+SSH_CLIENT = "/usr/bin/ssh"
+SSH_KEYGEN = "/usr/bin/ssh-keygen"
+SSH_KEYSCAN = "/usr/bin/ssh-keyscan"
 _HOST_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
 _FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{20,50}\Z")
-_KEY_ID = re.compile(r"[0-9a-f-]{36}\Z")
+KEYSCAN_OUTPUT_BYTES = 16 * 1024
 
 
 def ssh_directory(home: Path | None = None) -> Path:
     home = Path(home or Path.home())
     directory = home / ".local" / "share" / "compute-relay" / "ssh"
     current = home
-    for part in directory.relative_to(home).parts:
+    parts = directory.relative_to(home).parts
+    for index, part in enumerate(parts):
         current = current / part
         if current.is_symlink():
             raise ValueError(f"Relay SSH storage contains a symlink: {current}")
         current.mkdir(mode=0o700, exist_ok=True)
-    if not current.is_dir() or current.stat().st_uid != os.getuid():
-        raise ValueError("Relay SSH storage must be a directory owned by this account.")
-    os.chmod(current, 0o700)
+        info = current.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise ValueError(f"Relay SSH storage parent must be a directory owned by this account: {current}")
+        if info.st_mode & 0o022:
+            raise ValueError(f"Relay SSH storage parent is group/world-writable: {current}")
+        if index >= len(parts) - 2 and info.st_mode & 0o077:
+            os.chmod(current, 0o700)
     return current
 
 
@@ -51,316 +58,290 @@ def _private_file(path: Path) -> None:
             os.chmod(path, 0o600)
 
 
+def _atomic_private_text(path: Path, content: str) -> None:
+    fd, temporary = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 def _fingerprint(key_line: str) -> str:
     with tempfile.NamedTemporaryFile("w", encoding="utf-8") as stream:
         stream.write(key_line + "\n")
         stream.flush()
-        result = subprocess.run(["ssh-keygen", "-lf", stream.name], capture_output=True, text=True, timeout=5, check=False)
+        result = subprocess.run([SSH_KEYGEN, "-lf", stream.name], capture_output=True, text=True,
+                                timeout=5, check=False)
     if result.returncode:
-        raise ValueError("OpenSSH could not read the Worker’s host key.")
-    parts = result.stdout.split()
-    return parts[1] if len(parts) > 1 else ""
+        raise ValueError("OpenSSH could not read an ed25519 public key.")
+    fields = result.stdout.split()
+    if len(fields) < 2 or not _FINGERPRINT.fullmatch(fields[1]):
+        raise ValueError("OpenSSH returned an invalid key fingerprint.")
+    return fields[1]
+
+
+def _validated_public_line(value: str) -> str:
+    fields = value.strip().split()
+    if len(fields) < 2 or fields[0] != "ssh-ed25519":
+        raise ValueError("Relay host identity must be an ed25519 key.")
+    return " ".join(fields[:2])
+
+
+def ensure_host_identity(home: Path | None = None) -> dict[str, str]:
+    directory = ssh_directory(home)
+    identity = directory / HOST_IDENTITY_NAME
+    public_path = Path(str(identity) + ".pub")
+    with config_lock(identity):
+        _private_file(identity)
+        _private_file(public_path)
+        if not identity.exists() and public_path.exists():
+            raise ValueError("Relay host public key exists without its private key; it was left unchanged.")
+        if not identity.exists():
+            generated = subprocess.run(
+                [SSH_KEYGEN, "-q", "-t", "ed25519", "-N", "", "-C", "compute-relay-host", "-f", str(identity)],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            if generated.returncode:
+                raise ValueError(generated.stderr.strip() or "Could not create a Relay-only Host identity.")
+            os.chmod(identity, 0o600)
+            os.chmod(public_path, 0o600)
+        derived = subprocess.run([SSH_KEYGEN, "-y", "-f", str(identity)],
+                                 capture_output=True, text=True, timeout=10, check=False)
+        if derived.returncode:
+            raise ValueError(derived.stderr.strip() or "Could not read the Relay-only Host identity.")
+        derived_line = _validated_public_line(derived.stdout)
+        if public_path.exists():
+            saved_line = _validated_public_line(public_path.read_text(encoding="utf-8"))
+            if saved_line != derived_line:
+                raise ValueError("Relay Host public and private keys do not match; files were left unchanged.")
+        else:
+            _atomic_private_text(public_path, derived_line + " compute-relay-host\n")
+        public_line = public_path.read_text(encoding="utf-8").strip()
+        return {
+            "identity_file": str(identity),
+            "public_key": public_line,
+            "fingerprint": _fingerprint(derived_line),
+        }
+
+
+def current_host_identity(home: Path | None = None) -> dict[str, str]:
+    directory = ssh_directory(home)
+    identity = directory / HOST_IDENTITY_NAME
+    if not identity.exists() and not identity.is_symlink():
+        raise ValueError("No Relay Host key is prepared yet.")
+    return ensure_host_identity(home)
+
+
+def _host_name(host: object) -> str:
+    if not isinstance(host, str) or len(host) > 253 or "@" in host or host.startswith("-"):
+        raise ValueError("Enter a Worker hostname or IP address without a user name.")
+    if not all(_HOST_LABEL.fullmatch(label) for label in host.rstrip(".").split(".")):
+        raise ValueError("Enter a valid Worker hostname or IPv4 address.")
+    return host.rstrip(".")
 
 
 def _scan_host_key(host: str, port: int, expected: str) -> str:
-    result = subprocess.run(
-        ["ssh-keyscan", "-T", "5", "-p", str(port), "-t", "ed25519", host],
-        capture_output=True, text=True, timeout=10, check=False,
-    )
-    for line in result.stdout.splitlines():
+    command = [SSH_KEYSCAN, "-T", "5", "-p", str(port), "-t", "ed25519", host]
+    try:
+        selector = selectors.DefaultSelector()
+    except (OSError, RuntimeError) as error:
+        raise ValueError(f"Could not prepare Worker SSH host-key scan: {error}") from error
+    try:
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    except OSError:
+        selector.close()
+        raise
+    output = {process.stdout: bytearray(), process.stderr: bytearray()}
+    total = 0
+    deadline = time.monotonic() + 10
+
+    def stop() -> None:
+        try:
+            os.killpg(process.pid, 9)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            process.kill()
+
+    try:
+        for stream in output:
+            os.set_blocking(stream.fileno(), False)
+            selector.register(stream, selectors.EVENT_READ)
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                stop()
+                process.wait()
+                raise subprocess.TimeoutExpired(command, 10)
+            for key, _ in selector.select(remaining):
+                try:
+                    chunk = os.read(key.fileobj.fileno(), 4096)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    key.fileobj.close()
+                    continue
+                total += len(chunk)
+                if total > KEYSCAN_OUTPUT_BYTES:
+                    stop()
+                    process.wait()
+                    raise ValueError("Worker host-key scan exceeded its output limit.")
+                output[key.fileobj].extend(chunk)
+        return_code = process.wait(timeout=max(0, deadline - time.monotonic()))
+    except BaseException:
+        if process.poll() is None:
+            stop()
+            process.wait()
+        raise
+    finally:
+        selector.close()
+        for stream in output:
+            if not stream.closed:
+                stream.close()
+    stdout = bytes(output[process.stdout]).decode("utf-8", errors="replace")
+    if return_code:
+        returncode_error = bytes(output[process.stderr]).decode("utf-8", errors="replace")[-1000:]
+        raise ValueError(returncode_error.strip() or "Could not read the Worker SSH host key.")
+    for line in stdout.splitlines():
         fields = line.split()
         if len(fields) != 3 or fields[1] != "ssh-ed25519":
             continue
         if hmac.compare_digest(_fingerprint(" ".join(fields[1:])), expected):
             host_field = host if port == 22 else f"[{host}]:{port}"
             return f"{host_field} {fields[1]} {fields[2]}"
-    raise ValueError("The SSH fingerprint does not match the value shown on the Worker. Check the address and compare it again.")
+    raise ValueError("The Worker SSH fingerprint does not match its screen. Check the address and compare again.")
 
 
-def _target_parts(target: str) -> tuple[str, str]:
-    match = _TARGET.fullmatch(target)
-    if not match or not match.group("user"):
-        raise ValueError("Pairing needs a Worker address in user@host format.")
-    host = match.group("host")
-    if any(not _HOST_LABEL.fullmatch(label) for label in host.split(".")):
-        raise ValueError("Worker pairing needs a valid DNS name or IPv4 address.")
-    return match.group("user"), host
+def _pin_host_key(host: str, port: int, key_line: str, home: Path | None = None) -> Path:
+    directory = ssh_directory(home)
+    peer = hashlib.sha256(f"{host}:{port}".encode()).hexdigest()[:24]
+    digest = hashlib.sha256(key_line.encode()).hexdigest()[:12]
+    path = directory / f"known-host-{peer}-{digest}"
+    _private_file(path)
+    _atomic_private_text(path, key_line + "\n")
+    return path
 
 
-def _askpass_environment(temporary: str, socket_path: str) -> dict[str, str]:
-    askpass = Path(temporary) / "askpass"
-    helper = "import os,socket,sys;s=socket.socket(socket.AF_UNIX);s.connect(os.environ['COMPUTE_RELAY_ASKPASS_SOCKET']);sys.stdout.buffer.write(s.recv(4096));s.close()"
-    script = "#!/bin/sh\nexec " + shlex.join([os.path.realpath(os.sys.executable), "-c", helper]) + "\n"
-    askpass.write_text(script, encoding="utf-8")
-    os.chmod(askpass, 0o700)
-    return {
-        "SSH_ASKPASS": str(askpass),
-        "SSH_ASKPASS_REQUIRE": "force",
-        "DISPLAY": "compute-relay:0",
-        "COMPUTE_RELAY_ASKPASS_SOCKET": socket_path,
-    }
-
-
-def _serve_askpass(listener: socket.socket, password: str, finished: threading.Event) -> None:
-    listener.settimeout(0.25)
-    while not finished.is_set():
-        try:
-            connection, _ = listener.accept()
-        except TimeoutError:
-            continue
-        with connection:
-            connection.sendall(password.encode("utf-8") + b"\n")
-        return
-
-
-def _ssh_options(port: int, known_hosts: Path, identity: Path | None = None) -> list[str]:
-    options = [
+def _ssh_options(port: int, known_hosts: Path, identity: Path) -> list[str]:
+    return [
         "-F", "/dev/null", "-T", "-p", str(port),
-        "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=yes",
-        "-o", f"UserKnownHostsFile={known_hosts}", "-o", "GlobalKnownHostsFile=/dev/null",
+        "-o", "BatchMode=yes", "-o", "ConnectTimeout=7",
+        "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
+        "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}",
+        "-o", "GlobalKnownHostsFile=/dev/null", "-o", "IdentityAgent=none",
+        "-o", "IdentityFile=none", "-o", "IdentitiesOnly=yes",
+        "-o", "PreferredAuthentications=publickey", "-o", "PasswordAuthentication=no",
+        "-o", "KbdInteractiveAuthentication=no", "-i", str(identity),
     ]
-    if identity:
-        options.extend(["-i", str(identity), "-o", "IdentitiesOnly=yes"])
-    return options
 
 
-_INSTALL_SCRIPT = r'''set -eu
-IFS= read -r relay_key
-case "$relay_key" in
-  restrict\ ssh-ed25519\ *\ compute-relay:*) ;;
-  *) echo "Relay key format is invalid." >&2; exit 2 ;;
-esac
-ssh_dir="$HOME/.ssh"
-if [ -L "$ssh_dir" ]; then echo "Refusing a symlinked SSH directory." >&2; exit 3; fi
-if [ ! -d "$ssh_dir" ]; then (umask 077; mkdir "$ssh_dir"); fi
-owner_of() { stat -c %u "$1" 2>/dev/null || stat -f %u "$1"; }
-account_uid=$(id -u)
-if [ "$(owner_of "$ssh_dir")" != "$account_uid" ]; then echo "The SSH directory is not owned by this account." >&2; exit 3; fi
-authorized="$ssh_dir/authorized_keys"
-if [ -L "$authorized" ]; then echo "Refusing a symlinked authorized_keys file." >&2; exit 3; fi
-if [ -e "$authorized" ] && [ ! -f "$authorized" ]; then echo "authorized_keys is not a regular file." >&2; exit 3; fi
-if [ -f "$authorized" ] && [ "$(owner_of "$authorized")" != "$account_uid" ]; then echo "authorized_keys is not owned by this account." >&2; exit 3; fi
-lock="$ssh_dir/.authorized_keys.compute-relay.lockdir"
-if ! mkdir "$lock" 2>/dev/null; then
-  lock_time=$(stat -c %Y "$lock" 2>/dev/null || stat -f %m "$lock" 2>/dev/null || echo 0)
-  now=$(date +%s)
-  if [ "$lock_time" -gt 0 ] && [ $((now - lock_time)) -gt 300 ]; then
-    rmdir "$lock" 2>/dev/null || true
-  fi
-  if ! mkdir "$lock" 2>/dev/null; then echo "Relay is already updating authorized_keys; retry in a moment." >&2; exit 4; fi
-fi
-temporary=""
-cleanup() { [ -z "$temporary" ] || rm -f "$temporary"; rmdir "$lock" 2>/dev/null || true; }
-trap cleanup EXIT HUP INT TERM
-temporary=$(mktemp "$ssh_dir/.authorized_keys.compute-relay.XXXXXX")
-if [ -f "$authorized" ]; then cat "$authorized" > "$temporary"; fi
-added=0
-if ! grep -F -x -q "$relay_key" "$temporary"; then
-  if [ -s "$temporary" ] && [ "$(tail -c 1 "$temporary" | od -An -t u1 | tr -d ' ')" != 10 ]; then printf '\n' >> "$temporary"; fi
-  printf '%s\n' "$relay_key" >> "$temporary"
-  added=1
-fi
-chmod 600 "$temporary"
-mv -f "$temporary" "$authorized"
-temporary=""
-printf 'COMPUTE_RELAY_ADDED=%s\n' "$added"
-'''
-
-_REMOVE_SCRIPT = r'''set -eu
-marker="$1"
-key_blob="$2"
-ssh_dir="$HOME/.ssh"
-authorized="$ssh_dir/authorized_keys"
-[ ! -L "$ssh_dir" ] && [ ! -L "$authorized" ] || exit 3
-[ -f "$authorized" ] || exit 0
-owner_of() { stat -c %u "$1" 2>/dev/null || stat -f %u "$1"; }
-account_uid=$(id -u)
-[ "$(owner_of "$ssh_dir")" = "$account_uid" ] && [ "$(owner_of "$authorized")" = "$account_uid" ] || exit 3
-lock="$ssh_dir/.authorized_keys.compute-relay.lockdir"
-if ! mkdir "$lock" 2>/dev/null; then
-  lock_time=$(stat -c %Y "$lock" 2>/dev/null || stat -f %m "$lock" 2>/dev/null || echo 0)
-  now=$(date +%s)
-  if [ "$lock_time" -gt 0 ] && [ $((now - lock_time)) -gt 300 ]; then
-    rmdir "$lock" 2>/dev/null || true
-  fi
-  if ! mkdir "$lock" 2>/dev/null; then echo "Relay is already updating authorized_keys; retry in a moment." >&2; exit 4; fi
-fi
-temporary=""
-cleanup() { [ -z "$temporary" ] || rm -f "$temporary"; rmdir "$lock" 2>/dev/null || true; }
-trap cleanup EXIT HUP INT TERM
-temporary=$(mktemp "$ssh_dir/.authorized_keys.compute-relay.XXXXXX")
-awk -v marker="$marker" -v key_blob="$key_blob" 'NF == 4 && $1 == "restrict" && $2 == "ssh-ed25519" && $3 == key_blob && $4 == marker { next } { print }' "$authorized" > "$temporary"
-chmod 600 "$temporary"
-mv -f "$temporary" "$authorized"
-temporary=""
-'''
+def _pairing_snapshot(config: dict) -> list[object]:
+    return [config.get(name) for name in (
+        "managed_pairing", "ssh_host", "target", "ssh_port", "identity_file", "known_hosts_file",
+    )]
 
 
-def _run_ssh(target: str, port: int, known_hosts: Path, remote_command: str, public_key: str | None = None,
-             password: str = "", identity: Path | None = None) -> subprocess.CompletedProcess[str]:
-    base = ["ssh", *_ssh_options(port, known_hosts, identity)]
-    if identity:
-        base.extend(["-o", "BatchMode=yes"])
-        return subprocess.run([*base, target, remote_command], input=public_key, capture_output=True, text=True, timeout=20, check=False)
-
-    first = subprocess.run([*base, "-o", "BatchMode=yes", target, remote_command], input=public_key,
-                           capture_output=True, text=True, timeout=20, check=False)
-    if first.returncode == 0 or not password or "Permission denied" not in first.stderr:
-        return first
-    with tempfile.TemporaryDirectory(prefix="relay-a-", dir=tempfile.gettempdir()) as directory:
-        socket_path = f"/tmp/cr-{uuid.uuid4().hex}"
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-            finished = threading.Event()
-            server = None
-            try:
-                listener.bind(socket_path)
-                os.chmod(socket_path, 0o600)
-                listener.listen(1)
-                askpass = _askpass_environment(directory, socket_path)
-                environment = {**os.environ, **askpass}
-                server = threading.Thread(target=_serve_askpass, args=(listener, password, finished), daemon=True)
-                server.start()
-                return subprocess.run(
-                    [*base, "-o", "BatchMode=no", "-o", "PubkeyAuthentication=no",
-                     "-o", "PreferredAuthentications=password", target, remote_command],
-                    input=public_key, capture_output=True, text=True, timeout=30, check=False,
-                    env=environment,
-                )
-            finally:
-                finished.set()
-                if server is not None:
-                    server.join(timeout=1)
-                Path(socket_path).unlink(missing_ok=True)
-
-
-def pair_worker(target: str, port: int, expected_fingerprint: str, confirmed: bool, password: str = "",
-                config_path: Path | None = None) -> tuple[bool, str]:
-    if not isinstance(target, str) or len(target) > 300:
-        return False, "Worker address must be in user@host format."
-    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
-        return False, "SSH port must be an integer from 1 to 65535."
-    if not isinstance(expected_fingerprint, str) or not _FINGERPRINT.fullmatch(expected_fingerprint):
-        return False, "The Worker fingerprint is missing or invalid."
-    if confirmed is not True:
-        return False, "Compare the fingerprint with the Worker screen and confirm before pairing."
-    if not isinstance(password, str) or len(password) > 1024 or any(char in password for char in "\x00\r\n"):
-        return False, "The account password is invalid."
-    installed = False
-    created_identity = False
-    created_known_path = False
-    key_id = ""
-    key_blob = ""
-    known_path: Path | None = None
-    identity: Path | None = None
-    existing_config: dict = {}
+def prepare_worker_pairing(host: str, port: int, expected_fingerprint: str, confirmed: bool,
+                           worker_platform: str, config_path: Path | None = None) -> tuple[bool, dict | str]:
+    if config_path is None:
+        return False, "Host configuration is required to prepare a Relay pairing."
     try:
-        user, host = _target_parts(target)
-        key_line = _scan_host_key(host, port, expected_fingerprint)
-        if config_path is not None:
-            from app.config_io import read_json_object
-            existing_config = read_json_object(config_path)
-        directory = ssh_directory()
-        peer = hashlib.sha256(f"{user}@{host}:{port}".encode()).hexdigest()[:24]
-        identity = directory / f"worker-{peer}"
-        public_path = Path(str(identity) + ".pub")
-        _private_file(identity)
-        _private_file(public_path)
-        if not identity.exists():
-            created_identity = True
-            key_id = str(uuid.uuid4())
-            generated = subprocess.run(
-                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"compute-relay:{key_id}", "-f", str(identity)],
-                capture_output=True, text=True, timeout=10, check=False,
-            )
-            if generated.returncode:
-                raise ValueError(generated.stderr.strip() or "Could not create a Relay SSH identity.")
-            os.chmod(identity, 0o600)
-            os.chmod(public_path, 0o600)
-        public_fields = public_path.read_text(encoding="utf-8").split()
-        if len(public_fields) < 3 or public_fields[0] != "ssh-ed25519":
-            raise ValueError("The saved Relay SSH public key is invalid.")
-        key_id = public_fields[2].removeprefix(MANAGED_MARKER)
-        if not _KEY_ID.fullmatch(key_id):
-            raise ValueError("The saved Relay SSH key is missing its Relay identity label.")
-        managed_line = f"restrict {public_fields[0]} {public_fields[1]} {MANAGED_MARKER}{key_id}"
-        key_blob = public_fields[1]
-        known_digest = hashlib.sha256(key_line.encode("utf-8")).hexdigest()[:12]
-        known_path = directory / f"known-host-{peer}-{known_digest}"
-        _private_file(known_path)
-        known_existed = known_path.exists()
-        known_tmp = directory / f".known-host-{peer}-{os.getpid()}-{uuid.uuid4().hex}.tmp"
-        known_tmp.write_text(key_line + "\n", encoding="utf-8")
-        os.chmod(known_tmp, 0o600)
-        os.replace(known_tmp, known_path)
-        created_known_path = not known_existed
-        bootstrap = _run_ssh(
-            target, port, known_path, "sh -c " + shlex.quote(_INSTALL_SCRIPT),
-            public_key=managed_line + "\n", password=password,
-        )
-        if bootstrap.returncode:
-            detail = (bootstrap.stderr or bootstrap.stdout).strip()
-            if "Permission denied" in detail:
-                detail = "Worker account authentication failed. Check the account name and password, or confirm SSH key access."
-            raise ValueError(detail or "The Worker did not accept the Relay key.")
-        installed = "COMPUTE_RELAY_ADDED=1" in bootstrap.stdout.splitlines()
-        verify = _run_ssh(target, port, known_path, "true", identity=identity)
-        if verify.returncode:
-            raise ValueError((verify.stderr or "The Relay key was installed but could not be verified.").strip())
-        config = {
-            **existing_config,
-            "ssh_host": target,
-            "target": target,
+        host = _host_name(host)
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise ValueError("SSH port must be an integer from 1 to 65535.")
+        if not isinstance(expected_fingerprint, str) or not _FINGERPRINT.fullmatch(expected_fingerprint):
+            raise ValueError("The Worker fingerprint is missing or invalid.")
+        if confirmed is not True:
+            raise ValueError("Compare the Worker fingerprint with its screen and confirm before pairing.")
+        if worker_platform != "Linux":
+            raise ValueError("Only Linux Workers are available for this status-only pairing flow; Mac and Termux Workers are not supported yet.")
+        with config_lock(config_path):
+            original = read_json_object(config_path)
+            snapshot = _pairing_snapshot(original)
+        host_identity = ensure_host_identity()
+        host_key = _scan_host_key(host, port, expected_fingerprint)
+        known_hosts = _pin_host_key(host, port, host_key)
+        pending = {
+            "host": host,
             "ssh_port": port,
-            "remote_workdir": existing_config.get("remote_workdir") or "~/compute-handoff-work",
-            "identity_file": str(identity),
-            "known_hosts_file": str(known_path),
+            "fingerprint": expected_fingerprint,
+            "identity_file": host_identity["identity_file"],
+            "known_hosts_file": str(known_hosts),
+            "active_snapshot": snapshot,
+        }
+        with config_lock(config_path):
+            current = read_json_object(config_path)
+            if _pairing_snapshot(current) != snapshot:
+                raise ValueError("Saved Worker settings changed during preparation. Review them and retry.")
+            current["relay_pairing_pending"] = pending
+            atomic_write_json(config_path, current, mode=0o600)
+        return True, {**host_identity, "host": host, "ssh_port": port, "fingerprint": expected_fingerprint}
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return False, str(error) or "Could not prepare a Relay pairing."
+
+
+def verify_worker_pairing(confirmed: bool, config_path: Path | None = None) -> tuple[bool, str]:
+    if config_path is None:
+        return False, "Host configuration is required to verify a Relay pairing."
+    if confirmed is not True:
+        return False, "Confirm that this Relay public key was approved on the Worker first."
+    try:
+        with config_lock(config_path):
+            original = read_json_object(config_path)
+        pending = original.get("relay_pairing_pending")
+        required = {"host", "ssh_port", "fingerprint", "identity_file", "known_hosts_file", "active_snapshot"}
+        if not isinstance(pending, dict) or set(pending) != required:
+            raise ValueError("Prepare the Host key and pin the Worker fingerprint before verification.")
+        host = _host_name(pending.get("host"))
+        port = pending.get("ssh_port")
+        fingerprint = pending.get("fingerprint")
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise ValueError("Pending Worker SSH port is invalid; prepare the pairing again.")
+        if not isinstance(fingerprint, str) or not _FINGERPRINT.fullmatch(fingerprint):
+            raise ValueError("Pending Worker fingerprint is invalid; prepare the pairing again.")
+        if pending.get("active_snapshot") != _pairing_snapshot(original):
+            raise ValueError("Active Worker settings changed after preparation. Prepare the pairing again.")
+        candidate = {
+            **original,
+            "target": host,
+            "ssh_host": host,
+            "ssh_port": port,
+            "identity_file": pending["identity_file"],
+            "known_hosts_file": pending["known_hosts_file"],
+            "worker_host_fingerprint": fingerprint,
             "managed_pairing": True,
+            "pairing_protocol": 1,
         }
         from compute_handoff import request_worker
         try:
-            response = request_worker(config, {"op": "status"})
+            response = request_worker(candidate, {"op": "status"})
         except SystemExit as error:
-            raise ValueError(f"Worker status check failed: {error}") from error
-        if response.get("ok") is not True:
-            raise ValueError("Relay access is paired, but the Worker service could not report status: " + str(response.get("error") or "check Worker setup"))
-        if config_path is not None:
-            from app.config_io import atomic_write_json, config_lock
-            with config_lock(config_path):
-                # Retain concurrent settings, but refuse to overwrite a different active target.
-                from app.config_io import read_json_object
-                current = read_json_object(config_path)
-                before = (existing_config.get("ssh_host") or existing_config.get("target") or "", existing_config.get("ssh_port", 22))
-                now = (current.get("ssh_host") or current.get("target") or "", current.get("ssh_port", 22))
-                if now != before:
-                    raise ValueError("The saved Worker changed during pairing. Review it and retry.")
-                current.update(config)
-                atomic_write_json(config_path, current, mode=0o600)
-        return True, f"Paired with {target}. The Worker fingerprint and Relay status were verified."
+            raise ValueError(f"Relay key verification failed: {error}") from error
+        if not isinstance(response, dict) or response.get("ok") is not True or not isinstance(response.get("status"), dict):
+            detail = response.get("error", "The Worker did not authenticate this Relay key.") if isinstance(response, dict) else "The Worker returned invalid protocol data."
+            raise ValueError(str(detail))
+        if response["status"].get("platform") != "Linux":
+            raise ValueError("Only Linux Workers are available for this status-only pairing flow.")
+        with config_lock(config_path):
+            current = read_json_object(config_path)
+            if current.get("relay_pairing_pending") != pending or _pairing_snapshot(current) != pending["active_snapshot"]:
+                raise ValueError("Saved Worker settings changed during verification. Review them and retry.")
+            current.update(candidate)
+            current.pop("relay_pairing_pending", None)
+            atomic_write_json(config_path, current, mode=0o600)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        cleanup_note = ""
-        if installed and known_path is not None and identity is not None and key_id and key_blob:
-            try:
-                removed = _run_ssh(
-                    target, port, known_path,
-                    "sh -c " + shlex.quote(_REMOVE_SCRIPT) + " sh " + shlex.quote(MANAGED_MARKER + key_id) + " " + shlex.quote(key_blob),
-                    identity=identity,
-                )
-                if removed.returncode:
-                    cleanup_note = " Relay access may remain until Worker is stopped."
-            except (OSError, subprocess.SubprocessError):
-                cleanup_note = " Relay access may remain until Worker is stopped."
-        if created_known_path and known_path is not None:
-            try:
-                known_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        if created_identity and identity is not None:
-            for path in (identity, Path(str(identity) + ".pub")):
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-        return False, (str(error) or "Could not pair with this Worker.") + cleanup_note
+        return False, str(error) or "Could not pair with this Worker."
+    return True, (
+        f"Relay identity verified and worker.status received from {host}. "
+        "Task capabilities are not ready. Keep the Compute Relay app running in Host mode to use MCP worker.status."
+    )
 
 
 def remove_managed_authorized_keys(home: Path, uid: int, gid: int) -> tuple[bool, str]:

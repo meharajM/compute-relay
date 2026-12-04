@@ -1,6 +1,7 @@
 # Compute Relay security implementation plan
 
-Updated: 2026-12-03  
+Updated: 2026-12-04
+
 Status: implementation plan; not a security certification or a completed implementation.  
 Scope: new application and clean installations. No legacy migration, compatibility mode, or unrestricted fallback.
 
@@ -15,6 +16,7 @@ Scope: new application and clean installations. No legacy migration, compatibili
 - Plan baseline: `f3c58c27011281bbd2e4e9600627082de0d496c5`. Follow-up commits `93b57c5`, `e9d4152`, `86ccbba`, and `d501e65` bound the standalone Bubblewrap primitive's input/output and cleanup, and updated fail-closed launch coverage. The primitive is still NOT connected to normal app execution.
 - Physical Worker evidence: the original primitive had five passing isolation tests and the full suite ran 133 tests with one platform skip. After runner hardening, focused tests passed 11/11 and the full suite passed 139 tests with one platform skip on Bubblewrap 0.9.0. Neither result establishes end-to-end isolation.
 - Existing installed app behavior remains unrestricted. Do not describe it as protected by this plan.
+- Current source-stage cutover enables paired aggregate status and disables task operations, but it has not been packaged or verified on a live Worker. Package A remains incomplete; the installed app still has the older unrestricted behavior.
 
 Security acceptance is based on the checks below, not a promised numerical score.
 
@@ -61,7 +63,7 @@ Separate lifecycle/setup from task execution. No remote task may supply executab
 
 Primary areas: `compute_handoff.py`, `app/pairing.py`, `app/lifecycle.py`, `packaging/linux/worker_helper.py`, `app/relay_app.py`, CLI/setup paths.
 
-The proposed v1 framing, operation matrix, exact limits, route mapping, and capability gates are documented in [Worker protocol v1](docs/worker-protocol.md). This document is a design contract only; current request paths remain unrestricted until the clean-install cutover gate passes.
+The proposed v1 framing, operation matrix, exact limits, route mapping, and capability gates are documented in [Worker protocol v1](docs/worker-protocol.md). The current source draft implements status-only transport and disables task routes, but Package A remains incomplete because task operations are unavailable and this source has not been packaged or verified against a live Worker. The installed app still has the older unrestricted request paths. Keep all Package A acceptance checkboxes open until the complete cutover passes its clean-install gate.
 
 - [ ] Create a dedicated unprivileged Relay service identity, private state, and task storage with no sudo membership or access to the owner's home.
 - [ ] Replace SSH execution of Host-supplied Python with a fixed, installed, versioned dispatcher. If SSH remains the transport, enforce its command at the server boundary; disable shell, PTY, forwarding, user startup scripts, and arbitrary subsystem execution.

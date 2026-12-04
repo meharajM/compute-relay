@@ -49,51 +49,53 @@ class ConfigIOTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertEqual(malformed.read_text(encoding="utf-8"), "{not json")
 
-    def test_connect_updates_target_without_dropping_other_settings(self):
+    def test_connect_requires_verified_saved_relay_identity_and_preserves_config(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
-            path.write_text(json.dumps({"ssh_host": "old", "recipes": {"keep": {"argv": ["true"]}}, "custom": 7}))
-            with patch.object(relay_app, "CONFIG_PATH", path), patch.object(compute_handoff, "request_worker", return_value={"ok": True}) as request:
-                ok, message = relay_app.connect_to_worker("dev@192.0.2.2", 2222)
-            self.assertTrue(ok)
-            self.assertIn("Verified SSH", message)
+            original = {"ssh_host": "192.0.2.2", "ssh_port": 2222,
+                        "managed_pairing": True, "pairing_protocol": 1,
+                        "recipes": {"keep": {"argv": ["true"]}}, "custom": 7}
+            path.write_text(json.dumps(original))
+            with patch.object(relay_app, "CONFIG_PATH", path), \
+                 patch.object(compute_handoff, "request_worker", return_value={"ok": True, "status": {"platform": "Linux"}}) as request:
+                ok, message = relay_app.connect_to_worker("192.0.2.2", 2222)
+            self.assertTrue(ok, message)
+            self.assertIn("worker.status is available", message)
+            self.assertIn("Keep the Compute Relay app running in Host mode", message)
             self.assertEqual(request.call_args.args[1], {"op": "status"})
             saved = json.loads(path.read_text(encoding="utf-8"))
-            self.assertEqual(saved["ssh_host"], "dev@192.0.2.2")
-            self.assertEqual(saved["ssh_port"], 2222)
-            self.assertEqual(saved["recipes"], {"keep": {"argv": ["true"]}})
-            self.assertEqual(saved["custom"], 7)
-            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(saved, original)
 
-    def test_failed_worker_check_keeps_previous_target_and_settings(self):
+    def test_connect_cannot_switch_to_a_different_or_unpaired_target(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
-            original = {"ssh_host": "working", "ssh_port": 2222, "recipes": {"keep": True}}
+            original = {"ssh_host": "working", "ssh_port": 2222,
+                        "managed_pairing": True, "pairing_protocol": 1, "recipes": {"keep": True}}
             path.write_text(json.dumps(original))
-            with patch.object(relay_app, "CONFIG_PATH", path), patch.object(compute_handoff, "request_worker", return_value={"ok": False, "error": "worker unavailable"}):
-                ok, message = relay_app.connect_to_worker("new@192.0.2.8")
+            with patch.object(relay_app, "CONFIG_PATH", path), patch.object(compute_handoff, "request_worker") as request:
+                ok, message = relay_app.connect_to_worker("192.0.2.8")
             self.assertFalse(ok)
-            self.assertIn("worker unavailable", message)
+            self.assertIn("Prepare and verify pairing", message)
+            request.assert_not_called()
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), original)
 
 
 class AgentConfigTests(unittest.TestCase):
-    def test_active_worker_tasks_render_task_name_and_goal_without_changing_config(self):
+    def test_agent_integration_succeeds_without_saved_worker_pairing(self):
         with tempfile.TemporaryDirectory() as directory:
-            config = Path(directory) / "config.json"
-            original = {"ssh_host": "dev@192.0.2.8", "remote_workdir": "~/work", "custom": {"keep": True}}
-            config.write_text(json.dumps(original), encoding="utf-8")
-            response = {"ok": True, "tasks": [{
-                "metadata": {"task_name": "fix-tests", "project_path": "/work/project", "goal": "Repair failing tests"},
-                "status": {"state": "TASK_STATE_WORKING"},
-            }]}
-            with patch.object(relay_app, "CONFIG_PATH", config), patch.object(compute_handoff, "request_worker", return_value=response):
-                tasks = relay_app.active_worker_tasks()
-            self.assertEqual(tasks["tasks"], [{
-                "title": "fix-tests", "project": "/work/project",
-                "description": "Repair failing tests", "state": "Working",
-            }])
-            self.assertEqual(json.loads(config.read_text(encoding="utf-8")), original)
+            home = Path(directory)
+            config = home / ".gemini" / "config" / "mcp_config.json"
+            config.parent.mkdir(parents=True)
+            config.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+            with patch.dict(os.environ, {"HOME": str(home)}), \
+                    patch.object(relay_app, "CONFIG_PATH", home / ".config" / "compute-handoff" / "config.json"), \
+                    patch.object(relay_app, "AGY_MCP_PATH", config):
+                ok, message = relay_app.integrate_agent("antigravity")
+            self.assertTrue(ok, message)
+            self.assertIn("MCP server verified", message)
+            saved = json.loads(config.read_text(encoding="utf-8"))
+            self.assertIn("compute_relay", saved["mcpServers"])
+            self.assertFalse((home / ".config" / "compute-handoff" / "config.json").exists())
 
     def test_antigravity_mcp_update_preserves_existing_fields_and_adds_mcp_mode(self):
         with tempfile.TemporaryDirectory() as directory:

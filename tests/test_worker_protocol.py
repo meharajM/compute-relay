@@ -33,11 +33,20 @@ def request_frame(**overrides) -> bytes:
 
 
 class WorkerProtocolTests(unittest.TestCase):
-    def test_valid_frame_parses_and_fails_closed(self):
+    def test_valid_status_frame_returns_bounded_aggregate_status(self):
         request = protocol.parse_request_frame(request_frame())
         response = protocol.dispatch_request(request, {"grants": ["worker.status"]})
         self.assertEqual(response["request_id"], request["request_id"])
-        self.assertEqual(response["error"]["code"], "capability_unavailable")
+        self.assertTrue(response["ok"])
+        self.assertEqual(set(response["result"]), {"status"})
+        status = response["result"]["status"]
+        self.assertEqual(set(status), {
+            "platform", "cpu_count", "load", "memory_total_mib", "memory_available_mib",
+            "swap_free_mib", "disk_free_gib", "battery", "sampled_at",
+        })
+        self.assertNotIn("hostname", status)
+        self.assertNotIn("top_processes", status)
+        self.assertIsNone(status["battery"])
 
     def test_main_writes_exactly_one_response_line_for_valid_request(self):
         stdout, stderr = io.BytesIO(), io.StringIO()
@@ -48,7 +57,11 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(result, 0)
         lines = stdout.getvalue().splitlines()
         self.assertEqual(len(lines), 1)
-        self.assertEqual(json.loads(lines[0])["error"]["code"], "capability_unavailable")
+        self.assertTrue(json.loads(lines[0])["ok"])
+        self.assertEqual(set(json.loads(lines[0])["result"]["status"]), {
+            "platform", "cpu_count", "load", "memory_total_mib", "memory_available_mib",
+            "swap_free_mib", "disk_free_gib", "battery", "sampled_at",
+        })
         self.assertEqual(stderr.getvalue(), "")
 
     def test_missing_newline_crlf_and_extra_json_are_rejected(self):
@@ -130,7 +143,11 @@ class WorkerProtocolTests(unittest.TestCase):
                     **({"task_id": uuid.uuid4().hex} if operation in protocol.TASK_ID_OPERATIONS else {}),
                 ))
                 response = protocol.dispatch_request(request, {"grants": sorted(protocol.OPERATIONS)})
-                self.assertEqual(response["error"]["code"], "capability_unavailable")
+                if operation == "worker.status":
+                    self.assertTrue(response["ok"])
+                    self.assertEqual(set(response["result"]), {"status"})
+                else:
+                    self.assertEqual(response["error"]["code"], "capability_unavailable")
             popen.assert_not_called()
             system.assert_not_called()
 
@@ -231,7 +248,8 @@ class WorkerProtocolTests(unittest.TestCase):
                                       credential_loader=lambda value: protocol._load_credential(
                                           value, owner_uid=os.getuid()))
                         response = json.loads(stdout.getvalue())
-                        self.assertEqual(response["error"]["code"], "capability_unavailable")
+                        self.assertTrue(response["ok"])
+                        self.assertIn("status", response["result"])
                         self.assertEqual(stderr.getvalue(), "")
             finally:
                 for name in tuple(sys.modules):

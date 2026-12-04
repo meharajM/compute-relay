@@ -2,9 +2,13 @@
 
 **Purpose:** keep product behavior and project-workflow decisions consistent across the app, host MCP server, worker, and Compute Handoff skill.
 
+## Current source-stage transport cutover
+
+Host pairing is a two-step local-transfer flow: prepare a Relay-only ed25519 identity and pin the Worker fingerprint, copy the public key into the Worker-local approval UI, then verify the fixed `compute-relay@host` status transport. Active Host config is saved only after the key authenticates and a correlated, validated protocol-v1 success response arrives. This staged flow supports macOS or Linux Hosts with Linux Workers only. Mac and Termux Worker roles are unavailable until their credential and sandbox brokers exist. The transport is status-only: task execution, model discovery, browser/desktop access, Git branch fetch, process/GPU reads, and A2A task routes are unavailable. Host preparation changes no machine state. Worker-local credential approval invokes the fixed root helper to enforce the account's sshd policy, then create or validate the dedicated service account and credential registry. The source helper checks the managed systemd command and empty `SSHD_OPTS`, verifies a running listener's executable, arguments, and cgroup, and reloads active managed sshd on every policy ensure to recover from interrupted updates. Atomic config replacement preserves ACLs and extended attributes and clears an inherited access ACL when the original has none. These source changes are not installed or verified against a live Worker.
+
 ## User-approved product decisions
 
-- First release supports macOS and Linux. Either machine can run as Host or Worker.
+- Host mode supports macOS and Linux. The current staged Worker mode supports Linux only; Mac and Termux Worker roles remain unavailable.
 - The app owns normal setup: package prerequisites, SSH integration, pairing, and role Start/Stop. Users should not need terminal commands for normal setup.
 - Linux system changes use the desktop's graphical authorization prompt. Worker runs as a background service after setup.
 - Use system OpenSSH. Preserve existing SSH settings and keys; manage only Relay-owned keys. LAN or existing VPN is in scope.
@@ -13,20 +17,20 @@
 
 ## Role and request flow
 
-The local-model coding path prepares a Worker-local branch in a dedicated worktree. On completion, the host fetches the branch over the existing SSH connection and creates a separate local worktree beside the selected host checkout. Git transfers content-addressed repository objects; this moves changed repository data over the network, but avoids file-by-file writes and does not push to the project's central remote. A real Mac Host → Linux Worker task verified this flow on a disposable checkout. The worker's clean base remained unchanged; the worker branch commit and host worktree commit matched, and the host worktree contained the requested README change.
+The local-model coding path previously prepared a Worker-local branch in a dedicated worktree and fetched it over SSH. That workflow is disabled by the current status-only cutover; no branch fetch or task execution is available until the scoped Worker brokers are integrated.
 
-At the beginning of a conversation, the host agent reads `remote_a2a_card` and routes suitable coding or public-research work through the native subagent as a visible dispatcher. The Worker card reports installed models and hardware/resource inventory, not measured inference speed or guaranteed task quality; use prior outcomes and narrow initial tasks when capability is unproven. The A2A agent card is a valid response without the Host's usual `ok: true` wrapper, so Host MCP must validate the card shape before applying generic error-envelope handling. Client MCP registrations launch Python with `-B` so the interpreter does not write bytecode into the signed application bundle. If local inference fails or times out, no Host worktree is created; check the Worker base and retained task worktree before changing model, scope, or budget and retrying.
-
-Source fixes now report incomplete Worker-model tasks as failures while retaining recovery details. Host imports require the Worker's base commit to be reachable locally before fetch, and use a temporary Git ref so failed imports can be retried without overwriting existing refs. These behaviors have local regression coverage; a live SSH handoff using the fixes remains unverified.
+During this cutover, use only validated aggregate `worker.status`. A successful status response means the paired Relay identity authenticated and the status backend answered; it does not establish task readiness. A2A task/card requests, model inventory, local inference, and Host worktree creation are unavailable until their scoped brokers are integrated.
 
 | Role | What the app reports | What it does |
 |---|---|---|
-| Host | Running/Scanning, or Stopped | Discovers Workers on the LAN, supports a manually entered LAN/VPN address, verifies SSH and the host fingerprint, and sends MCP requests over SSH stdio. |
-| Worker | Available only after the managed service is ready; otherwise Stopped | Runs a systemd system service as the worker user, independent of the graphical session, advertises its LAN presence, checks resource limits, and accepts SSH-backed requests. |
+| Host | Running/Scanning, or Stopped | Discovers Linux Workers on the LAN, supports a manually entered LAN/VPN address, pins a reviewed host fingerprint, and sends only bounded `worker.status` over the fixed Relay identity. |
+| Linux Worker | Available only after the managed service is ready; otherwise Stopped | Advertises its LAN presence and serves only the fixed status operation over an approved Relay credential. Task capabilities are unavailable. |
 
-Role selection is configuration; availability is observed runtime state. A successful `remote_status` means the Worker answered over SSH at that time. SSH transport errors mean the host could not reach it; an explicit worker-not-ready response means SSH reached the machine but its Worker service is stopped or not ready. A failed A2A request must not be reported as an empty task list.
+Role selection is configuration; availability is observed runtime state. A verified pairing means the Relay identity authenticated over the fixed forced-command transport and a validated aggregate status response arrived. Status fields are limited to platform, CPU count/load, memory totals/available memory, swap free, root filesystem free space, and sample time; battery, process command lines, owner paths, and task results are excluded. SSH transport or protocol errors mean the Host could not verify the Worker. A failed A2A request must not be reported as an empty task list.
 
-Start/Stop belong in the app. Start prepares required SSH/runtime state and waits for the background service to report ready. Stop blocks new work, cancels Relay-owned jobs, stops the Relay service, and removes only Relay-managed authorization keys. It must leave unrelated SSH configuration, keys, Remote Login, and user data alone.
+Start/Stop belong in the app. Start prepares required SSH/runtime state and waits for the background service to report ready. In the current status-only cutover, Stop marks the Worker as stopping and stops the service; no task jobs exist to cancel. It intentionally leaves approved Relay credentials in the root-managed registry, so an approved Host can continue reading aggregate `worker.status` until the credential is explicitly revoked from the Worker credential screen. Stop may clean up legacy owner-account Relay key lines, but it does not revoke the dedicated status credential. Unrelated SSH configuration, keys, Remote Login, and user data remain unchanged.
+
+The Host MCP bridge is available only while the Compute Relay app is running in Host mode. Stopping the Host app prevents MCP status requests; stopping the Worker service does not revoke approved credentials, so an already-running Host can still read aggregate status until explicit credential revocation.
 
 ### Screen lock, logout, and suspend
 
@@ -37,18 +41,14 @@ Start/Stop belong in the app. Start prepares required SSH/runtime state and wait
 ## Pairing, security, and tunnels
 
 - Discovering an address never grants trust. Pairing requires review of the SSH host fingerprint and explicit approval.
-- The Linux Worker-local credential screen provisions dedicated Relay credentials through the authenticated local app API and the fixed `pkexec` helper. It stores only the server-issued IDs, fingerprint, and `worker.status` grant. This approval is a prerequisite for a future Host transport cutover; the existing Host connection/pairing/task routes remain unrestricted and continue using the legacy owner SSH path until that cutover is implemented and verified.
+- The Linux Worker-local credential screen provisions dedicated Relay credentials through the authenticated local app API and the fixed `pkexec` helper. It stores only the server-issued IDs, fingerprint, and `worker.status` grant. The Host status-only cutover consumes the approved Relay identity and does not use owner-account SSH keys or passwords.
 - Use existing system OpenSSH. Preserve the machine's existing keys and SSH configuration; write/remove only Relay's managed key material.
-- The normal `remote_a2a_*` workflow runs through SSH stdio. The optional A2A HTTP server binds to `127.0.0.1:8767`; `http://<worker>:8767/a2a` is not a LAN service.
+- All `remote_a2a_*` task operations are unavailable during the status-only cutover. The packaged Worker service starts no A2A HTTP listener or task queue; port 8767 has no Relay endpoint.
 - No A2A tunnel is required for current MCP work. If an external HTTP client becomes a first-release requirement, add an app-managed localhost tunnel with a restricted key and lifecycle/status checks. Do not expose the token-authenticated endpoint directly to the LAN.
 
 ## Source, build, and machine sync
 
-1. Before Linux project work, check worker availability and capture checkout path, branch, full commit ID, and dirty state on both machines.
-2. A clean checkout can still be stale. `remote_project_setup` clones or verifies an existing checkout; it does not fetch or sync it.
-3. Carry changes through an explicit commit. When sync is authorized, push from the intended source and update Linux with a fast-forward to the intended commit. Stop on dirty or divergent state; never reset or assume uncommitted files were copied.
-4. Run Linux builds and tests on the Linux Worker when available. Build macOS artifacts on macOS. Record source commit, package version, artifact path, and checksum.
-5. For delegated work, use a fresh worktree at the intended committed base. Treat a worker-model result as a proposed diff until reviewed and verified; record the selected executor and outcome.
+Compute Relay currently does not set up projects, run tasks, or synchronize Git branches on the Worker. Use local tooling for source changes and explicit, separately authorized repository workflows until the scoped Worker brokers are integrated. Status-only pairing grants no project or task capability.
 
 In this work, a stale `codex/worker-connection` branch was not merged wholesale because it removed the current desktop IPC/sandbox controls and Linux helper, and reintroduced terminal-only setup. Review branch diffs against current security and product requirements before merging, even when branch names sound relevant.
 
@@ -62,6 +62,8 @@ In this work, a stale `codex/worker-connection` branch was not merged wholesale 
 - A generic local `fetch failed` from Worker Start is not evidence of an SSH/network failure. Reproduce the local lifecycle call and inspect its exception before classifying the problem.
 
 ## Observed evidence from this work
+
+The records below describe earlier builds and test runs. They are historical evidence and do not mean the current status-only cutover still exposes those routes.
 
 - Mac and Linux source checkouts were clean on `main` at `883a9a54b38213cdb9261de314e9b113e2f13c4a` when this review began. The Linux checkout has no additional source commits.
 - Linux DEB `compute-relay-desktop_0.2.0_amd64.deb` was built from that source commit. Its SHA-256 is `c4985999c9bc49b6d4554c7355fc1e3194dd97df41247613f9ee7076c03e9c6f`; APT metadata checks passed.
@@ -113,7 +115,7 @@ In this work, a stale `codex/worker-connection` branch was not merged wholesale 
 - [ ] Fresh install and upgrade on macOS and Linux; installed version and launched path are visible.
 - [ ] Start/Stop Host and Worker on each OS; macOS Host Start visibly succeeded on `0.2.5` (older `0.2.1` Start/Stop also passed), while current-build Host Stop, macOS Worker Start, and Linux Worker Stop remain unverified. Linux Worker Start and active service are verified on `0.2.5`. Check service health after app close, desktop lock/logout while awake, reopen, and reboot; test suspend only under an explicit keep-awake policy.
 - [ ] Existing SSH access over LAN is verified with matching displayed fingerprint and no key changes. Managed-key pairing, VPN, retry, rollback, and preservation of unrelated SSH keys/settings remain to be tested.
-- [ ] Confirm Worker service restart after an app update and safely stop active Relay jobs.
+- [ ] Confirm Worker service restart after an app update and verify Stop leaves approved status credentials active until explicit revoke.
 - [ ] Verify repair/uninstall preserves user data and removes only Relay-owned service/key material.
 - [ ] Complete keyboard, screen-reader, contrast, and reduced-motion acceptance.
 - [ ] Keep both source checkouts on the intended commit and build Linux artifacts on the Linux Worker when available.
@@ -123,5 +125,5 @@ In this work, a stale `codex/worker-connection` branch was not merged wholesale 
 - App lifecycle and pairing: `app/lifecycle.py`, `app/pairing.py`, `app/relay_app.py`
 - Linux service helper: `packaging/linux/worker_helper.py`
 - Host MCP and SSH bridge: `compute_handoff.py`
-- Linux worker and optional loopback A2A service: `compute_relay_worker.py`
+- Legacy Linux task worker module: `compute_relay_worker.py`; task and A2A execution are disconnected during the status-only cutover.
 - Remote operations and delegation rules: `skills/compute-handoff/SKILL.md`

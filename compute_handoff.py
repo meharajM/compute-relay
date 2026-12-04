@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""Small Mac controller for explicitly configured Linux compute workers."""
+"""Host controller for a paired Linux Worker status transport."""
 
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import math
 import os
 import re
 import shlex
+import selectors
+import signal
 import subprocess
 import sys
 import threading
 import time
 import uuid
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,28 +26,63 @@ from urllib.parse import urlsplit
 
 
 CONFIG_PATH = Path.home() / ".config" / "compute-handoff" / "config.json"
-REMOTE_WORKER = Path(__file__).resolve().with_name("compute_relay_worker.py").read_text(encoding="utf-8")
-DESKTOP_ACCESSIBILITY = (Path(__file__).resolve().parent / "desktop" / "accessibility.py").read_text(encoding="utf-8")
+WORKER_STATUS_TIMEOUT_SECONDS = 20
+WORKER_STATUS_FRAME_BYTES = 16 * 1024
+
+
+def _validated_worker_status(value: Any) -> dict[str, Any]:
+    fields = {
+        "platform", "cpu_count", "load", "memory_total_mib", "memory_available_mib",
+        "swap_free_mib", "disk_free_gib", "battery", "sampled_at",
+    }
+    if not isinstance(value, dict) or set(value) != fields:
+        raise ValueError("Worker status fields are invalid.")
+    platform_name = value["platform"]
+    if not isinstance(platform_name, str) or not 1 <= len(platform_name) <= 32 or not re.fullmatch(r"[A-Za-z0-9 ._-]+", platform_name):
+        raise ValueError("Worker status platform is invalid.")
+    cpu_count = value["cpu_count"]
+    if type(cpu_count) is not int or not 1 <= cpu_count <= 4096:
+        raise ValueError("Worker status CPU count is invalid.")
+    load = value["load"]
+    if load is not None:
+        if not isinstance(load, list) or len(load) != 3:
+            raise ValueError("Worker status load values are invalid.")
+        for item in load:
+            if type(item) is int:
+                valid = 0 <= item <= 1_000_000
+            elif type(item) is float:
+                valid = math.isfinite(item) and 0 <= item <= 1_000_000
+            else:
+                valid = False
+            if not valid:
+                raise ValueError("Worker status load values are invalid.")
+    for name in ("memory_total_mib", "memory_available_mib", "swap_free_mib"):
+        if type(value[name]) is not int or not 0 <= value[name] <= 2**50:
+            raise ValueError(f"Worker status {name} is invalid.")
+    if value["memory_available_mib"] > value["memory_total_mib"]:
+        raise ValueError("Worker status available memory exceeds total memory.")
+    disk = value["disk_free_gib"]
+    if disk is not None:
+        if type(disk) is int:
+            valid_disk = 0 <= disk <= 1_000_000_000
+        elif type(disk) is float:
+            valid_disk = math.isfinite(disk) and 0 <= disk <= 1_000_000_000
+        else:
+            valid_disk = False
+        if not valid_disk:
+            raise ValueError("Worker status disk space is invalid.")
+    if value["battery"] is not None:
+        raise ValueError("Worker status contains unsupported details.")
+    sampled_at = value["sampled_at"]
+    if not isinstance(sampled_at, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", sampled_at):
+        raise ValueError("Worker status timestamp is invalid.")
+    return value
 
 
 def default_config() -> dict[str, Any]:
     return {
         "ssh_host": "dell",
         "ssh_port": 22,
-        "remote_workdir": "~/compute-handoff-work",
-        "limits": {
-            "min_available_mib": 1536,
-            "min_free_gib": 2.0,
-            "max_load_per_cpu": 1.0,
-            "min_battery_percent": 30,
-        },
-        "recipes": {
-            "example": {
-                "description": "Replace this with a safe, repeatable task in argv form.",
-                "argv": ["python3", "--version"],
-                "timeout_seconds": 3600,
-            }
-        },
     }
 
 
@@ -56,71 +95,24 @@ def load_config(path: Path) -> dict[str, Any]:
         raise SystemExit(f"Cannot read config {path}: {exc}")
     if not isinstance(data, dict):
         raise SystemExit("Config root must be a JSON object.")
-    host = data.get("ssh_host")
-    workdir = data.get("remote_workdir")
-    if not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9_.@-]+", host) or host.startswith("-"):
-        raise SystemExit("ssh_host must be a simple OpenSSH config alias or user@host")
+    try:
+        from app.pairing import _host_name
+
+        host = _host_name(data.get("ssh_host"))
+    except (ImportError, ValueError) as error:
+        raise SystemExit("ssh_host must be a hostname or IP address without a user name") from error
+    data["ssh_host"] = host
     ssh_port = data.get("ssh_port", 22)
     if isinstance(ssh_port, bool) or not isinstance(ssh_port, int) or not 1 <= ssh_port <= 65535:
         raise SystemExit("ssh_port must be an integer from 1 to 65535")
     data["ssh_port"] = ssh_port
-    if not isinstance(workdir, str) or not re.fullmatch(r"(?:/[A-Za-z0-9_./-]+|~/[A-Za-z0-9_./-]+)", workdir) or ".." in Path(workdir.replace("~", "/home/placeholder", 1)).parts:
-        raise SystemExit("remote_workdir must be an absolute Linux path (no spaces or '..')")
     identity_file = data.get("identity_file")
     if identity_file is not None and (not isinstance(identity_file, str) or "\x00" in identity_file):
         raise SystemExit("identity_file must be a local SSH private-key path")
     known_hosts_file = data.get("known_hosts_file")
     if known_hosts_file is not None and (not isinstance(known_hosts_file, str) or "\x00" in known_hosts_file):
         raise SystemExit("known_hosts_file must be a local OpenSSH known-hosts path")
-    limits = data.get("limits", {})
-    if not isinstance(limits, dict):
-        raise SystemExit("limits must be an object")
-    if any(isinstance(limits.get(key), bool) for key in ("min_available_mib", "min_free_gib", "max_load_per_cpu", "min_battery_percent")):
-        raise SystemExit("Resource limits must be numeric values, not booleans.")
-    try:
-        normalized_limits = {
-            "min_available_mib": int(limits.get("min_available_mib", 1536)),
-            "min_free_gib": float(limits.get("min_free_gib", 2.0)),
-            "max_load_per_cpu": float(limits.get("max_load_per_cpu", 1.0)),
-            "min_battery_percent": int(limits.get("min_battery_percent", 30)),
-        }
-    except (TypeError, ValueError, OverflowError):
-        raise SystemExit("Resource limits must be numeric values.")
-    if not math.isfinite(normalized_limits["min_free_gib"]) or not math.isfinite(normalized_limits["max_load_per_cpu"]):
-        raise SystemExit("min_free_gib and max_load_per_cpu must be finite numbers.")
-    if (
-        normalized_limits["min_available_mib"] < 0
-        or normalized_limits["min_free_gib"] < 0
-        or normalized_limits["max_load_per_cpu"] < 0
-        or not 0 <= normalized_limits["min_battery_percent"] <= 100
-    ):
-        raise SystemExit("Resource limits must be non-negative; min_battery_percent must be 0–100.")
-    data["limits"] = normalized_limits
-    recipes = data.get("recipes", {})
-    if not isinstance(recipes, dict):
-        raise SystemExit("recipes must be an object")
-    data["recipes"] = recipes
     return data
-
-
-def ssh_port_options(config: dict[str, Any]) -> list[str]:
-    port = config.get("ssh_port", 22)
-    return ["-p", str(port)] if port != 22 else []
-
-
-def ssh_identity_options(config: dict[str, Any]) -> list[str]:
-    options: list[str] = []
-    known_hosts = config.get("known_hosts_file")
-    if known_hosts:
-        options.extend([
-            "-F", "/dev/null", "-o", "StrictHostKeyChecking=yes",
-            "-o", f"UserKnownHostsFile={os.path.expanduser(known_hosts)}",
-            "-o", "GlobalKnownHostsFile=/dev/null",
-        ])
-    identity_file = config.get("identity_file")
-    if identity_file:
-        options.extend(["-i", os.path.expanduser(identity_file), "-o", "IdentitiesOnly=yes"])
-    return options
 
 
 def request_worker(
@@ -129,170 +121,203 @@ def request_worker(
     progress_callback: Any | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    request = {"workspace": config["remote_workdir"], **payload}
-    login_command = (
-        'if [ -x "$HOME/.local/share/compute-relay/runtime/bin/python3" ]; then '
-        '_cr_python="$HOME/.local/share/compute-relay/runtime/bin/python3"; '
-        'elif command -v python3 >/dev/null 2>&1; then _cr_python=$(command -v python3); '
-        'else echo "Compute Relay Python runtime is unavailable; start Worker from the installed app." >&2; exit 127; fi; '
-        'exec "$_cr_python" -c ' + shlex.quote(REMOTE_WORKER)
-    )
-    remote_cmd = "bash -lc " + shlex.quote(login_command)
-    ssh_cmd = [
-        "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=7",
-        "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
-    ]
-    ssh_cmd.extend(ssh_port_options(config))
-    ssh_cmd.extend(ssh_identity_options(config))
-    ssh_cmd.extend([config["ssh_host"], remote_cmd])
-    if payload.get("op") in ("run", "exec", "local_agent", "local_research"):
-        timeout = int(payload.get("timeout_seconds", 3600)) + 120
-    elif payload.get("op") == "a2a_run":
-        timeout = int(payload.get("timeout_seconds", 7200)) + 120
-    elif payload.get("op") == "project_setup":
-        timeout = 360
-    elif payload.get("op") == "worktree_create":
-        timeout = 180
-    else:
-        timeout = 60
+    if not isinstance(payload, dict) or payload != {"op": "status"}:
+        return {"ok": False, "code": "capability_unavailable",
+                "error": "Only worker.status is available; task capabilities are not ready."}
+    if cancel_event and cancel_event.is_set():
+        return {"ok": False, "code": "cancelled", "error": "Worker status request was cancelled."}
+    try:
+        from app.pairing import HOST_IDENTITY_NAME, SSH_CLIENT, _fingerprint, _host_name, _ssh_options, ssh_directory
+
+        if (config.get("managed_pairing") is not True or
+                type(config.get("pairing_protocol")) is not int or config.get("pairing_protocol") != 1):
+            raise ValueError("No Relay-managed Worker pairing is active.")
+        host = _host_name(config.get("ssh_host"))
+        port = config.get("ssh_port", 22)
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise ValueError("Saved Relay Worker SSH port is invalid.")
+        directory = ssh_directory()
+        identity = Path(str(config.get("identity_file", ""))).expanduser()
+        known_hosts = Path(str(config.get("known_hosts_file", ""))).expanduser()
+        if identity != directory / HOST_IDENTITY_NAME or known_hosts.parent != directory or not known_hosts.name.startswith("known-host-"):
+            raise ValueError("Saved pairing does not use Relay-managed SSH files.")
+        for path in (identity, known_hosts):
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077):
+                raise ValueError("Relay SSH identity or pinned host-key file has unsafe ownership or permissions.")
+        host_field = host if port == 22 else f"[{host}]:{port}"
+        lines = known_hosts.read_text(encoding="utf-8").splitlines()
+        if len(lines) != 1:
+            raise ValueError("Relay known_hosts file must contain exactly one pinned Worker key.")
+        fields = lines[0].split()
+        if len(fields) != 3 or fields[0] != host_field or fields[1] != "ssh-ed25519":
+            raise ValueError("Relay known_hosts file does not pin this Worker address.")
+        expected_fingerprint = config.get("worker_host_fingerprint")
+        if (not isinstance(expected_fingerprint, str) or
+                not hmac.compare_digest(_fingerprint(" ".join(fields[1:])), expected_fingerprint)):
+            raise ValueError("Relay known_hosts key does not match the saved Worker fingerprint.")
+        if identity.stat().st_mode & 0o077:
+            raise ValueError("Relay Host private key permissions are unsafe.")
+        ssh_cmd = [SSH_CLIENT, *_ssh_options(port, known_hosts, identity), f"compute-relay@{host}"]
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return {"ok": False, "code": "unpaired", "error": str(error)}
+
+    request_id = str(uuid.uuid4())
+    frame = json.dumps({
+        "protocol_version": 1, "request_id": request_id,
+        "operation": "worker.status", "payload": {},
+    }, separators=(",", ":")).encode("utf-8") + b"\n"
+    if len(frame) > WORKER_STATUS_FRAME_BYTES:
+        return {"ok": False, "code": "request_too_large", "error": "Worker status frame exceeds its size limit."}
+    try:
+        selector = selectors.DefaultSelector()
+    except (OSError, RuntimeError) as error:
+        return {"ok": False, "code": "transport_error", "error": f"Could not set up SSH status transport: {error}"}
     try:
         process = subprocess.Popen(
-            ssh_cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
+            ssh_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True,
         )
     except FileNotFoundError:
-        raise SystemExit("OpenSSH client not found. Install or enable ssh on this Mac.")
+        selector.close()
+        return {"ok": False, "code": "transport_error", "error": "OpenSSH client not found."}
+    except OSError as error:
+        selector.close()
+        return {"ok": False, "code": "transport_error", "error": f"Could not start OpenSSH: {error}"}
 
-    worker_responses: list[dict[str, Any]] = []
-    stdout_noise = [""]
-    stderr_noise = [""]
+    stdout = bytearray()
+    stderr = bytearray()
+    oversized = False
+    timed_out = False
 
-    def remember_tail(target: list[str], value: str) -> None:
-        target[0] = (target[0] + value)[-65536:]
-
-    def read_stdout() -> None:
-        for line in process.stdout:
-            try:
-                value = json.loads(line)
-            except json.JSONDecodeError:
-                remember_tail(stdout_noise, line)
-                continue
-            if isinstance(value, dict):
-                worker_responses.append(value)
-            else:
-                remember_tail(stdout_noise, line)
-
-    def read_stderr() -> None:
-        for line in process.stderr:
-            stripped = line.rstrip("\r\n")
-            if stripped == "__COMPUTE_RELAY_HEARTBEAT__":
-                if progress_callback:
-                    try:
-                        progress_callback({"type": "status", "message": "Remote command is running on Linux"})
-                    except Exception:
-                        pass
-                continue
-            if stripped.startswith("__COMPUTE_RELAY_EVENT__"):
-                try:
-                    event = json.loads(stripped[len("__COMPUTE_RELAY_EVENT__"):])
-                except json.JSONDecodeError:
-                    continue
-                if progress_callback and isinstance(event, dict) and event.get("type") == "output":
-                    try:
-                        progress_callback(event)
-                    except Exception:
-                        pass
-                continue
-            remember_tail(stderr_noise, line)
-
-    stdout_thread = threading.Thread(target=read_stdout, daemon=True)
-    stderr_thread = threading.Thread(target=read_stderr, daemon=True)
-    stdout_thread.start()
-    stderr_thread.start()
-    try:
-        process.stdin.write(json.dumps(request) + "\n")
-        process.stdin.close()
-        deadline = time.monotonic() + timeout
-        while True:
-            if cancel_event and cancel_event.is_set():
+    def stop_ssh() -> None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            if process.poll() is None:
                 process.kill()
+
+    try:
+        for stream, buffer in ((process.stdout, stdout), (process.stderr, stderr)):
+            os.set_blocking(stream.fileno(), False)
+            selector.register(stream, selectors.EVENT_READ, ("read", buffer))
+        os.set_blocking(process.stdin.fileno(), False)
+        selector.register(process.stdin, selectors.EVENT_WRITE, ("write", frame))
+        written = 0
+        deadline = time.monotonic() + WORKER_STATUS_TIMEOUT_SECONDS
+        while selector.get_map():
+            if cancel_event and cancel_event.is_set():
+                stop_ssh()
                 process.wait()
-                raise SystemExit("MCP request was cancelled; the Linux worker will stop its process group after SSH closes.")
+                return {"ok": False, "code": "cancelled", "error": "Worker status request was cancelled."}
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                process.kill()
-                process.wait()
-                raise SystemExit("SSH request timed out; the Linux worker will stop its process group after it detects the disconnected session.")
-            try:
-                return_code = process.wait(timeout=min(0.25, remaining))
+                timed_out = True
+                stop_ssh()
                 break
-            except subprocess.TimeoutExpired:
-                continue
-    except (BrokenPipeError, OSError) as error:
-        process.kill()
+            for key, _ in selector.select(min(remaining, 0.25)):
+                operation, value = key.data
+                if operation == "write":
+                    try:
+                        written += os.write(key.fileobj.fileno(), value[written:written + 4096])
+                    except BlockingIOError:
+                        continue
+                    except BrokenPipeError:
+                        written = len(value)
+                    if written == len(value):
+                        selector.unregister(key.fileobj)
+                        key.fileobj.close()
+                    continue
+                try:
+                    chunk = os.read(key.fileobj.fileno(), 4096)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    key.fileobj.close()
+                    continue
+                if len(value) + len(chunk) > 16 * 1024:
+                    oversized = True
+                    stop_ssh()
+                elif not oversized:
+                    value.extend(chunk)
+        try:
+            return_code = process.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            stop_ssh()
+            process.wait()
+            timed_out = True
+            return_code = process.returncode
+    except (OSError, UnicodeError) as error:
+        stop_ssh()
         process.wait()
-        raise SystemExit(f"SSH request could not send or receive worker data: {error}")
+        return {"ok": False, "code": "transport_error", "error": f"SSH status transport failed: {error}"}
     except KeyboardInterrupt:
-        process.kill()
+        stop_ssh()
         process.wait()
         raise
     finally:
-        if process.stdin and not process.stdin.closed:
-            process.stdin.close()
-        stdout_thread.join(timeout=2)
-        stderr_thread.join(timeout=2)
-        if process.stdout:
-            process.stdout.close()
-        if process.stderr:
-            process.stderr.close()
+        selector.close()
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream and not stream.closed:
+                stream.close()
+    if timed_out:
+        return {"ok": False, "code": "timeout", "error": "SSH Worker status request timed out."}
+    if oversized:
+        return {"ok": False, "code": "response_too_large", "error": "Worker protocol response exceeded 16 KiB."}
     if return_code:
-        detail = stderr_noise[0].strip() or stdout_noise[0].strip() or f"ssh exited {return_code}"
-        raise SystemExit(f"Remote request failed: {detail}")
-    if worker_responses:
-        return worker_responses[-1]
-    detail = stderr_noise[0].strip() or stdout_noise[0].strip()
-    message = "Worker returned invalid data. Check remote Python 3 and SSH connectivity."
-    if detail:
-        message += " " + detail[-2000:]
-    raise SystemExit(message)
+        detail = stderr.decode("utf-8", errors="replace")[-1000:].strip() or f"ssh exited {return_code}"
+        return {"ok": False, "code": "transport_error", "error": f"Relay Worker transport failed: {detail}"}
+
+    def unique_object(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError("duplicate response field")
+            value[key] = item
+        return value
+
+    try:
+        output = bytes(stdout)
+        if (not output.endswith(b"\n") or b"\n" in output[:-1] or b"\r" in output[:-1]):
+            raise ValueError("Worker returned more than one protocol frame.")
+        response = json.loads(output[:-1].decode("utf-8", errors="strict"), object_pairs_hook=unique_object)
+        if (not isinstance(response, dict) or type(response.get("protocol_version")) is not int or
+                response.get("protocol_version") != 1 or
+                response.get("request_id") != request_id or type(response.get("ok")) is not bool):
+            raise ValueError("Worker protocol response did not match the request.")
+        if response["ok"] is False:
+            error = response.get("error")
+            if (set(response) != {"protocol_version", "request_id", "ok", "error"} or
+                    not isinstance(error, dict) or set(error) != {"code", "message", "retryable"} or
+                    not isinstance(error.get("code"), str) or not isinstance(error.get("message"), str) or
+                    len(error.get("message", "")) > 200 or type(error.get("retryable")) is not bool):
+                raise ValueError("Worker returned an invalid protocol error.")
+            code = error["code"]
+            if not re.fullmatch(r"[a-z_]{1,64}", code):
+                raise ValueError("Worker returned an invalid protocol error code.")
+            return {
+                "ok": False, "code": code, "error": error["message"], "request_id": request_id,
+            }
+        if set(response) != {"protocol_version", "request_id", "ok", "result"}:
+            raise ValueError("Worker returned an invalid protocol success envelope.")
+        result = response.get("result")
+        if not isinstance(result, dict) or set(result) != {"status"}:
+            raise ValueError("Worker status response is malformed.")
+        status = _validated_worker_status(result["status"])
+        return {"ok": True, "request_id": request_id, "status": status}
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as error:
+        return {"ok": False, "code": "invalid_response", "error": str(error)}
 
 
 MCP_INSTRUCTIONS = (
-    "Use the host application's native subagent for visible delegation: that subagent is a thin dispatcher and "
-    "must send suitable independent tasks to the Worker's local model, then return its result without doing the task itself. "
-    "At the start of a new conversation, call remote_a2a_card to discover the live local model, hardware, and limits. "
-    "Use the Worker model for suitable coding tasks. Before any workspace task, ask the user once in this conversation for permission to pass the current workspace path and project task to Relay; remember the answer for the conversation. "
-    "For research that does not need workspace files, call remote_local_research; its Worker tool only searches public web results and cannot read or write project files. "
-    "For coding, pass the current host checkout path to remote_local_agent so Relay can fetch the completed branch over SSH "
-    "and create a separate host worktree. "
-    "Use the Linux worker as the project machine by default. Unless the user requests another machine, "
-    "run remote_status before substantial work and use remote_project_setup when a Git repository must "
-    "be cloned. For delegated project edits, create a separate remote_worktree_create worktree at the "
-    "intended commit, then use remote_list_directory, remote_read_file, remote_write_file, and remote_exec "
-    "there. Report the Linux path, branch, full base commit, dirty state, changes, tests and remaining work. "
-    "remote_project_setup only clones or verifies; it does not fetch. A clean checkout can still be behind its "
-    "remote: compare full commit IDs before claiming the Mac and Linux "
-    "copies are synchronized. Never assume uncommitted "
-    "Mac changes were copied. Use remote_desktop for accessible Linux GUI controls and the separate "
-    "Linux browser MCP for web interaction when available. The user enters passwords directly; do not "
-    "inspect unrelated apps or signed-in pages. If worker tools are unavailable, report that instead of doing project work "
-    "on the Mac. These instructions guide tool choice but cannot technically disable other Codex tools. "
-    "Commands run as the configured SSH user; remote_exec has that account's permissions. "
-    "Each worker job is serialized, low priority, time-limited, output-bounded, and stopped if its RAM or "
-    "disk reserve is crossed. Project clones use the Linux machine's Git credentials, PATH, and login "
-    "environment; Mac files, uncommitted changes, and environment variables are not copied. Ask before "
-    "destructive or privileged actions unless the user already authorized them. "
-    "A worker identified as Android (Termux) is user-started and may disconnect when Android stops its session; "
-    "use it for compatible command-line tasks only, not Linux desktop or browser control. "
-    "The remote_a2a_* tools use SSH stdio; the optional worker HTTP endpoint is loopback-only and is not a LAN service. "
-    "For A2A task handoff, read remote_a2a_card, list tasks with remote_a2a_tasks, and decide with "
-    "remote_a2a_decide; only remote_a2a_run a task that meets the delegation policy in the skill."
+    "This draft exposes only aggregate Worker status over the paired Relay-only SSH protocol. "
+    "Only worker.status is enabled; task, file, model, desktop, browser, Git, and A2A capabilities are unavailable "
+    "until their scoped Worker brokers are integrated. Unsupported calls return capability_unavailable locally "
+    "and do not run remote commands. Pair using the Host Relay public key and the Worker-local approval screen. "
+    "Keep the Compute Relay app running in Host mode to use MCP worker.status."
 )
 
 
@@ -339,7 +364,7 @@ def format_local_research(result: dict[str, Any]) -> str:
 MCP_TOOLS = [
     {
         "name": "remote_status",
-        "description": "Check the active Linux Worker's SSH-backed status and inspect RAM, CPU load, disk space, battery, and largest processes. A successful response confirms the Worker was running for this request.",
+        "description": "Read aggregate Worker platform, CPU/load, memory, root filesystem free space, and sample time over the paired Relay-only status transport. Battery and process details are not exposed; all task capabilities are unavailable.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     },
@@ -541,6 +566,13 @@ MCP_TOOLS = [
     },
 ]
 
+for _tool in MCP_TOOLS:
+    if _tool["name"] != "remote_status":
+        _tool["description"] = (
+            "Unavailable during the status-only protocol cutover. Calling returns capability_unavailable locally; "
+            "no remote operation runs."
+        )
+
 
 def is_a2a_agent_card(response: Any) -> bool:
     return (
@@ -560,265 +592,28 @@ def mcp_tool_call(
     progress_callback: Any | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    payload: dict[str, Any]
-    if name == "remote_status":
-        payload = {"op": "status"}
-    elif name == "remote_list_directory":
-        payload = {"op": "list_directory", "path": arguments.get("path", ".")}
-    elif name == "remote_read_file":
-        payload = {"op": "read_file", "path": arguments.get("path")}
-    elif name == "remote_write_file":
-        payload = {"op": "write_file", "path": arguments.get("path"), "content": arguments.get("content")}
-    elif name == "remote_project_setup":
-        payload = {
-            "op": "project_setup",
-            "repo_url": arguments.get("repo_url"),
-            "branch": arguments.get("branch"),
-            "path": arguments.get("path"),
-            "limits": config["limits"],
-            "job_token": job_token,
+    if name != "remote_status":
+        return {
+            "content": [{"type": "text", "text":
+                "capability_unavailable: Only worker.status is enabled; task capabilities are not ready."}],
+            "isError": True,
         }
-    elif name == "remote_worktree_create":
-        payload = {
-            "op": "worktree_create",
-            "project_path": arguments.get("project_path"),
-            "task_name": arguments.get("task_name"),
-            "base_commit": arguments.get("base_commit"),
-            "limits": config["limits"],
-            "job_token": job_token,
-        }
-    elif name == "remote_local_agent":
-        payload = {
-            "op": "local_agent",
-            "project_path": arguments.get("project_path"),
-            "task_name": arguments.get("task_name"),
-            "prompt": arguments.get("prompt"),
-            "model": arguments.get("model"),
-            "max_steps": arguments.get("max_steps", 12),
-            "timeout_seconds": arguments.get("timeout_seconds", 1800),
-            "include_diff": not bool(arguments.get("local_project_path")),
-            "limits": config["limits"],
-            "job_token": job_token,
-        }
-    elif name == "remote_local_research":
-        payload = {
-            "op": "local_research",
-            "prompt": arguments.get("prompt"),
-            "model": arguments.get("model"),
-            "max_steps": arguments.get("max_steps", 8),
-            "timeout_seconds": arguments.get("timeout_seconds", 900),
-            "limits": config["limits"],
-            "job_token": job_token,
-        }
-    elif name == "remote_desktop":
-        payload = {
-            "op": "exec",
-            "command": "/usr/bin/python3 -c " + shlex.quote(DESKTOP_ACCESSIBILITY),
-            "cwd": config["remote_workdir"],
-            "stdin": json.dumps(arguments, ensure_ascii=False),
-            "timeout_seconds": 30,
-            "limits": config["limits"],
-            "job_token": job_token,
-        }
-    elif name == "remote_exec":
-        timeout = arguments.get("timeout_seconds", 3600)
-        if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 86400:
-            raise ValueError("timeout_seconds must be an integer from 1 to 86400")
-        payload = {
-            "op": "exec",
-            "command": arguments.get("command"),
-            "cwd": arguments.get("cwd", config["remote_workdir"]),
-            "stdin": arguments.get("stdin"),
-            "timeout_seconds": timeout,
-            "limits": config["limits"],
-            "job_token": job_token,
-        }
-    elif name == "remote_a2a_card":
-        payload = {"op": "a2a_card"}
-    elif name == "remote_a2a_tasks":
-        payload = {
-            "op": "a2a_list",
-            "state": arguments.get("state"),
-            "assigned_to": arguments.get("assigned_to"),
-            "limit": arguments.get("limit"),
-        }
-    elif name == "remote_a2a_task":
-        payload = {"op": "a2a_get", "task_id": arguments.get("task_id")}
-    elif name == "remote_a2a_decide":
-        payload = {
-            "op": "a2a_decide",
-            "task_id": arguments.get("task_id"),
-            "executor": arguments.get("executor"),
-            "model": arguments.get("model"),
-            "reason": arguments.get("reason"),
-        }
-    elif name == "remote_a2a_run":
-        payload = {"op": "a2a_run", "task_id": arguments.get("task_id")}
-        if job_token is not None:
-            payload["job_token"] = job_token
+    response = request_worker(config, {"op": "status"}, cancel_event=cancel_event)
+    if response.get("ok") is True:
+        status = dict(response["status"])
+        status["hostname"] = config.get("ssh_host", "Worker")
+        text = format_status(status)
     else:
-        raise ValueError("unknown remote tool: " + name)
-    try:
-        result = request_worker(config, payload, progress_callback=progress_callback, cancel_event=cancel_event)
-    except SystemExit as error:
-        detail = str(error).strip() or "Remote request failed."
-        if name in ("remote_a2a_card", "remote_a2a_tasks"):
-            detail += "\nA2A task data was not read; this error is not evidence that the task list is empty. Check Worker service and SSH reachability."
-        return {"content": [{"type": "text", "text": detail}], "isError": True}
-    if name == "remote_a2a_card" and is_a2a_agent_card(result):
-        return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}]}
-    if not result.get("ok"):
-        detail = result.get("error")
-        if not isinstance(detail, str) or not detail.strip():
-            detail = "Remote operation failed without a diagnostic. Check that the Worker is running and SSH is reachable."
-        if name in ("remote_a2a_card", "remote_a2a_tasks"):
-            detail += "\nA2A task data was not read; this error is not evidence that the task list is empty."
-        if name == "remote_local_agent" and (result.get("worktree") or result.get("steps")):
-            detail += "\n" + format_local_agent(result)
-        if name == "remote_a2a_run":
-            if isinstance(result.get("task"), dict):
-                a2a_record_outcome(result["task"])
-                detail += "\n" + format_task(result["task"])
-            if isinstance(result.get("result"), dict):
-                detail += "\n" + format_local_agent(result["result"])
-        snapshot = result.get("status") or result.get("status_before")
-        if snapshot:
-            detail += "\n" + format_status(snapshot)
-        return {"content": [{"type": "text", "text": detail}], "isError": True}
-    if name == "remote_local_agent" and arguments.get("local_project_path"):
-        try:
-            result["local_handoff"] = fetch_local_agent_branch(
-                config, arguments["local_project_path"], result.get("handoff"),
-            )
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-            result["local_handoff"] = {
-                **(result.get("handoff") or {}), "fetch_error": str(error),
-            }
-        result["local_project_path"] = arguments["local_project_path"]
-    if name == "remote_a2a_decide" and isinstance(result.get("task"), dict):
-        a2a_record_decision(result["task"], str(arguments.get("executor") or ""), arguments.get("model"), arguments.get("reason"))
-    if name in ("remote_a2a_run", "remote_a2a_task") and isinstance(result.get("task"), dict):
-        a2a_record_outcome(result["task"])
-    if name == "remote_desktop":
-        if result.get("timed_out") or result.get("cancelled") or result.get("resource_stopped") or result.get("connection_lost"):
-            return {"content": [{"type": "text", "text": result.get("error", "Linux desktop operation was stopped.")}], "isError": True}
-        if result.get("output_truncated"):
-            return {"content": [{"type": "text", "text": "Linux desktop output exceeded its limit."}], "isError": True}
-        try:
-            desktop_result = json.loads(result.get("stdout", ""))
-        except (TypeError, json.JSONDecodeError):
-            return {"content": [{"type": "text", "text": "Linux desktop control returned invalid output: " + result.get("stderr", "")[-1000:]}], "isError": True}
-        if not isinstance(desktop_result, dict) or not desktop_result.get("ok") or result.get("exit_code") != 0:
-            detail = desktop_result.get("error", "Linux desktop operation failed.") if isinstance(desktop_result, dict) else "Invalid Linux desktop result."
-            return {"content": [{"type": "text", "text": detail}], "isError": True}
-        screenshot = desktop_result.get("screenshot")
-        if screenshot:
-            if not isinstance(screenshot, dict) or screenshot.get("mime_type") != "image/jpeg" or not isinstance(screenshot.get("data"), str) or len(screenshot["data"]) > 900000:
-                return {"content": [{"type": "text", "text": "Invalid Linux screenshot."}], "isError": True}
-            return {"content": [
-                {"type": "text", "text": f"Linux desktop screenshot: {screenshot.get('width')} x {screenshot.get('height')}"},
-                {"type": "image", "mimeType": "image/jpeg", "data": screenshot["data"]},
-            ]}
-        return {"content": [{"type": "text", "text": json.dumps(desktop_result, ensure_ascii=False, indent=2)}]}
-    if name == "remote_status":
-        text = format_status(result["status"])
-    elif name == "remote_local_agent":
-        text = format_local_agent(result)
-    elif name == "remote_local_research":
-        text = format_local_research(result)
-    elif name == "remote_read_file":
-        text = result["content"]
-    elif name == "remote_a2a_card":
-        text = json.dumps(result, ensure_ascii=False, indent=2)
-    elif name == "remote_a2a_tasks":
-        text = format_task_table(result.get("tasks") or [])
-    elif name in ("remote_a2a_task", "remote_a2a_decide", "remote_a2a_run"):
-        text = format_task(result["task"]) if isinstance(result.get("task"), dict) else json.dumps(result, ensure_ascii=False, indent=2)
-    elif name in ("remote_exec", "remote_project_setup"):
-        text = json.dumps(result, ensure_ascii=False, indent=2)
-    else:
-        text = json.dumps(result, ensure_ascii=False, indent=2)
-    return {"content": [{"type": "text", "text": text}]}
+        text = str(response.get("error") or "Worker status failed.")
+    return {"content": [{"type": "text", "text": text}], "isError": response.get("ok") is not True}
+
 
 
 def fetch_local_agent_branch(config: dict[str, Any], local_project_path: str,
                              handoff: dict[str, Any] | None) -> dict[str, Any]:
-    if not isinstance(handoff, dict):
-        raise ValueError("Worker did not produce a completed branch commit.")
-    branch, commit = handoff.get("branch"), handoff.get("commit")
-    remote_project = handoff.get("project_path")
-    base_commit = handoff.get("base_commit")
-    if (not isinstance(branch, str) or not re.fullmatch(r"compute-relay/[A-Za-z0-9._-]{1,80}", branch)
-            or not isinstance(commit, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit)
-            or not isinstance(base_commit, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", base_commit)
-            or not isinstance(remote_project, str) or not remote_project.startswith("/")):
-        raise ValueError("Worker returned invalid Git handoff metadata.")
-    provided = Path(local_project_path).expanduser()
-    if provided.is_symlink() or not provided.is_dir():
-        raise ValueError("local_project_path must be an existing, non-symlink Git checkout.")
-    project = provided.resolve()
-    def git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-        result = subprocess.run(["git", "-C", str(project), *args], capture_output=True, text=True, check=False, timeout=600)
-        if check and result.returncode:
-            raise RuntimeError((result.stderr or result.stdout).strip() or "Local Git operation failed.")
-        return result
-    root = Path(git("rev-parse", "--show-toplevel").stdout.strip()).resolve()
-    if root != project:
-        raise ValueError("local_project_path must be the root of its Git checkout.")
-    if git("cat-file", "-e", base_commit + "^{commit}", check=False).returncode:
-        raise ValueError("Worker base commit is not present in the local checkout; no branch was fetched.")
-    reachable = git("merge-base", "--is-ancestor", base_commit, "HEAD", check=False).returncode == 0
-    if not reachable and not git("for-each-ref", "--contains=" + base_commit, "--count=1", "--format=%(refname)").stdout.strip():
-        raise ValueError("Worker base commit is not reachable from a local ref; no branch was fetched.")
-    ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=7",
-           "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
-    ssh.extend(ssh_port_options(config))
-    ssh.extend(ssh_identity_options(config))
-    env = os.environ.copy()
-    env["GIT_SSH_COMMAND"] = shlex.join(ssh)
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    tracking_ref = "refs/remotes/compute-relay/" + branch.split("/", 1)[1]
-    if git("show-ref", "--verify", "--quiet", tracking_ref, check=False).returncode == 0:
-        raise ValueError("Worker branch already exists in the local tracking namespace; left it untouched.")
-    temp_ref = "refs/compute-relay/import/" + uuid.uuid4().hex
-    git("update-ref", temp_ref, base_commit, "0" * len(base_commit))
-    completed = False
-    tracking_created = False
-    try:
-        fetch = subprocess.run(
-            ["git", "-C", str(project), "fetch", "--no-tags", config["ssh_host"] + ":" + remote_project,
-             "refs/heads/" + branch + ":" + temp_ref],
-            capture_output=True, text=True, check=False, timeout=600, env=env,
-        )
-        if fetch.returncode:
-            raise RuntimeError((fetch.stderr or fetch.stdout).strip() or "Could not fetch Worker branch over SSH.")
-        fetched_commit = git("rev-parse", "--verify", temp_ref + "^{commit}").stdout.strip()
-        if fetched_commit != commit:
-            raise RuntimeError("Fetched Worker branch does not match the reported commit.")
-        ancestry = git("merge-base", "--is-ancestor", base_commit, fetched_commit, check=False)
-        if ancestry.returncode:
-            raise RuntimeError("Worker branch does not contain its reported base commit.")
-        name = branch.split("/", 1)[1]
-        local_branch = "relay/" + name
-        managed_root = project.parent / ".compute-relay-worktrees"
-        if managed_root.is_symlink():
-            raise ValueError("Local managed worktree directory is a symlink; left it untouched.")
-        managed_root.mkdir(exist_ok=True)
-        target = managed_root / name
-        if target.exists() or target.is_symlink():
-            raise ValueError("Local worktree target already exists; left it untouched: " + str(target))
-        if git("update-ref", tracking_ref, commit, "0" * len(commit), check=False).returncode:
-            raise ValueError("Worker branch already exists in the local tracking namespace; left it untouched.")
-        tracking_created = True
-        git("worktree", "add", "-b", local_branch, str(target), tracking_ref)
-        completed = True
-        return {"branch": branch, "commit": commit, "worktree": str(target), "local_branch": local_branch}
-    finally:
-        if not completed and tracking_created:
-            git("update-ref", "-d", tracking_ref, commit, check=False)
-        current = git("rev-parse", "--verify", temp_ref + "^{commit}", check=False)
-        if current.returncode == 0 and current.stdout.strip() in (base_commit, commit):
-            git("update-ref", "-d", temp_ref, current.stdout.strip(), check=False)
+    raise RuntimeError(
+        "Worker branch fetch is unavailable until the scoped Git broker is enabled; no SSH or Git command was run."
+    )
 
 
 def host_role_ready(config_path: Path | None) -> bool:
@@ -902,7 +697,11 @@ def mcp_server(config: dict[str, Any], config_path: Path | None = None) -> int:
                 })
 
         try:
-            result = mcp_tool_call(name, arguments, config, job_token=token, progress_callback=report_progress, cancel_event=cancel_event)
+            tool_config = config
+            if name == "remote_status" and config_path is not None:
+                tool_config = load_config(Path(config_path).expanduser())
+            result = mcp_tool_call(name, arguments, tool_config, job_token=token,
+                                   progress_callback=report_progress, cancel_event=cancel_event)
         except SystemExit as error:
             result = {"content": [{"type": "text", "text": str(error)}], "isError": True}
         except Exception as error:
@@ -956,7 +755,7 @@ def mcp_server(config: dict[str, Any], config_path: Path | None = None) -> int:
             if method == "tools/call" and not host_role_ready(config_path):
                 if request_id is not None:
                     send({"jsonrpc": "2.0", "id": request_id, "result": {
-                        "content": [{"type": "text", "text": "Host is stopped. Start Host in the Compute Relay app before sending work."}],
+                        "content": [{"type": "text", "text": "MCP Worker status requires Host mode to be running. Start Host in the Compute Relay app before querying Worker status."}],
                         "isError": True,
                     }})
                 continue
@@ -1037,12 +836,10 @@ def format_status(status: dict[str, Any]) -> str:
         f"Worker: {status.get('hostname', '?')} ({status.get('platform', 'Linux')})",
         f"CPU: {status.get('cpu_count', '?')} cores; load avg 1/5/15m: {load_text}",
         f"RAM available: {status.get('memory_available_mib', '?')} MiB / {status.get('memory_total_mib', '?')} MiB; swap free: {status.get('swap_free_mib', '?')} MiB",
-        f"Disk free near workspace: {status.get('disk_free_gib', '?')} GiB",
+        f"Worker root filesystem free: {status.get('disk_free_gib', '?')} GiB",
         f"Battery: {battery_text}",
-        "Largest processes (observed only; none will be stopped):",
+        "Process details: unavailable in the status-only protocol.",
     ]
-    for p in status.get("top_processes", []):
-        lines.append(f"  PID {p['pid']:>6}  {p['rss_mib']:>7} MiB  CPU {p['cpu_percent']:>5.1f}%  {p['name']}")
     return "\n".join(lines)
 
 
@@ -1306,27 +1103,15 @@ def cmd_init(args: argparse.Namespace) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(default_config(), indent=2) + "\n", encoding="utf-8")
     os.chmod(path, 0o600)
-    print(f"Created {path}. Edit ssh_host, ssh_port, and remote_workdir before connecting.")
+    print(f"Created {path}. Pair a Worker in the Compute Relay app to save managed status connection settings.")
     return 0
 
 
 
 def cmd_browser_mcp(config: dict[str, Any]) -> int:
-    ssh_cmd = [
-        "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=7",
-        "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
-    ]
-    ssh_cmd.extend(ssh_port_options(config))
-    ssh_cmd.extend(ssh_identity_options(config))
-    ssh_cmd.extend([
-        config["ssh_host"],
-        "exec python3 ~/.local/share/compute-relay-browser/relay_browser.py serve",
-    ])
-    try:
-        return subprocess.call(ssh_cmd)
-    except FileNotFoundError:
-        print("OpenSSH client not found.", file=sys.stderr)
-        return 1
+    print("capability_unavailable: Browser access needs a scoped Worker broker; no SSH command was run.",
+          file=sys.stderr)
+    return 1
 
 
 def cmd_status(config: dict[str, Any]) -> int:
@@ -1334,7 +1119,9 @@ def cmd_status(config: dict[str, Any]) -> int:
     if not response.get("ok"):
         print(response.get("error", "Worker status failed"), file=sys.stderr)
         return 1
-    print(format_status(response["status"]))
+    status = dict(response["status"])
+    status["hostname"] = config.get("ssh_host", "Worker")
+    print(format_status(status))
     return 0
 
 
@@ -1683,64 +1470,63 @@ def print_step_output(step: dict[str, Any]) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="compute-handoff", description="Use a Linux worker as a remote workstation over SSH.")
+    parser = argparse.ArgumentParser(prog="compute-handoff", description="Pair with a Linux Worker and read aggregate status through Compute Relay.")
     parser.add_argument("--config", default=str(CONFIG_PATH), help=f"config file (default: {CONFIG_PATH})")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="create an example config without overwriting an existing one")
-    sub.add_parser("status", help="inspect remote resources and largest processes")
-    doctor = sub.add_parser("doctor", help="diagnose Mac setup and the SSH connection")
-    doctor.add_argument("target", nargs="?", help="optional worker SSH alias or user@host")
-    sub.add_parser("mcp", help="serve remote Linux file and command tools to Codex over stdio")
-    sub.add_parser("browser-mcp", help="bridge the Linux Firefox MCP server over SSH")
-    remote_exec = sub.add_parser("exec", help="run an arbitrary resource-gated Bash command on Linux")
-    remote_exec.add_argument("--cwd", help="Linux working directory (default: configured remote workspace)")
-    remote_exec.add_argument("--timeout-seconds", type=int, default=3600, help="command timeout from 1 to 86400 seconds")
-    remote_exec.add_argument("--stdin", action="store_true", help="send up to 1 MiB from local stdin to the remote command")
-    remote_exec.add_argument("remote_command", help="Bash login-shell command to run on Linux")
-    project = sub.add_parser("project", help="clone or verify a Git project in the remote workspace")
-    project.add_argument("repo_url", help="credential-free Git URL reachable from Linux")
-    project.add_argument("--branch", help="optional branch to clone or verify")
-    project.add_argument("--path", help="optional project directory under the remote workspace")
-    sub.add_parser("models", help="list Ollama models installed on the Linux worker")
-    sub.add_parser("gpu", help="print GPU devices and Ollama model placement as JSON")
-    agent = sub.add_parser("local-agent", help="run one coding task with the worker's own Ollama model on a fresh branch")
-    agent.add_argument("project_path", help="root of a Git checkout inside the remote workspace")
-    agent.add_argument("task_name", help="short name for the delegated task")
-    agent.add_argument("--prompt", required=True, help="task text for the local model (maximum 8000 characters)")
-    agent.add_argument("--model", help="installed Ollama model (default: qwen2.5-coder:3b)")
-    agent.add_argument("--max-steps", type=int, default=12, help="maximum model/tool turns (1-40)")
-    agent.add_argument("--timeout-seconds", type=int, default=1800, help="wall-clock budget (1-7200 seconds)")
-    agent.add_argument("--local-project-path", help="matching Git checkout on this host; fetch the Worker branch into a separate local worktree")
-    a2a = sub.add_parser("a2a", help="work with A2A tasks exposed by the Linux worker")
+    sub.add_parser("status", help="read aggregate status from the paired Linux Worker")
+    doctor = sub.add_parser("doctor", help="check local setup and the saved Relay pairing")
+    sub.add_parser("mcp", help="serve status-only Worker tools over stdio")
+    sub.add_parser("browser-mcp", help="unavailable: browser access needs a scoped Worker broker")
+    remote_exec = sub.add_parser("exec", help="unavailable during the status-only cutover")
+    remote_exec.add_argument("--cwd", help="unavailable; no remote working directory is used")
+    remote_exec.add_argument("--timeout-seconds", type=int, default=3600, help="unavailable; no remote command runs")
+    remote_exec.add_argument("--stdin", action="store_true", help="unavailable; no input is sent to the Worker")
+    remote_exec.add_argument("remote_command", help="unavailable; this command is never sent to the Worker")
+    project = sub.add_parser("project", help="unavailable during the status-only cutover")
+    project.add_argument("repo_url", help="unavailable; no Git URL is opened")
+    project.add_argument("--branch", help="unavailable; no project is cloned or checked out")
+    project.add_argument("--path", help="unavailable; no remote project path is used")
+    sub.add_parser("models", help="unavailable until a scoped model broker is integrated")
+    sub.add_parser("gpu", help="unavailable; Worker process and GPU reads are disabled")
+    agent = sub.add_parser("local-agent", help="unavailable until scoped task brokers are integrated")
+    agent.add_argument("project_path", help="unavailable; no remote project is accessed")
+    agent.add_argument("task_name", help="unavailable; no task is submitted")
+    agent.add_argument("--prompt", required=True, help="unavailable; no prompt is sent to the Worker")
+    agent.add_argument("--model", help="unavailable; model inventory is disabled")
+    agent.add_argument("--max-steps", type=int, default=12, help="unavailable; no model/tool turns run")
+    agent.add_argument("--timeout-seconds", type=int, default=1800, help="unavailable; no task timeout is started")
+    agent.add_argument("--local-project-path", help="unavailable; Worker branches are not fetched")
+    a2a = sub.add_parser("a2a", help="unavailable during the status-only cutover")
     a2a_sub = a2a.add_subparsers(dest="a2a_command", required=True)
-    a2a_sub.add_parser("card", help="show the worker's A2A agent card")
-    a2a_list = a2a_sub.add_parser("list", help="list A2A tasks, newest first")
+    a2a_sub.add_parser("card", help="unavailable; Worker model/task inventory is disabled")
+    a2a_list = a2a_sub.add_parser("list", help="unavailable; Worker task listing is disabled")
     a2a_list.add_argument("--state", help="filter by exact task state")
     a2a_list.add_argument("--assigned-to", help="filter by assigned executor")
-    a2a_show = a2a_sub.add_parser("show", help="show one A2A task with result artifacts and diff")
+    a2a_show = a2a_sub.add_parser("show", help="unavailable; Worker task results are disabled")
     a2a_show.add_argument("task_id")
-    a2a_decide = a2a_sub.add_parser("decide", help="record who runs an A2A task")
+    a2a_decide = a2a_sub.add_parser("decide", help="unavailable; Worker task routing is disabled")
     a2a_decide.add_argument("task_id")
     a2a_decide.add_argument("--executor", required=True, choices=["worker", "host", "reject"])
     a2a_decide.add_argument("--model", help="optional installed Ollama model on the worker")
     a2a_decide.add_argument("--reason", help="short reason for the routing decision")
-    a2a_run = a2a_sub.add_parser("run", help="run an A2A task with the worker's local model")
+    a2a_run = a2a_sub.add_parser("run", help="unavailable; Worker task execution is disabled")
     a2a_run.add_argument("task_id")
-    a2a_cancel = a2a_sub.add_parser("cancel", help="cancel an A2A task")
+    a2a_cancel = a2a_sub.add_parser("cancel", help="unavailable; Worker tasks cannot be cancelled")
     a2a_cancel.add_argument("task_id")
-    a2a_sub.add_parser("token", help="print the A2A shared token for curl or other agents")
-    a2a_sub.add_parser("stats", help="summarize delegation outcomes from the local ledger")
-    worktree = sub.add_parser("worktree", help="create an isolated Git worktree on the Linux worker")
-    worktree.add_argument("project_path", help="root of a Git checkout inside the remote workspace")
-    worktree.add_argument("task_name", help="short name for the delegated task")
-    worktree.add_argument("--base-commit", help="optional full commit hash present on Linux")
-    run = sub.add_parser("run", help="run a named configured recipe on the remote worker")
-    run.add_argument("recipe")
-    run.add_argument("--project", metavar="PATH", help="clone/use this local Git project at the same commit on the Dell")
-    run.add_argument("--yes", action="store_true", help="skip the interactive confirmation")
-    ui_cmd = sub.add_parser("ui", help="start the minimal web UI to configure, set up, and monitor")
-    ui_cmd.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
-    ui_cmd.add_argument("--port", type=int, default=8765, help="port to listen on (default: 8765)")
+    a2a_sub.add_parser("token", help="unavailable; the A2A endpoint is disabled")
+    a2a_sub.add_parser("stats", help="read locally recorded delegation history")
+    worktree = sub.add_parser("worktree", help="unavailable; Worker worktrees are disabled")
+    worktree.add_argument("project_path", help="unavailable; no remote project is accessed")
+    worktree.add_argument("task_name", help="unavailable; no task is created")
+    worktree.add_argument("--base-commit", help="unavailable; no Worker checkout is accessed")
+    run = sub.add_parser("run", help="unavailable; Worker recipe execution is disabled")
+    run.add_argument("recipe", help="unavailable; no recipe runs")
+    run.add_argument("--project", metavar="PATH", help="unavailable; no remote project is used")
+    run.add_argument("--yes", action="store_true", help="unavailable; no confirmation is requested")
+    ui_cmd = sub.add_parser("ui", help="unavailable; use the Host/Worker app instead")
+    ui_cmd.add_argument("--host", default="127.0.0.1", help="unavailable; no legacy UI is started")
+    ui_cmd.add_argument("--port", type=int, default=8765, help="unavailable; no legacy UI is started")
     app_cmd = sub.add_parser("app", help="start the Host/Worker app with LAN discovery")
     app_cmd.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
     app_cmd.add_argument("--port", type=int, default=8766, help="port to listen on (default: 8766)")
@@ -1750,8 +1536,8 @@ def main() -> int:
     if args.command == "init":
         return cmd_init(args)
     if args.command == "ui":
-        ui_script = str(Path(__file__).resolve().with_name("ui") / "server.py")
-        return subprocess.call([sys.executable, ui_script, "--host", args.host, "--port", str(args.port)])
+        print("capability_unavailable: The legacy UI is disabled; use the Compute Relay app.", file=sys.stderr)
+        return 2
     if args.command == "app":
         app_script = str(Path(__file__).resolve().with_name("app") / "relay_app.py")
         cmd = [sys.executable, app_script, "--host", args.host, "--port", str(args.port)]
@@ -1762,35 +1548,22 @@ def main() -> int:
         return subprocess.call(cmd)
     if args.command == "doctor":
         command = [sys.executable, str(Path(__file__).resolve().with_name("doctor.py")), "mac"]
-        if args.target:
-            command.append(args.target)
         command.extend(["--config", args.config])
         return subprocess.call(command)
     if args.command == "a2a" and args.a2a_command == "stats":
         return cmd_a2a_stats()
+    if args.command not in {"status", "mcp"}:
+        print(
+            f"capability_unavailable: '{args.command}' is disabled during the status-only cutover; no Worker request was sent.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.command == "mcp":
+        return mcp_server(default_config(), Path(args.config).expanduser())
     config = load_config(Path(args.config).expanduser())
     if args.command == "status":
         return cmd_status(config)
-    if args.command == "mcp":
-        return mcp_server(config, Path(args.config).expanduser())
-    if args.command == "browser-mcp":
-        return cmd_browser_mcp(config)
-    if args.command == "exec":
-        return cmd_exec(config, args.remote_command, args.cwd, args.timeout_seconds, args.stdin)
-    if args.command == "project":
-        return cmd_project(config, args.repo_url, args.branch, args.path)
-    if args.command == "worktree":
-        return cmd_worktree(config, args.project_path, args.task_name, args.base_commit)
-    if args.command == "models":
-        return cmd_models(config)
-    if args.command == "gpu":
-        return cmd_gpu(config)
-    if args.command == "local-agent":
-        return cmd_local_agent(config, args.project_path, args.task_name, args.prompt,
-                               args.model, args.max_steps, args.timeout_seconds, args.local_project_path)
-    if args.command == "a2a":
-        return cmd_a2a_dispatch(config, args)
-    return cmd_run(config, args.recipe, args.yes, args.project)
+    return 0
 
 
 if __name__ == "__main__":

@@ -39,36 +39,45 @@ class ComputeRelayTests(unittest.TestCase):
             config_path.write_text(json.dumps({"managed_pairing": True, "selected_role": "worker", "role_running": True}), encoding="utf-8")
             self.assertFalse(compute_handoff.host_role_ready(config_path))
 
-    def test_browser_mcp_bridges_over_configured_ssh(self):
+    def test_browser_mcp_is_unavailable_without_ssh(self):
         config = compute_handoff.default_config()
         config["identity_file"] = "/tmp/test-key"
-        with patch.object(compute_handoff.subprocess, "call", return_value=0) as call:
-            self.assertEqual(compute_handoff.cmd_browser_mcp(config), 0)
-        args = call.call_args.args[0]
-        self.assertEqual(args[0:2], ["ssh", "-T"])
-        self.assertIn("/tmp/test-key", args)
-        self.assertIn("IdentitiesOnly=yes", args)
-        self.assertEqual(args[-2], "dell")
-        self.assertEqual(args[-1], "exec python3 ~/.local/share/compute-relay-browser/relay_browser.py serve")
+        with patch.object(compute_handoff.subprocess, "call") as call, redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(compute_handoff.cmd_browser_mcp(config), 1)
+        call.assert_not_called()
+        self.assertIn("capability_unavailable", stderr.getvalue())
 
-    def test_desktop_mcp_returns_images_and_surfaces_errors(self):
+    def test_desktop_mcp_is_locally_unavailable(self):
         config = compute_handoff.default_config()
-        screenshot = {"ok": True, "screenshot": {"mime_type": "image/jpeg", "width": 10, "height": 5, "data": "aGVsbG8="}}
-        response = {"ok": True, "exit_code": 0, "stdout": json.dumps(screenshot), "stderr": "", "output_truncated": False}
-        with patch.object(compute_handoff, "request_worker", return_value=response) as request:
+        with patch.object(compute_handoff, "request_worker") as request:
             result = compute_handoff.mcp_tool_call("remote_desktop", {"op": "screenshot"}, config, job_token="b" * 32)
-        self.assertEqual(result["content"][1], {"type": "image", "mimeType": "image/jpeg", "data": "aGVsbG8="})
-        self.assertIn("/usr/bin/python3 -c", request.call_args.args[1]["command"])
-        self.assertEqual(json.loads(request.call_args.args[1]["stdin"]), {"op": "screenshot"})
-        response["exit_code"] = 1
-        response["stdout"] = json.dumps({"ok": False, "error": "stale target"})
-        with patch.object(compute_handoff, "request_worker", return_value=response):
-            result = compute_handoff.mcp_tool_call("remote_desktop", {"op": "action"}, config)
         self.assertTrue(result["isError"])
-        self.assertIn("stale target", result["content"][0]["text"])
+        self.assertIn("capability_unavailable", result["content"][0]["text"])
+        request.assert_not_called()
 
-    def test_default_config_includes_disk_reserve(self):
-        self.assertEqual(compute_handoff.default_config()["limits"]["min_free_gib"], 2.0)
+    def test_default_config_is_minimal_for_status_pairing(self):
+        config = compute_handoff.default_config()
+        self.assertEqual(config, {"ssh_host": "dell", "ssh_port": 22})
+        example = Path(compute_handoff.__file__).with_name("config.example.json")
+        self.assertEqual(json.loads(example.read_text(encoding="utf-8")), config)
+
+    def test_init_writes_only_status_config_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            with patch.object(sys, "argv", ["compute-handoff", "--config", str(path), "init"]), \
+                    redirect_stdout(io.StringIO()):
+                self.assertEqual(compute_handoff.main(), 0)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(saved, {"ssh_host": "dell", "ssh_port": 22})
+
+    def test_status_config_rejects_owner_user_component_before_transport(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text(json.dumps({"ssh_host": "owner@worker.example"}), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "without a user name"):
+                compute_handoff.load_config(path)
+            path.write_text(json.dumps({"ssh_host": "worker.example."}), encoding="utf-8")
+            self.assertEqual(compute_handoff.load_config(path)["ssh_host"], "worker.example")
 
     def test_cli_symlink_resolves_bundled_worker_source(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -76,12 +85,12 @@ class ComputeRelayTests(unittest.TestCase):
             link.symlink_to(Path(compute_handoff.__file__).resolve())
             result = subprocess.run([sys.executable, str(link), "--help"], capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("remote workstation", result.stdout)
+        self.assertIn("aggregate status", result.stdout)
 
     def test_mcp_stdio_initialize_and_tool_list_smoke(self):
         with tempfile.TemporaryDirectory() as directory:
             config_path = Path(directory) / "config.json"
-            config_path.write_text(json.dumps(compute_handoff.default_config()), encoding="utf-8")
+            config_path.write_text(json.dumps({"ssh_host": "worker", "ssh_port": 2222}), encoding="utf-8")
             messages = [
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2026-07-28"}},
                 {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -102,22 +111,99 @@ class ComputeRelayTests(unittest.TestCase):
         self.assertIn("remote_project_setup", [tool["name"] for tool in responses[1]["result"]["tools"]])
         self.assertIn("remote_worktree_create", [tool["name"] for tool in responses[1]["result"]["tools"]])
 
-    def test_load_config_rejects_negative_reserves(self):
+    def test_mcp_initializes_and_lists_tools_without_valid_pairing_config(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
-            data = compute_handoff.default_config()
-            data["limits"]["min_free_gib"] = -1
-            path.write_text(json.dumps(data), encoding="utf-8")
-            with self.assertRaises(SystemExit):
-                compute_handoff.load_config(path)
-            data["limits"]["min_free_gib"] = float("nan")
-            path.write_text(json.dumps(data), encoding="utf-8")
-            with self.assertRaises(SystemExit):
-                compute_handoff.load_config(path)
-            data["limits"]["min_free_gib"] = True
-            path.write_text(json.dumps(data), encoding="utf-8")
-            with self.assertRaises(SystemExit):
-                compute_handoff.load_config(path)
+            path.write_text(json.dumps({"ssh_host": "owner@worker.example"}), encoding="utf-8")
+            messages = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2026-07-28"}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                {"jsonrpc": "2.0", "method": "exit"},
+            ]
+            output = io.StringIO()
+            with patch.object(sys, "argv", ["compute-handoff", "--config", str(path), "mcp"]), \
+                    patch("sys.stdin", io.StringIO("".join(json.dumps(item) + "\n" for item in messages))), \
+                    patch("sys.stdout", output), patch.object(compute_handoff, "request_worker") as request, \
+                    redirect_stderr(io.StringIO()):
+                self.assertEqual(compute_handoff.main(), 0)
+            responses = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(responses[0]["id"], 1)
+        self.assertEqual(responses[1]["id"], 2)
+        self.assertTrue(responses[1]["result"]["tools"])
+        request.assert_not_called()
+
+    def test_mcp_reads_pairing_config_after_startup_for_status_call(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            response_written = threading.Event()
+            paired = {
+                "ssh_host": "worker.example", "ssh_port": 22,
+                "managed_pairing": True, "pairing_protocol": 1,
+                "selected_role": "host", "role_running": True,
+            }
+
+            class PairingInput:
+                def __iter__(self):
+                    yield json.dumps({
+                        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                        "params": {"protocolVersion": "2026-07-28"},
+                    }) + "\n"
+                    path.write_text(json.dumps(paired), encoding="utf-8")
+                    yield json.dumps({
+                        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                        "params": {"name": "remote_status", "arguments": {}},
+                    }) + "\n"
+                    if not response_written.wait(2):
+                        raise AssertionError("MCP status response was not written")
+                    yield json.dumps({"jsonrpc": "2.0", "method": "exit"}) + "\n"
+
+            status = {
+                "platform": "Linux", "cpu_count": 2, "load": [0.1, 0.2, 0.3],
+                "memory_total_mib": 1024, "memory_available_mib": 512,
+                "swap_free_mib": 0, "disk_free_gib": 10.0, "battery": None,
+            }
+            class ResponseBuffer(io.StringIO):
+                def write(self, value):
+                    written = super().write(value)
+                    if '"id": 2' in value:
+                        response_written.set()
+                    return written
+
+            output = ResponseBuffer()
+            with patch.object(sys, "argv", ["compute-handoff", "--config", str(path), "mcp"]), \
+                    patch("sys.stdin", PairingInput()), patch("sys.stdout", output), \
+                    patch.object(compute_handoff, "request_worker", return_value={"ok": True, "status": status}) as request, \
+                    redirect_stderr(io.StringIO()):
+                self.assertEqual(compute_handoff.main(), 0)
+            result = next(json.loads(line)["result"] for line in output.getvalue().splitlines()
+                          if json.loads(line).get("id") == 2)
+        self.assertFalse(result["isError"])
+        self.assertIn("Worker: worker.example", result["content"][0]["text"])
+        self.assertEqual(request.call_args.args, (paired, {"op": "status"}))
+
+    def test_status_cli_loads_minimal_pairing_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text(json.dumps({"ssh_host": "worker", "ssh_port": 2222}), encoding="utf-8")
+            status = {
+                "platform": "Linux", "cpu_count": 2, "load": [0.1, 0.2, 0.3],
+                "memory_total_mib": 1024, "memory_available_mib": 512,
+                "swap_free_mib": 0, "disk_free_gib": 10.0,
+                "battery": None, "sampled_at": "2026-12-04T00:00:00Z",
+            }
+            with patch.object(sys, "argv", ["compute-handoff", "--config", str(path), "status"]), \
+                    patch.object(compute_handoff, "request_worker", return_value={"ok": True, "status": status}) as request, \
+                    redirect_stdout(io.StringIO()):
+                self.assertEqual(compute_handoff.main(), 0)
+            self.assertEqual(request.call_args.args[0], {"ssh_host": "worker", "ssh_port": 2222})
+
+    def test_unsupported_cli_command_fails_before_config_load(self):
+        with patch.object(sys, "argv", ["compute-handoff", "--config", "/missing/config.json", "exec", "id"]), \
+                patch.object(compute_handoff, "load_config") as load, \
+                redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(compute_handoff.main(), 2)
+        load.assert_not_called()
+        self.assertIn("capability_unavailable", stderr.getvalue())
 
     def test_resource_gate_checks_memory_disk_cpu_and_battery(self):
         status = {
@@ -302,75 +388,67 @@ class ComputeRelayTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "inside the configured remote workspace"):
                 worker.create_worktree({**request, "project_path": str(root)}, str(workspace), worker.sample(str(workspace)))
 
-    def test_worktree_mcp_call_forwards_request(self):
+    def test_worktree_mcp_call_is_unavailable_without_remote_request(self):
         config = compute_handoff.default_config()
-        with patch.object(compute_handoff, "request_worker", return_value={"ok": True, "worktree": {"path": "/tmp/remote"}}) as request:
+        with patch.object(compute_handoff, "request_worker") as request:
             result = compute_handoff.mcp_tool_call("remote_worktree_create", {
                 "project_path": "project", "task_name": "fix", "base_commit": "a" * 40,
             }, config, job_token="b" * 32)
-        self.assertNotIn("isError", result)
-        payload = request.call_args.args[1]
-        self.assertEqual(payload["op"], "worktree_create")
-        self.assertEqual(payload["base_commit"], "a" * 40)
-        self.assertEqual(payload["job_token"], "b" * 32)
+        self.assertTrue(result["isError"])
+        self.assertIn("capability_unavailable", result["content"][0]["text"])
+        request.assert_not_called()
 
-    def test_mcp_cancel_notification_suppresses_cancelled_tool_response(self):
-        cancelled = threading.Event()
-        original_request_worker = compute_handoff.request_worker
-
-        def fake_request_worker(config, payload, progress_callback=None, cancel_event=None):
-            if payload["op"] == "cancel":
-                cancelled.set()
-                return {"ok": True}
-            cancelled.wait(timeout=2)
-            return {"ok": True, "exit_code": 0, "stdout": "done"}
-
+    def test_mcp_disabled_task_returns_capability_unavailable_without_transport(self):
         messages = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2026-07-28"}},
-            {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "remote_exec", "arguments": {"command": "sleep 30"}}},
-            {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}},
             {"jsonrpc": "2.0", "method": "exit"},
         ]
         source = io.StringIO("".join(json.dumps(message) + "\n" for message in messages))
         output = io.StringIO()
         config = {"remote_workdir": "~/compute-handoff-work", "limits": LIMITS}
-        with patch.object(compute_handoff, "request_worker", side_effect=fake_request_worker), patch("sys.stdin", source), patch("sys.stdout", output), redirect_stderr(io.StringIO()):
+        with patch.object(compute_handoff, "request_worker") as request, patch("sys.stdin", source), patch("sys.stdout", output), redirect_stderr(io.StringIO()):
             compute_handoff.mcp_server(config)
         responses = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual(responses[0]["result"]["protocolVersion"], "2026-07-28")
-        listed = next(response for response in responses if response.get("id") == 3)
-        self.assertIn("remote_project_setup", [tool["name"] for tool in listed["result"]["tools"]])
-        self.assertFalse(any(response.get("id") == 2 for response in responses))
-        self.assertTrue(cancelled.is_set())
-        self.assertIs(compute_handoff.request_worker, original_request_worker)
+        result = next(response["result"] for response in responses if response.get("id") == 2)
+        self.assertTrue(result["isError"])
+        self.assertIn("capability_unavailable", result["content"][0]["text"])
+        request.assert_not_called()
 
-    def test_ssh_transport_parses_live_progress_frames(self):
+    def test_stopped_host_explains_status_gate_and_does_not_start_transport(self):
         with tempfile.TemporaryDirectory() as directory:
-            fake_ssh = Path(directory) / "ssh"
-            fake_ssh.write_text(
-                "#!/usr/bin/env python3\n"
-                "import json, sys\n"
-                "json.load(sys.stdin)\n"
-                "sys.stderr.write('__COMPUTE_RELAY_EVENT__' + json.dumps({'type':'output','stream':'stdout','bytes':7,'text':'working'}) + '\\n')\n"
-                "sys.stderr.flush()\n"
-                "print(json.dumps({'ok': True, 'status': {'hostname':'test'}}))\n",
-                encoding="utf-8",
-            )
-            fake_ssh.chmod(0o755)
-            events = []
-            env = {"PATH": str(Path(directory)) + os.pathsep + os.environ.get("PATH", "")}
-            with patch.dict(os.environ, env):
-                result = compute_handoff.request_worker(
-                    {"ssh_host": "unused", "remote_workdir": "~/workspace"},
-                    {"op": "status"},
-                    progress_callback=events.append,
-                )
-        self.assertTrue(result["ok"])
-        self.assertEqual(events, [{"type": "output", "stream": "stdout", "bytes": 7, "text": "working"}])
+            config_path = Path(directory) / "config.json"
+            config_path.write_text(json.dumps({
+                "managed_pairing": True, "selected_role": "host", "role_running": False,
+            }), encoding="utf-8")
+            messages = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2026-07-28"}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "remote_status", "arguments": {}}},
+                {"jsonrpc": "2.0", "method": "exit"},
+            ]
+            output = io.StringIO()
+            with patch.object(compute_handoff, "request_worker") as request, \
+                    patch("sys.stdin", io.StringIO("".join(json.dumps(item) + "\n" for item in messages))), \
+                    patch("sys.stdout", output), redirect_stderr(io.StringIO()):
+                compute_handoff.mcp_server(compute_handoff.default_config(), config_path)
+            result = next(item["result"] for item in map(json.loads, output.getvalue().splitlines())
+                          if item.get("id") == 2)
+        self.assertTrue(result["isError"])
+        self.assertIn("MCP Worker status requires Host mode", result["content"][0]["text"])
+        request.assert_not_called()
 
-    def test_mcp_forwards_progress_only_for_a_requested_token(self):
-        progress_sent = threading.Event()
+    def test_unpaired_status_does_not_start_ssh(self):
+        with patch.object(compute_handoff.subprocess, "Popen") as start_ssh:
+            result = compute_handoff.request_worker(
+                {"ssh_host": "unused", "remote_workdir": "~/workspace"},
+                {"op": "status"},
+            )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "unpaired")
+        start_ssh.assert_not_called()
+
+    def test_mcp_disabled_task_does_not_forward_progress(self):
         messages = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2026-07-28"}},
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -381,27 +459,16 @@ class ComputeRelayTests(unittest.TestCase):
             }},
             {"jsonrpc": "2.0", "method": "exit"},
         ]
-
-        class DelayedInput:
-            def __iter__(self):
-                yield from (json.dumps(message) + "\n" for message in messages[:3])
-                progress_sent.wait(timeout=2)
-                yield json.dumps(messages[3]) + "\n"
-
-        def fake_request_worker(config, payload, progress_callback=None, cancel_event=None):
-            if progress_callback:
-                progress_callback({"type": "output", "stream": "stdout", "bytes": 9, "text": "working"})
-            progress_sent.set()
-            return {"ok": True, "exit_code": 0, "stdout": "done"}
-
         output = io.StringIO()
         config = {"remote_workdir": "~/compute-handoff-work", "limits": LIMITS}
-        with patch.object(compute_handoff, "request_worker", side_effect=fake_request_worker), patch("sys.stdin", DelayedInput()), patch("sys.stdout", output), redirect_stderr(io.StringIO()):
+        with patch.object(compute_handoff, "request_worker") as request, patch("sys.stdin", io.StringIO("".join(json.dumps(message) + "\n" for message in messages))), patch("sys.stdout", output), redirect_stderr(io.StringIO()):
             compute_handoff.mcp_server(config)
         notifications = [json.loads(line) for line in output.getvalue().splitlines()]
-        progress = next(message for message in notifications if message.get("method") == "notifications/progress")
-        self.assertEqual(progress["params"]["progressToken"], "job-2")
-        self.assertIn("working", progress["params"]["message"])
+        result = next(message["result"] for message in notifications if message.get("id") == 2)
+        self.assertTrue(result["isError"])
+        self.assertIn("capability_unavailable", result["content"][0]["text"])
+        self.assertFalse(any(message.get("method") == "notifications/progress" for message in notifications))
+        request.assert_not_called()
 
     def test_local_agent_parses_fenced_json_and_guards_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -512,86 +579,42 @@ class ComputeRelayTests(unittest.TestCase):
         self.assertIsInstance(payload["devices"], list)
         self.assertIn("reachable", payload["ollama"])
 
-    def test_gpu_cli_prints_worker_json_and_fails_nonzero(self):
+    def test_gpu_cli_is_unavailable_without_starting_ssh(self):
         config = compute_handoff.default_config()
-        payload = {"ok": True, "devices": [], "ollama": {"reachable": False, "models": []}, "notes": []}
-        output = io.StringIO()
-        with patch.object(compute_handoff, "request_worker", return_value=payload) as request, redirect_stdout(output):
-            self.assertEqual(compute_handoff.cmd_gpu(config), 0)
-        self.assertEqual(request.call_args.args[1], {"op": "gpu_status"})
-        self.assertEqual(json.loads(output.getvalue()), payload)
-        with patch.object(compute_handoff, "request_worker", return_value={"ok": False, "error": "no lspci"}), redirect_stderr(io.StringIO()):
+        error = io.StringIO()
+        with patch.object(compute_handoff.subprocess, "Popen") as start_ssh, redirect_stderr(error):
             self.assertEqual(compute_handoff.cmd_gpu(config), 1)
+        self.assertIn("task capabilities are not ready", error.getvalue())
+        self.assertEqual(compute_handoff.request_worker(config, {"op": "gpu_status"})["code"], "capability_unavailable")
+        start_ssh.assert_not_called()
 
-    def test_local_agent_mcp_tool_targets_worker_ollama(self):
+    def test_local_agent_mcp_tool_is_unavailable_without_remote_request(self):
         config = compute_handoff.default_config()
-        response = {
-            "ok": True, "model": "qwen2.5-coder:3b", "summary": "done",
-            "worktree": {"path": "/w", "base_commit": "abcdef123456"},
-            "files_changed": ["M a.py"], "steps": [], "diff": "",
-        }
-        with patch.object(compute_handoff, "request_worker", return_value=response) as request:
+        with patch.object(compute_handoff, "request_worker") as request:
             result = compute_handoff.mcp_tool_call(
                 "remote_local_agent",
                 {"project_path": "project", "task_name": "task", "prompt": "fix it"},
                 config, job_token="c" * 32,
             )
-        payload = request.call_args.args[1]
-        self.assertEqual(payload["op"], "local_agent")
-        self.assertEqual(payload["project_path"], "project")
-        self.assertIn("done", result["content"][0]["text"])
+        self.assertTrue(result["isError"])
+        self.assertIn("capability_unavailable", result["content"][0]["text"])
+        request.assert_not_called()
 
-    def test_local_agent_fetch_creates_host_worktree_from_worker_branch(self):
-        real_run = subprocess.run
+    def test_local_agent_branch_fetch_is_unavailable_without_git_or_ssh(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            worker_project = root / "worker-project"
-            host_project = root / "host-project"
-            worker_project.mkdir()
-            real_run(["git", "init", "--initial-branch=main", str(worker_project)], check=True, capture_output=True)
-            real_run(["git", "-C", str(worker_project), "config", "user.name", "Compute Relay Test"], check=True)
-            real_run(["git", "-C", str(worker_project), "config", "user.email", "test@example.invalid"], check=True)
-            readme = worker_project / "README.md"
-            readme.write_text("before\n", encoding="utf-8")
-            real_run(["git", "-C", str(worker_project), "add", "README.md"], check=True)
-            real_run(["git", "-C", str(worker_project), "commit", "-m", "initial"], check=True, capture_output=True)
-            base_commit = real_run(
-                ["git", "-C", str(worker_project), "rev-parse", "HEAD"], check=True, capture_output=True, text=True,
-            ).stdout.strip()
-            real_run(["git", "clone", str(worker_project), str(host_project)], check=True, capture_output=True)
-            real_run(["git", "-C", str(worker_project), "checkout", "-b", "compute-relay/coding-abc123"], check=True, capture_output=True)
-            readme.write_text("after\n", encoding="utf-8")
-            real_run(["git", "-C", str(worker_project), "commit", "-am", "completed task"], check=True, capture_output=True)
-            commit = real_run(
-                ["git", "-C", str(worker_project), "rev-parse", "HEAD"], check=True, capture_output=True, text=True,
-            ).stdout.strip()
-            def fetch_worker_branch(command, **kwargs):
-                if len(command) > 4 and command[3] == "fetch":
-                    return real_run(
-                        ["git", "-C", str(host_project), "fetch", "--no-tags", str(worker_project),
-                         command[-1]],
-                        capture_output=True, text=True, check=False,
+            host_project = Path(directory) / "host-project"
+            host_project.mkdir()
+            handoff = {"branch": "compute-relay/coding-abc123", "commit": "a" * 40,
+                       "base_commit": "b" * 40, "project_path": "/worker/project"}
+            with patch.object(compute_handoff.subprocess, "run") as git_run, \
+                 patch.object(compute_handoff.subprocess, "Popen") as start_ssh:
+                with self.assertRaisesRegex(RuntimeError, "unavailable.*no SSH or Git command"):
+                    compute_handoff.fetch_local_agent_branch(
+                        compute_handoff.default_config(), str(host_project), handoff,
                     )
-                return real_run(command, **kwargs)
-
-            with patch.object(compute_handoff.subprocess, "run", side_effect=fetch_worker_branch):
-                result = compute_handoff.fetch_local_agent_branch(
-                    compute_handoff.default_config(), str(host_project),
-                    {"branch": "compute-relay/coding-abc123", "commit": commit,
-                     "base_commit": base_commit, "project_path": "/worker/project"},
-                )
-
-            worktree = Path(result["worktree"])
-            self.assertEqual(result["local_branch"], "relay/coding-abc123")
-            self.assertEqual((worktree / "README.md").read_text(encoding="utf-8"), "after\n")
-            branch = real_run(
-                ["git", "-C", str(worktree), "branch", "--show-current"], check=True, capture_output=True, text=True,
-            ).stdout.strip()
-            self.assertEqual(branch, "relay/coding-abc123")
-            self.assertEqual(
-                real_run(["git", "-C", str(host_project), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip(),
-                base_commit,
-            )
+            git_run.assert_not_called()
+            start_ssh.assert_not_called()
+            self.assertEqual(list(host_project.iterdir()), [])
 
 
 if __name__ == "__main__":
