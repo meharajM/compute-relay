@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from app.discovery import HostScanner, MAGIC, parse_worker_datagram
+from app import discovery
+from app.discovery import HostScanner, MAGIC, WorkerBeacon, parse_worker_datagram
 
 
 class DiscoveryValidationTests(unittest.TestCase):
@@ -58,6 +59,42 @@ class HostScannerLifecycleTests(unittest.TestCase):
             scanner.stop()
             scanner._thread.join(timeout=2)
         self.assertFalse(scanner.is_running())
+
+
+class WorkerBeaconLifecycleTests(unittest.TestCase):
+    def test_start_initializes_broadcast_socket_before_thread_start(self):
+        events = []
+        sock = Mock()
+        sock.setsockopt.side_effect = lambda *_: events.append("broadcast-option")
+        thread = Mock()
+        thread.start.side_effect = lambda: events.append("thread-start")
+        beacon = WorkerBeacon()
+
+        with patch.object(discovery.socket, "socket",
+                          side_effect=lambda *_: events.append("socket") or sock) as create_socket, \
+                patch.object(discovery.threading, "Thread", return_value=thread) as create_thread:
+            beacon.start()
+
+        self.assertEqual(events, ["socket", "broadcast-option", "thread-start"])
+        create_socket.assert_called_once_with(discovery.socket.AF_INET, discovery.socket.SOCK_DGRAM)
+        sock.setsockopt.assert_called_once_with(
+            discovery.socket.SOL_SOCKET, discovery.socket.SO_BROADCAST, 1,
+        )
+        create_thread.assert_called_once_with(target=beacon._run, args=(sock,), daemon=True)
+
+    def test_broadcast_socket_setup_failure_closes_socket_and_skips_thread(self):
+        sock = Mock()
+        sock.setsockopt.side_effect = OSError("broadcast unavailable")
+        beacon = WorkerBeacon()
+
+        with patch.object(discovery.socket, "socket", return_value=sock), \
+                patch.object(discovery.threading, "Thread") as create_thread:
+            with self.assertRaisesRegex(OSError, "broadcast unavailable"):
+                beacon.start()
+
+        sock.close.assert_called_once_with()
+        create_thread.assert_not_called()
+        self.assertIsNone(beacon._thread)
 
 
 if __name__ == "__main__":

@@ -80,6 +80,33 @@ class WorkerServiceStatusOnlyTests(unittest.TestCase):
         beacon_start.assert_not_called()
         notify.assert_not_called()
 
+    def test_worker_service_fails_closed_when_beacon_socket_setup_fails(self):
+        events = []
+        event = Mock()
+
+        def service_state(active):
+            events.append("active" if active else "inactive")
+            return True, ""
+
+        def start_beacon():
+            events.append("socket-setup")
+            raise OSError("broadcast unavailable")
+
+        with patch.object(relay_app.platform, "system", return_value="Linux"), \
+             patch.object(relay_app.lifecycle, "ssh_server_ready", return_value=True), \
+             patch.object(relay_app.lifecycle, "set_worker_service_active", side_effect=service_state), \
+             patch.object(relay_app.lifecycle, "notify_systemd_ready") as notify, \
+             patch.object(relay_app.BEACON, "start", side_effect=start_beacon), \
+             patch.object(relay_app.BEACON, "stop", side_effect=lambda: events.append("beacon-stop")), \
+             patch.object(relay_app.threading, "Event", return_value=event), \
+             patch("signal.signal"), \
+             patch("builtins.print"):
+            self.assertEqual(relay_app.worker_service_main(), 1)
+
+        self.assertEqual(events, ["active", "socket-setup", "beacon-stop", "inactive"])
+        event.wait.assert_not_called()
+        notify.assert_not_called()
+
     def test_a2a_task_post_fails_closed_without_worker_dispatch(self):
         handler = object.__new__(relay_app.A2AHandler)
         response = {}

@@ -1580,7 +1580,11 @@ def worker_service_main() -> int:
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stopped.set())
     try:
-        BEACON.start()
+        try:
+            BEACON.start()
+        except (OSError, RuntimeError) as error:
+            print(f"Worker discovery beacon could not start: {error}", file=sys.stderr)
+            return 1
         ready, message = lifecycle.notify_systemd_ready()
         if not ready:
             print(message, file=sys.stderr)

@@ -126,8 +126,15 @@ class WorkerBeacon:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            self._thread = threading.Thread(target=self._run, args=(sock,), daemon=True)
+            self._thread.start()
+        except BaseException:
+            self._thread = None
+            sock.close()
+            raise
 
     def stop(self) -> None:
         self._stop.set()
@@ -135,9 +142,7 @@ class WorkerBeacon:
     def is_running(self) -> bool:
         return bool(self._thread and self._thread.is_alive() and not self._stop.is_set())
 
-    def _run(self) -> None:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    def _run(self, sock: socket.socket) -> None:
         try:
             while not self._stop.is_set():
                 payload = json.dumps({
