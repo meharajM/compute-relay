@@ -5,12 +5,12 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import pwd
+import re
 import selectors
 import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -27,11 +27,201 @@ TASK_LIMITS = {
     "pids.max": "256",
 }
 CGROUP_EMPTY_TIMEOUT = 5
+# A systemd tmpfs at tasks/ must use the service UID/GID and mode 0700.
+TASK_STORAGE_ROOT = Path("/var/lib/compute-relay-worker")
+TASK_ID_RE = r"[0-9a-f]{32}"
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _LAUNCHER_CODE = (
     "import os,sys; fd=int(sys.argv[1]); ready=os.read(fd,1); os.close(fd); "
     "sys.exit(125) if ready != b'1' else os.execv(sys.argv[2],sys.argv[2:])"
 )
 _TASK_RUN_LOCK = threading.Lock()
+_TASK_STORAGE_LOCK = threading.Lock()
+
+
+def _verify_directory(
+    info, *, owner_uid: int, owner_gid: int, mode: int, device: int | None = None,
+) -> None:
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != owner_uid or info.st_gid != owner_gid or
+            stat.S_IMODE(info.st_mode) != mode or (device is not None and info.st_dev != device)):
+        raise RuntimeError("Relay task storage has an unexpected owner, mode, type, or device.")
+
+
+def _open_storage_root(owner_uid: int, owner_gid: int) -> int:
+    parts = TASK_STORAGE_ROOT.parts
+    if (not TASK_STORAGE_ROOT.is_absolute() or len(parts) < 2 or
+            any(part in (".", "..") for part in parts[1:])):
+        raise RuntimeError("Relay task storage path is invalid.")
+    current = os.open("/", _DIRECTORY_FLAGS)
+    try:
+        root_info = os.fstat(current)
+        if not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != 0 or root_info.st_mode & 0o022:
+            raise RuntimeError("Relay task storage path has an unsafe root.")
+        for index, part in enumerate(parts[1:]):
+            child = os.open(part, _DIRECTORY_FLAGS, dir_fd=current)
+            try:
+                info = os.fstat(child)
+                is_state_directory = index == len(parts[1:]) - 1
+                if is_state_directory:
+                    _verify_directory(info, owner_uid=owner_uid, owner_gid=owner_gid, mode=0o700)
+                else:
+                    safe_owner = info.st_uid in (0, owner_uid)
+                    sticky_root_dir = info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
+                    if (not stat.S_ISDIR(info.st_mode) or not safe_owner or
+                            (info.st_mode & 0o022 and not sticky_root_dir)):
+                        raise RuntimeError("Relay task storage path contains an unsafe parent directory.")
+            except Exception:
+                os.close(child)
+                raise
+            os.close(current)
+            current = child
+        return current
+    except Exception:
+        os.close(current)
+        raise
+
+
+def _open_task_directory(
+    parent_fd: int, name: str, *, owner_uid: int, owner_gid: int, device: int | None,
+) -> int:
+    descriptor = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
+    try:
+        _verify_directory(
+            os.fstat(descriptor), owner_uid=owner_uid, owner_gid=owner_gid, mode=0o700, device=device,
+        )
+        return descriptor
+    except Exception:
+        os.close(descriptor)
+        raise
+
+
+def _remove_directory_contents(directory_fd: int, *, owner_uid: int, owner_gid: int, device: int) -> None:
+    for name in os.listdir(directory_fd):
+        info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        if info.st_uid != owner_uid or info.st_gid != owner_gid or info.st_dev != device:
+            raise RuntimeError("Relay task storage contains an unexpected owner, group, or device.")
+        if stat.S_ISDIR(info.st_mode):
+            os.chmod(name, 0o700, dir_fd=directory_fd, follow_symlinks=False)
+            child_fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=directory_fd)
+            try:
+                opened = os.fstat(child_fd)
+                if (opened.st_dev != info.st_dev or opened.st_ino != info.st_ino or
+                        opened.st_uid != owner_uid or opened.st_gid != owner_gid):
+                    raise RuntimeError("Relay task storage changed during cleanup.")
+                _remove_directory_contents(child_fd, owner_uid=owner_uid, owner_gid=owner_gid, device=device)
+            finally:
+                os.close(child_fd)
+            current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+            if not stat.S_ISDIR(current.st_mode) or current.st_dev != info.st_dev or current.st_ino != info.st_ino:
+                raise RuntimeError("Relay task storage changed during cleanup.")
+            os.rmdir(name, dir_fd=directory_fd)
+        else:
+            os.unlink(name, dir_fd=directory_fd)
+
+
+def _create_task_workspace() -> tuple[str, Path, int]:
+    with _TASK_STORAGE_LOCK:
+        return _create_task_workspace_locked()
+
+
+def _create_task_workspace_locked() -> tuple[str, Path, int]:
+    owner_uid = os.geteuid()
+    owner_gid = os.getegid()
+    state_fd = _open_storage_root(owner_uid, owner_gid)
+    tasks_fd = task_fd = workspace_fd = -1
+    task_id = None
+    try:
+        try:
+            os.mkdir("tasks", 0o700, dir_fd=state_fd)
+        except FileExistsError:
+            pass
+        tasks_fd = _open_task_directory(
+            state_fd, "tasks", owner_uid=owner_uid, owner_gid=owner_gid, device=None,
+        )
+        tasks_device = os.fstat(tasks_fd).st_dev
+        for _ in range(8):
+            task_id = uuid.uuid4().hex
+            try:
+                os.mkdir(task_id, 0o700, dir_fd=tasks_fd)
+                break
+            except FileExistsError:
+                task_id = None
+        if task_id is None:
+            raise RuntimeError("Could not allocate a unique Relay task workspace.")
+        task_fd = _open_task_directory(
+            tasks_fd, task_id, owner_uid=owner_uid, owner_gid=owner_gid, device=tasks_device,
+        )
+        os.mkdir("workspace", 0o700, dir_fd=task_fd)
+        workspace_fd = _open_task_directory(
+            task_fd, "workspace", owner_uid=owner_uid, owner_gid=owner_gid, device=tasks_device,
+        )
+        result_fd = workspace_fd
+        workspace_fd = -1
+        return task_id, TASK_STORAGE_ROOT / "tasks" / task_id / "workspace", result_fd
+    except Exception:
+        if task_fd >= 0:
+            try:
+                _remove_directory_contents(
+                    task_fd, owner_uid=owner_uid, owner_gid=owner_gid, device=os.fstat(task_fd).st_dev,
+                )
+            except OSError:
+                pass
+            except RuntimeError:
+                pass
+            os.close(task_fd)
+            task_fd = -1
+            if tasks_fd >= 0 and task_id is not None:
+                try:
+                    os.rmdir(task_id, dir_fd=tasks_fd)
+                except OSError:
+                    pass
+        raise
+    finally:
+        if workspace_fd >= 0:
+            os.close(workspace_fd)
+        if task_fd >= 0:
+            os.close(task_fd)
+        if tasks_fd >= 0:
+            os.close(tasks_fd)
+        os.close(state_fd)
+
+
+def delete_task_workspace_after_empty(task_id: str, task_cgroup: TaskCgroup) -> None:
+    """Remove one workspace only after its matching task cgroup was observed empty."""
+    if not isinstance(task_id, str) or re.fullmatch(TASK_ID_RE, task_id) is None:
+        raise ValueError("task_id must be a 128-bit lowercase hex ID.")
+    if (not isinstance(task_cgroup, TaskCgroup) or task_cgroup.workspace_id != task_id or
+            not task_cgroup.empty):
+        raise RuntimeError("Task workspace deletion requires its matching empty cgroup.")
+    with _TASK_STORAGE_LOCK:
+        owner_uid = os.geteuid()
+        owner_gid = os.getegid()
+        state_fd = _open_storage_root(owner_uid, owner_gid)
+        tasks_fd = task_fd = -1
+        try:
+            tasks_fd = _open_task_directory(
+                state_fd, "tasks", owner_uid=owner_uid, owner_gid=owner_gid, device=None,
+            )
+            tasks_device = os.fstat(tasks_fd).st_dev
+            task_fd = _open_task_directory(
+                tasks_fd, task_id, owner_uid=owner_uid, owner_gid=owner_gid, device=tasks_device,
+            )
+            workspace_info = os.stat("workspace", dir_fd=task_fd, follow_symlinks=False)
+            if (not stat.S_ISDIR(workspace_info.st_mode) or workspace_info.st_uid != owner_uid or
+                    workspace_info.st_gid != owner_gid or workspace_info.st_dev != tasks_device):
+                raise RuntimeError("Relay task workspace has an unexpected owner, group, type, or device.")
+            _remove_directory_contents(
+                task_fd, owner_uid=owner_uid, owner_gid=owner_gid, device=tasks_device,
+            )
+            os.close(task_fd)
+            task_fd = -1
+            os.rmdir(task_id, dir_fd=tasks_fd)
+        finally:
+            if task_fd >= 0:
+                os.close(task_fd)
+            if tasks_fd >= 0:
+                os.close(tasks_fd)
+            os.close(state_fd)
 
 
 class CgroupRoot:
@@ -101,11 +291,15 @@ class CgroupRoot:
         except OSError as error:
             raise RuntimeError(f"Could not read delegated cgroup control: {path.name}.") from error
 
-    def create_task(self) -> TaskCgroup:
+    def create_task(self, workspace_id: str | None = None) -> TaskCgroup:
+        if workspace_id is not None and (
+            not isinstance(workspace_id, str) or re.fullmatch(TASK_ID_RE, workspace_id) is None
+        ):
+            raise ValueError("workspace_id must be a 128-bit lowercase hex ID.")
         path = self.path / f"task-{uuid.uuid4().hex}"
         try:
             path.mkdir(mode=0o700)
-            task = TaskCgroup(path)
+            task = TaskCgroup(path, workspace_id)
             task.configure()
             return task
         except Exception:
@@ -117,8 +311,14 @@ class CgroupRoot:
 
 
 class TaskCgroup:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, workspace_id: str | None = None):
         self.path = Path(path)
+        self.workspace_id = workspace_id
+        self._empty = False
+
+    @property
+    def empty(self) -> bool:
+        return self._empty
 
     def configure(self) -> None:
         for name, value in TASK_LIMITS.items():
@@ -151,12 +351,15 @@ class TaskCgroup:
             except (OSError, ValueError) as error:
                 raise RuntimeError("Could not read task cgroup state.") from error
             if values.get("populated") == "0":
+                self._empty = True
                 return
             if time.monotonic() >= deadline:
                 raise RuntimeError("Task cgroup did not become empty after SIGKILL.")
             time.sleep(0.01)
 
     def remove(self) -> None:
+        if not self.empty:
+            raise RuntimeError("Task cgroup must be empty before removal.")
         try:
             self.path.rmdir()
         except OSError as error:
@@ -263,8 +466,7 @@ class Sandbox:
         if not shutil.which("bwrap"):
             raise RuntimeError("Bubblewrap is required; refusing host execution")
         self._cgroups = CgroupRoot.for_current_service()
-        self.workspace = Path(tempfile.mkdtemp(prefix="compute-relay-task-")).resolve()
-        self._workspace_fd = os.open(self.workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        self.task_id, self.workspace, self._workspace_fd = _create_task_workspace()
 
     def run(self, argv: list[str], *, timeout: int = 60, input: str | None = None, gpu: bool = False):
         if not _TASK_RUN_LOCK.acquire(blocking=False):
@@ -321,7 +523,7 @@ class Sandbox:
         limit = 1024 * 1024
         selector = None
         process = None
-        task = self._cgroups.create_task()
+        task = self._cgroups.create_task(self.task_id)
         try:
             process = _launch_in_cgroup(
                 [*command, "--", *argv], task, pass_fds=(self._workspace_fd,),

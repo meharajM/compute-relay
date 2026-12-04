@@ -19,11 +19,140 @@ from app import sandbox_runtime
 from app.sandbox_runtime import CgroupRoot, Sandbox, TASK_LIMITS, TaskCgroup
 
 
+class TaskWorkspaceStorageTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="relay-storage-test-", dir=str(Path.home()))
+        self.state_directory = Path(self.temporary.name) / "state"
+        self.state_directory.mkdir(mode=0o700)
+        self.storage_patcher = patch.object(sandbox_runtime, "TASK_STORAGE_ROOT", self.state_directory)
+        self.storage_patcher.start()
+
+    def tearDown(self):
+        self.storage_patcher.stop()
+        self.temporary.cleanup()
+
+    def test_workspace_is_created_under_private_root_and_fd_pins_directory(self):
+        task_id, workspace, descriptor = sandbox_runtime._create_task_workspace()
+        try:
+            self.assertRegex(task_id, r"\A[0-9a-f]{32}\Z")
+            self.assertEqual(workspace, self.state_directory / "tasks" / task_id / "workspace")
+            self.assertTrue(workspace.is_dir())
+            self.assertEqual(os.fstat(descriptor).st_ino, workspace.stat().st_ino)
+        finally:
+            os.close(descriptor)
+
+    def test_task_directory_rejects_device_changes(self):
+        task_id, _workspace, descriptor = sandbox_runtime._create_task_workspace()
+        os.close(descriptor)
+        owner_uid, owner_gid = os.geteuid(), os.getegid()
+        state_fd = sandbox_runtime._open_storage_root(owner_uid, owner_gid)
+        try:
+            tasks_fd = sandbox_runtime._open_task_directory(
+                state_fd, "tasks", owner_uid=owner_uid, owner_gid=owner_gid, device=None,
+            )
+            try:
+                tasks_device = os.fstat(tasks_fd).st_dev
+                with self.assertRaises(RuntimeError):
+                    sandbox_runtime._open_task_directory(
+                        tasks_fd, task_id, owner_uid=owner_uid, owner_gid=owner_gid,
+                        device=tasks_device + 1,
+                    )
+            finally:
+                os.close(tasks_fd)
+        finally:
+            os.close(state_fd)
+
+    def test_state_and_tasks_symlinks_are_rejected(self):
+        outside = Path(self.temporary.name) / "outside"
+        outside.mkdir(mode=0o700)
+        sentinel = outside / "sentinel"
+        sentinel.write_text("unchanged", encoding="utf-8")
+
+        state_target = Path(self.temporary.name) / "state-target"
+        self.state_directory.rename(state_target)
+        self.state_directory.symlink_to(state_target, target_is_directory=True)
+        with self.assertRaises(OSError):
+            sandbox_runtime._create_task_workspace()
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "unchanged")
+
+        self.state_directory.unlink()
+        state_target.rename(self.state_directory)
+        (self.state_directory / "tasks").symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(OSError):
+            sandbox_runtime._create_task_workspace()
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "unchanged")
+
+    def test_replacement_between_mkdir_and_open_does_not_follow_symlink(self):
+        outside = Path(self.temporary.name) / "outside"
+        outside.mkdir(mode=0o700)
+        sentinel = outside / "sentinel"
+        sentinel.write_text("unchanged", encoding="utf-8")
+        original_mkdir = os.mkdir
+
+        def replace_workspace(name, mode=0o777, *, dir_fd=None):
+            original_mkdir(name, mode, dir_fd=dir_fd)
+            if name == "workspace":
+                os.rmdir(name, dir_fd=dir_fd)
+                os.symlink(str(outside), name, dir_fd=dir_fd)
+
+        with patch.object(sandbox_runtime.os, "mkdir", side_effect=replace_workspace):
+            with self.assertRaises(OSError):
+                sandbox_runtime._create_task_workspace()
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "unchanged")
+        self.assertEqual(list((self.state_directory / "tasks").iterdir()), [])
+
+    def test_delete_requires_matching_empty_cgroup_and_rejects_traversal(self):
+        task_id, workspace, descriptor = sandbox_runtime._create_task_workspace()
+        os.close(descriptor)
+        outside = Path(self.temporary.name) / "outside"
+        outside.mkdir(mode=0o700)
+        sentinel = outside / "sentinel"
+        sentinel.write_text("unchanged", encoding="utf-8")
+        (workspace / "escape").symlink_to(sentinel)
+        restricted = workspace / "restricted"
+        restricted.mkdir()
+        (restricted / "file").write_text("remove", encoding="utf-8")
+        restricted.chmod(0)
+
+        with self.assertRaises(ValueError):
+            sandbox_runtime.delete_task_workspace_after_empty("../outside", SimpleNamespace(
+                workspace_id="../outside", empty=True,
+            ))
+        cgroup_path = Path(self.temporary.name) / "cgroup"
+        cgroup_path.mkdir(mode=0o700)
+        cgroup_events = cgroup_path / "cgroup.events"
+        cgroup_events.write_text("populated 1\n", encoding="ascii")
+        task_cgroup = TaskCgroup(cgroup_path, task_id)
+        with self.assertRaises(RuntimeError):
+            sandbox_runtime.delete_task_workspace_after_empty(task_id, task_cgroup)
+        cgroup_events.write_text("populated 0\n", encoding="ascii")
+        task_cgroup.wait_empty()
+        other_task_cgroup = TaskCgroup(cgroup_path, "0" * 32)
+        other_task_cgroup.wait_empty()
+        with self.assertRaises(RuntimeError):
+            sandbox_runtime.delete_task_workspace_after_empty(task_id, other_task_cgroup)
+        self.assertTrue(workspace.is_dir())
+
+        sandbox_runtime.delete_task_workspace_after_empty(task_id, task_cgroup)
+        self.assertFalse(workspace.parent.exists())
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "unchanged")
+
+    def test_cleanup_uses_available_descriptor_relative_apis(self):
+        self.assertIn(os.open, os.supports_dir_fd)
+        self.assertIn(os.stat, os.supports_dir_fd)
+        self.assertIn(os.chmod, os.supports_dir_fd)
+        self.assertIn(os.chmod, os.supports_follow_symlinks)
+        self.assertIn(os.rmdir, os.supports_dir_fd)
+        self.assertIn(os.unlink, os.supports_dir_fd)
+
+
 class FakeTaskCgroup:
     """Models call order only; ordinary files cannot enforce cgroup semantics."""
 
-    def __init__(self, root):
+    def __init__(self, root, workspace_id=None):
         self.root = root
+        self.workspace_id = workspace_id
+        self.empty = False
         self.pid = None
 
     def add_process(self, pid):
@@ -44,6 +173,7 @@ class FakeTaskCgroup:
 
     def wait_empty(self):
         self.root.events.append("empty")
+        self.empty = True
 
     def remove(self):
         self.root.events.append("remove")
@@ -57,8 +187,8 @@ class FakeCgroupRoot:
         self.release = threading.Event()
         self.task = None
 
-    def create_task(self):
-        self.task = FakeTaskCgroup(self)
+    def create_task(self, workspace_id=None):
+        self.task = FakeTaskCgroup(self, workspace_id)
         return self.task
 
 
@@ -270,12 +400,25 @@ class CgroupV2Tests(unittest.TestCase):
 @unittest.skipUnless(sys.platform == "linux" and shutil.which("bwrap"), "Linux Bubblewrap required")
 class SandboxRuntimeTests(unittest.TestCase):
     def setUp(self):
+        self.storage = tempfile.TemporaryDirectory(prefix="relay-sandbox-test-", dir=str(Path.home()))
+        self.state_directory = Path(self.storage.name) / "state"
+        self.state_directory.mkdir(mode=0o700)
+        self.storage_patcher = patch.object(sandbox_runtime, "TASK_STORAGE_ROOT", self.state_directory)
+        self.storage_patcher.start()
         self.cgroups = FakeCgroupRoot()
         self.cgroup_patcher = patch.object(CgroupRoot, "for_current_service", return_value=self.cgroups)
         self.cgroup_patcher.start()
 
     def tearDown(self):
         self.cgroup_patcher.stop()
+        self.storage_patcher.stop()
+        self.storage.cleanup()
+
+    def test_close_retains_workspace_for_result_inspection(self):
+        box = Sandbox()
+        workspace = box.workspace
+        box.close()
+        self.assertTrue(workspace.is_dir())
 
     def test_workspace_is_writable_but_owner_files_and_symlinks_are_hidden(self):
         with tempfile.TemporaryDirectory(prefix="relay-owner-probe-") as temporary, Sandbox() as box:
@@ -310,7 +453,7 @@ for item in os.listdir('/proc/self/fd'):
     except FileNotFoundError:
         continue
     assert 'relay-owner-probe' not in target
-    assert 'compute-relay-task-' not in target, 'host workspace descriptor leaked'
+    assert sys.argv[3] not in target, 'host workspace descriptor leaked'
 try:
     os.fstat(int(sys.argv[1]))
 except OSError:
@@ -327,7 +470,9 @@ else:
     raise AssertionError('host network is visible')
 """
             with patch.dict(os.environ, {"RELAY_TEST_SECRET": "synthetic-secret", "SSH_AUTH_SOCK": "/tmp/synthetic-agent"}):
-                result = box.run(["python3", "-c", code, str(secret.fileno()), str(port)])
+                result = box.run([
+                    "python3", "-c", code, str(secret.fileno()), str(port), str(box.workspace),
+                ])
             self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_gpu_requires_explicit_grant(self):
