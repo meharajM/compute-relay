@@ -238,6 +238,15 @@ def _cleanup_task_cgroup(task: TaskCgroup, process: subprocess.Popen | None) -> 
             error = error or caught
     try:
         task.wait_empty()
+    except Exception as caught:
+        # Let systemd's KillMode=control-group reap descendants before restart.
+        try:
+            os.write(2, b"Worker task cgroup is not confirmed empty; terminating the service.\n")
+        except OSError:
+            pass
+        os._exit(1)
+        raise RuntimeError("Worker must exit because task cleanup could not be verified.") from caught
+    try:
         task.remove()
     except Exception as caught:
         error = error or caught

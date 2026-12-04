@@ -215,6 +215,20 @@ class CgroupV2Tests(unittest.TestCase):
         task.wait_empty.assert_called_once_with()
         task.remove.assert_called_once_with()
 
+    def test_unconfirmed_task_exit_stops_service_without_removing_cgroup(self):
+        task = Mock()
+        task.wait_empty.side_effect = RuntimeError("task remains populated")
+        process = Mock(pid=12345)
+
+        with patch.object(sandbox_runtime.os, "_exit") as fail_stop, \
+             patch.object(sandbox_runtime.os, "write", return_value=64):
+            with self.assertRaisesRegex(RuntimeError, "task cleanup could not be verified"):
+                sandbox_runtime._cleanup_task_cgroup(task, process)
+
+        fail_stop.assert_called_once_with(1)
+        task.wait_empty.assert_called_once_with()
+        task.remove.assert_not_called()
+
     def test_failed_attach_kills_only_blocked_trusted_launcher(self):
         class FailedAttach:
             def add_process(self, _pid):
