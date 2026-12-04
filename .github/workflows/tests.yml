@@ -17,6 +17,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes bubblewrap libseccomp2
           test "$(/usr/bin/bwrap --version)" = "bubblewrap 0.9.0"
+      - name: Allow Bubblewrap user namespaces for sandbox validation
+        id: allow_userns
+        run: |
+          if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            previous=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)
+            echo "previous=$previous" >> "$GITHUB_OUTPUT"
+            if [ "$previous" = "1" ]; then
+              sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            fi
+          else
+            echo "previous=absent" >> "$GITHUB_OUTPUT"
+          fi
       - name: Require Linux namespace execution
         run: bwrap --unshare-all --unshare-user --die-with-parent --new-session --disable-userns --cap-drop ALL --ro-bind / / --proc /proc --dev /dev -- /usr/bin/true
       - name: Run sandbox tests without skips
@@ -27,6 +39,9 @@ jobs:
             echo "Sandbox tests skipped in the required Linux isolation job." >&2
             exit 1
           fi
+      - name: Restore AppArmor user namespace restriction
+        if: always() && steps.allow_userns.outputs.previous == '1'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
 
   unittest:
     strategy:
