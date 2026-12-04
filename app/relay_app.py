@@ -1575,12 +1575,16 @@ def worker_service_main() -> int:
     if not active:
         print(message, file=sys.stderr)
         return 1
+    stopped = threading.Event()
+    import signal
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, lambda *_: stopped.set())
     try:
         BEACON.start()
-        stopped = threading.Event()
-        import signal
-        for signum in (signal.SIGTERM, signal.SIGINT):
-            signal.signal(signum, lambda *_: stopped.set())
+        ready, message = lifecycle.notify_systemd_ready()
+        if not ready:
+            print(message, file=sys.stderr)
+            return 1
         while not stopped.wait(1):
             pass
     finally:

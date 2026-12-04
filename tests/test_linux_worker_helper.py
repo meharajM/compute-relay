@@ -598,14 +598,15 @@ class LinuxWorkerHelperTests(unittest.TestCase):
         self.assertIn("RuntimeDirectory=compute-relay-worker", unit)
         self.assertIn("RuntimeDirectoryMode=0700", unit)
         self.assertIn("Environment=PYTHONDONTWRITEBYTECODE=1", unit)
+        self.assertIn("Type=notify", unit)
+        self.assertIn("NotifyAccess=main", unit)
         self.assertIn("NoNewPrivileges=yes", unit)
         self.assertIn("CapabilityBoundingSet=", unit)
         self.assertIn("PrivateTmp=yes", unit)
         self.assertIn("ProtectHome=yes", unit)
         self.assertIn("ProtectSystem=strict", unit)
-        self.assertIn("RestrictAddressFamilies=AF_INET", unit)
+        self.assertIn("RestrictAddressFamilies=AF_INET AF_UNIX", unit)
         self.assertNotIn("AF_INET6", unit)
-        self.assertNotIn("AF_UNIX", unit)
         self.assertNotIn("%i", unit)
 
     def test_start_restarts_an_active_service_to_load_updated_worker_code(self):
@@ -646,17 +647,39 @@ class LinuxWorkerHelperTests(unittest.TestCase):
         install_unit.assert_not_called()
         run.assert_not_called()
 
-    def test_stop_touches_only_the_fixed_relay_unit(self):
-        commands = []
+    def test_stop_disables_and_stops_fixed_unit_across_systemd_states(self):
+        command = ["/usr/bin/systemctl", "disable", "--now", "compute-relay-worker.service"]
+        for initial_state in ("inactive", "activating", "active"):
+            with self.subTest(initial_state=initial_state):
+                commands = []
+                service_state = {"state": initial_state}
+
+                def systemctl(argv):
+                    commands.append(argv)
+                    if argv != command:
+                        return False
+                    if service_state["state"] in ("activating", "active"):
+                        service_state["state"] = "inactive"
+                    return True
+
+                with patch.object(worker_helper.sys, "argv", ["worker-helper", "stop"]), \
+                        patch.object(worker_helper.os, "geteuid", return_value=0), \
+                        patch.object(worker_helper, "run", side_effect=systemctl):
+                    worker_helper.main()
+                self.assertEqual(commands, [command])
+                self.assertEqual(service_state["state"], "inactive")
+
+    def test_stop_propagates_systemd_failure_without_success_message(self):
         with patch.object(worker_helper.sys, "argv", ["worker-helper", "stop"]), \
                 patch.object(worker_helper.os, "geteuid", return_value=0), \
-                patch.object(worker_helper, "run", side_effect=lambda argv: commands.append(argv) or True), \
-                patch.object(worker_helper.subprocess, "run"):
-            worker_helper.main()
-        self.assertEqual(commands, [
-            ["/usr/bin/systemctl", "is-active", "--quiet", "compute-relay-worker.service"],
+                patch.object(worker_helper, "run", return_value=False) as run, \
+                patch("builtins.print") as print_message:
+            with self.assertRaisesRegex(RuntimeError, "could not be stopped and disabled"):
+                worker_helper.main()
+        run.assert_called_once_with(
             ["/usr/bin/systemctl", "disable", "--now", "compute-relay-worker.service"],
-        ])
+        )
+        print_message.assert_not_called()
 
     def test_start_validates_existing_relay_identity_before_package_install(self):
         with patch.dict(os.environ, {"PKEXEC_UID": str(os.getuid())}), \

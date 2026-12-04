@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 
 from app import lifecycle
 
@@ -93,6 +93,53 @@ class WorkerLifecycleTests(unittest.TestCase):
             self.assertEqual(lifecycle.set_worker_service_active(False), (True, ""))
 
         self.assertFalse((Path(temporary) / ".local").exists())
+
+    def test_systemd_readiness_uses_only_the_supplied_pathname_socket(self):
+        notify_socket = MagicMock()
+        notify_socket.__enter__.return_value = notify_socket
+        notify_socket.sendto.return_value = len(b"READY=1")
+        with patch.dict(os.environ, {"NOTIFY_SOCKET": "/run/systemd/notify"}), \
+                patch.object(lifecycle.socket, "socket", return_value=notify_socket) as create_socket:
+            self.assertEqual(lifecycle.notify_systemd_ready(), (True, ""))
+
+        create_socket.assert_called_once_with(lifecycle.socket.AF_UNIX, lifecycle.socket.SOCK_DGRAM)
+        notify_socket.sendto.assert_called_once_with(b"READY=1", "/run/systemd/notify")
+
+    def test_systemd_readiness_uses_only_the_supplied_abstract_socket(self):
+        notify_socket = MagicMock()
+        notify_socket.__enter__.return_value = notify_socket
+        notify_socket.sendto.return_value = len(b"READY=1")
+        with patch.dict(os.environ, {"NOTIFY_SOCKET": "@/org/freedesktop/systemd1/notify"}), \
+                patch.object(lifecycle.socket, "socket", return_value=notify_socket):
+            self.assertEqual(lifecycle.notify_systemd_ready(), (True, ""))
+
+        notify_socket.sendto.assert_called_once_with(
+            b"READY=1", "\0/org/freedesktop/systemd1/notify",
+        )
+
+    def test_systemd_readiness_fails_closed_without_a_valid_socket(self):
+        for value in (None, "", "relative/notify", "vsock:2:3", "@"):
+            with self.subTest(value=value), patch.dict(os.environ, {}, clear=False), \
+                    patch.object(lifecycle.socket, "socket") as create_socket:
+                if value is None:
+                    os.environ.pop("NOTIFY_SOCKET", None)
+                else:
+                    os.environ["NOTIFY_SOCKET"] = value
+                ok, message = lifecycle.notify_systemd_ready()
+                self.assertFalse(ok)
+                self.assertIn("valid Worker readiness socket", message)
+                create_socket.assert_not_called()
+
+    def test_systemd_readiness_fails_closed_when_notification_send_fails(self):
+        notify_socket = MagicMock()
+        notify_socket.__enter__.return_value = notify_socket
+        notify_socket.sendto.side_effect = OSError("socket unavailable")
+        with patch.dict(os.environ, {"NOTIFY_SOCKET": "/run/systemd/notify"}), \
+                patch.object(lifecycle.socket, "socket", return_value=notify_socket):
+            ok, message = lifecycle.notify_systemd_ready()
+
+        self.assertFalse(ok)
+        self.assertIn("Could not notify systemd", message)
 
     def test_linux_credential_helper_uses_fixed_pkexec_command_and_json(self):
         response = {"ok": True, "credential_id": "c2dc2b9f-8ae6-4ffc-a648-1a273bdc0f88",

@@ -169,6 +169,23 @@ def ssh_server_ready(port: int = 22) -> bool:
         return False
 
 
+def notify_systemd_ready() -> tuple[bool, str]:
+    """Send readiness only to the socket assigned by systemd for this service."""
+    address = os.environ.get("NOTIFY_SOCKET", "")
+    if (len(address) < 2 or "\0" in address or address[0] not in "/@"):
+        return False, "Systemd did not provide a valid Worker readiness socket."
+    target = "\0" + address[1:] if address[0] == "@" else address
+    message = b"READY=1"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify_socket:
+            sent = notify_socket.sendto(message, target)
+    except OSError as error:
+        return False, f"Could not notify systemd that the Worker is ready: {error}"
+    if sent != len(message):
+        return False, "Systemd Worker readiness notification was incomplete."
+    return True, ""
+
+
 def _trusted_linux_helper() -> bool:
     try:
         if LINUX_HELPER.is_symlink():
@@ -519,7 +536,7 @@ def stop_worker() -> tuple[bool, str]:
     if platform.system() == "Linux":
         stopped, detail = _linux_helper("stop")
         if not stopped:
-            return False, f"Worker was marked as stopping, but its service could not be stopped: {detail}"
+            return False, f"Worker service could not be stopped: {detail}"
         ok, message = _remove_managed_ssh_keys()
         if not ok:
             return False, (

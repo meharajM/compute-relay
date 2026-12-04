@@ -1,36 +1,84 @@
 from __future__ import annotations
 
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app import relay_app
 
 
 class WorkerServiceStatusOnlyTests(unittest.TestCase):
     def test_worker_service_does_not_start_an_a2a_listener_or_queue(self):
+        events = []
+
         class StoppedEvent:
             @staticmethod
             def wait(_timeout):
+                events.append("wait")
                 return True
 
+        def service_state(active):
+            events.append("active" if active else "inactive")
+            return True, ""
+
         with patch.object(relay_app.platform, "system", return_value="Linux"), \
-             patch.object(relay_app.lifecycle, "ssh_server_ready", return_value=True), \
-             patch.object(relay_app.lifecycle, "set_worker_service_active",
-                          side_effect=[(True, "started"), (True, "stopped")]) as service_state, \
-             patch.object(relay_app.BEACON, "start") as beacon_start, \
-             patch.object(relay_app.BEACON, "stop") as beacon_stop, \
+             patch.object(relay_app.lifecycle, "ssh_server_ready",
+                          side_effect=lambda *_: events.append("ssh") or True), \
+             patch.object(relay_app.lifecycle, "set_worker_service_active", side_effect=service_state), \
+             patch.object(relay_app.lifecycle, "notify_systemd_ready",
+                          side_effect=lambda: events.append("ready") or (True, "")) as notify, \
+             patch.object(relay_app.BEACON, "start", side_effect=lambda: events.append("beacon-start")) as beacon_start, \
+             patch.object(relay_app.BEACON, "stop", side_effect=lambda: events.append("beacon-stop")) as beacon_stop, \
              patch.object(relay_app, "a2a_queue_loop") as a2a_queue, \
              patch.object(relay_app.threading, "Event", return_value=StoppedEvent()), \
-             patch("signal.signal"), \
+             patch("signal.signal", side_effect=lambda *_: events.append("signals")), \
              patch.object(relay_app.http.server, "ThreadingHTTPServer") as http_server:
             self.assertEqual(relay_app.worker_service_main(), 0)
 
         beacon_start.assert_called_once_with()
         beacon_stop.assert_called_once_with()
-        self.assertEqual(service_state.call_args_list[0].args, (True,))
-        self.assertEqual(service_state.call_args_list[1].args, (False,))
+        self.assertEqual(notify.call_count, 1)
+        self.assertEqual(events, [
+            "ssh", "active", "signals", "signals", "beacon-start", "ready", "wait", "beacon-stop", "inactive",
+        ])
         http_server.assert_not_called()
         a2a_queue.assert_not_called()
+
+    def test_worker_service_fails_closed_when_systemd_readiness_notification_fails(self):
+        events = []
+        event = Mock()
+
+        def service_state(active):
+            events.append("active" if active else "inactive")
+            return True, ""
+
+        with patch.object(relay_app.platform, "system", return_value="Linux"), \
+             patch.object(relay_app.lifecycle, "ssh_server_ready",
+                          side_effect=lambda *_: events.append("ssh") or True), \
+             patch.object(relay_app.lifecycle, "set_worker_service_active", side_effect=service_state), \
+             patch.object(relay_app.lifecycle, "notify_systemd_ready",
+                          side_effect=lambda: events.append("ready") or (False, "notify unavailable")), \
+             patch.object(relay_app.BEACON, "start", side_effect=lambda: events.append("beacon-start")), \
+             patch.object(relay_app.BEACON, "stop", side_effect=lambda: events.append("beacon-stop")), \
+             patch.object(relay_app.threading, "Event", return_value=event), \
+             patch("signal.signal"), \
+             patch("builtins.print"):
+            self.assertEqual(relay_app.worker_service_main(), 1)
+
+        event.wait.assert_not_called()
+        self.assertEqual(events, ["ssh", "active", "beacon-start", "ready", "beacon-stop", "inactive"])
+
+    def test_worker_service_never_notifies_ready_before_ssh_preflight(self):
+        with patch.object(relay_app.platform, "system", return_value="Linux"), \
+             patch.object(relay_app.lifecycle, "ssh_server_ready", return_value=False), \
+             patch.object(relay_app.lifecycle, "set_worker_service_active") as service_state, \
+             patch.object(relay_app.lifecycle, "notify_systemd_ready") as notify, \
+             patch.object(relay_app.BEACON, "start") as beacon_start, \
+             patch("builtins.print"):
+            self.assertEqual(relay_app.worker_service_main(), 1)
+
+        service_state.assert_not_called()
+        beacon_start.assert_not_called()
+        notify.assert_not_called()
 
     def test_a2a_task_post_fails_closed_without_worker_dispatch(self):
         handler = object.__new__(relay_app.A2AHandler)

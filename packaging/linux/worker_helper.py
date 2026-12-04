@@ -912,7 +912,8 @@ def service_unit(runtime, app):
         "After=network-online.target ssh.service",
         "Wants=network-online.target",
         "[Service]",
-        "Type=simple",
+        "Type=notify",
+        "NotifyAccess=main",
         f"User={RELAY_USER}",
         f"WorkingDirectory={RELAY_STATE_DIR}",
         f"Environment=HOME={RELAY_STATE_DIR}",
@@ -931,7 +932,7 @@ def service_unit(runtime, app):
         "PrivateTmp=yes",
         "ProtectHome=yes",
         "ProtectSystem=strict",
-        "RestrictAddressFamilies=AF_INET",
+        "RestrictAddressFamilies=AF_INET AF_UNIX",
         "[Install]",
         "WantedBy=multi-user.target",
         "",
@@ -1115,11 +1116,8 @@ def main():
             raise RuntimeError("The Relay worker service could not start. Check the service log and retry.")
         print("Worker started. OpenSSH remains available when Relay is stopped.")
     else:
-        active = run(["/usr/bin/systemctl", "is-active", "--quiet", unit])
-        if active and not run(["/usr/bin/systemctl", "disable", "--now", unit]):
-            raise RuntimeError("The Relay worker did not stop cleanly.")
-        if not active:
-            run(["/usr/bin/systemctl", "disable", unit])
+        if not run(["/usr/bin/systemctl", "disable", "--now", unit]):
+            raise RuntimeError("The Relay worker could not be stopped and disabled.")
         print("Relay worker service stopped. OpenSSH and unrelated sessions were left running.")
 
 
