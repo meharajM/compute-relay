@@ -174,6 +174,44 @@ class CgroupV2Tests(unittest.TestCase):
                 if stream and not stream.closed:
                     stream.close()
 
+    def test_cgroup_kill_does_not_repeat_process_group_signal(self):
+        task = Mock()
+        process = Mock(pid=12345)
+        with patch.object(sandbox_runtime.os, "killpg", side_effect=PermissionError("already gone")) as killpg:
+            sandbox_runtime._cleanup_task_cgroup(task, process)
+        killpg.assert_not_called()
+        task.kill.assert_called_once_with()
+        process.wait.assert_called_once_with(timeout=sandbox_runtime.CGROUP_EMPTY_TIMEOUT)
+        task.wait_empty.assert_called_once_with()
+        task.remove.assert_called_once_with()
+
+    def test_failed_attach_kills_only_blocked_trusted_launcher(self):
+        class FailedAttach:
+            def add_process(self, _pid):
+                raise RuntimeError("synthetic cgroup migration failure")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = Path(temporary) / "payload-ran"
+            command = [
+                sys.executable, "-c",
+                f"import pathlib; pathlib.Path({str(marker)!r}).write_text('ran')",
+            ]
+            launched, original_popen = [], subprocess.Popen
+
+            def capture_process(*args, **kwargs):
+                process = original_popen(*args, **kwargs)
+                launched.append(process)
+                return process
+
+            with patch.object(sandbox_runtime.subprocess, "Popen", side_effect=capture_process), \
+                 patch.object(sandbox_runtime.os, "killpg", side_effect=AssertionError("unexpected group signal")):
+                with self.assertRaisesRegex(RuntimeError, "synthetic cgroup migration failure"):
+                    sandbox_runtime._launch_in_cgroup(command, FailedAttach(), pass_fds=(), env={"PATH": os.environ["PATH"]})
+
+            self.assertEqual(len(launched), 1)
+            self.assertIsNotNone(launched[0].returncode)
+            self.assertFalse(marker.exists(), "payload ran before its cgroup attach")
+
     def test_trusted_launcher_disables_site_imports(self):
         task = FakeTaskCgroup(FakeCgroupRoot())
         process = Mock(pid=12345, poll=Mock(return_value=None))

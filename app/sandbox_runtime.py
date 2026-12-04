@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import pwd
 import selectors
-import signal
 import shutil
 import stat
 import subprocess
@@ -187,12 +186,11 @@ def _launch_in_cgroup(command: list[str], task: TaskCgroup, *, pass_fds: tuple[i
         return process
     except Exception:
         if process is not None:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except OSError:
-                process.kill()
+            if process.poll() is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
             try:
                 process.wait()
             finally:
@@ -213,12 +211,6 @@ def _cleanup_task_cgroup(task: TaskCgroup, process: subprocess.Popen | None) -> 
     except Exception as caught:
         error = caught
     if process is not None:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except OSError as caught:
-            error = error or caught
         try:
             process.wait(timeout=CGROUP_EMPTY_TIMEOUT)
         except Exception as caught:
