@@ -29,6 +29,7 @@ MAX_HELPER_FRAME = 16 * 1024
 MAX_HELPER_DEPTH = 32
 MAX_CREDENTIALS_BYTES = 1024 * 1024
 MAX_PUBLIC_KEY_BYTES = 8192
+AUTHORIZED_KEYS_MODE = 0o640
 INITIAL_GRANTS = ["worker.status"]
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 _BASE64_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
@@ -282,7 +283,7 @@ class CredentialStore:
         self._create_dir(self.ssh_dir, self.root_uid, self.service_gid, 0o710)
         self._create_dir(self.root / "etc", self.root_uid, self.root_gid, 0o755)
         self._create_dir(self.config_dir, self.root_uid, self.service_gid, 0o750)
-        self._create_file_if_missing(self.authorized_keys, b"", gid=self.root_gid, mode=0o600,
+        self._create_file_if_missing(self.authorized_keys, b"", gid=self.service_gid, mode=AUTHORIZED_KEYS_MODE,
                                      parent_gid=self.service_gid, parent_mode=0o710)
         self._create_file_if_missing(self.credentials_file, b'{"version":1,"credentials":{}}\n',
                                      gid=self.service_gid, mode=0o640,
@@ -345,8 +346,8 @@ class CredentialStore:
         self._check_directory(self.home, gid=self.service_gid, mode=0o750)
         self._check_directory(self.ssh_dir, gid=self.service_gid, mode=0o710)
         self._check_directory(self.config_dir, gid=self.service_gid, mode=0o750)
-        # The service identity must verify key-file metadata without being able to read its contents.
-        self._check_file_metadata(self.authorized_keys, gid=self.root_gid, mode=0o600,
+        # OpenSSH reads this public-key list as the target user. Only root may write it.
+        self._check_file_metadata(self.authorized_keys, gid=self.service_gid, mode=AUTHORIZED_KEYS_MODE,
                                   max_bytes=MAX_CREDENTIALS_BYTES)
         self._check_file(self.credentials_file, gid=self.service_gid, mode=0o640,
                          max_bytes=MAX_CREDENTIALS_BYTES)
@@ -417,7 +418,7 @@ class CredentialStore:
         self._assert_keys_match_registry(keys, registry, runtime, dispatcher)
 
     def _read_keys(self) -> list[str]:
-        data = self._check_file(self.authorized_keys, gid=self.root_gid, mode=0o600,
+        data = self._check_file(self.authorized_keys, gid=self.service_gid, mode=AUTHORIZED_KEYS_MODE,
                                 max_bytes=MAX_CREDENTIALS_BYTES)
         try:
             text = data.decode("utf-8", errors="strict")
@@ -483,7 +484,7 @@ class CredentialStore:
         self._atomic_write(self.credentials_file, new_bytes, gid=self.service_gid, mode=0o640,
                            parent_gid=self.service_gid, parent_mode=0o750)
         try:
-            self._atomic_write(self.authorized_keys, keys_bytes, gid=self.root_gid, mode=0o600,
+            self._atomic_write(self.authorized_keys, keys_bytes, gid=self.service_gid, mode=AUTHORIZED_KEYS_MODE,
                                parent_gid=self.service_gid, parent_mode=0o710)
         except Exception:
             self._atomic_write(self.credentials_file, old_registry, gid=self.service_gid, mode=0o640,
@@ -494,7 +495,7 @@ class CredentialStore:
 
     def _write_keys(self, keys: list[str]) -> None:
         data = self._keys_bytes(keys)
-        self._atomic_write(self.authorized_keys, data, gid=self.root_gid, mode=0o600,
+        self._atomic_write(self.authorized_keys, data, gid=self.service_gid, mode=AUTHORIZED_KEYS_MODE,
                            parent_gid=self.service_gid, parent_mode=0o710)
 
     @staticmethod

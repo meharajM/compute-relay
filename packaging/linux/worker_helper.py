@@ -135,9 +135,20 @@ def trusted_install():
         if stat.S_ISLNK(parent_info.st_mode) or not stat.S_ISDIR(parent_info.st_mode) or parent_info.st_uid != 0 or parent_info.st_mode & 0o022:
             raise RuntimeError("The installed worker setup path is writable by an unprivileged account.")
     root = path.parent
-    runtime = _validate_install_resource(root, root / "runtime" / "bin" / "python3")
+    runtime = packaged_runtime(root)
     app = _validate_install_resource(root, root / "app" / "relay_app.py")
     return runtime, app
+
+
+def packaged_runtime(root, *, owner_uid=0):
+    binary_dir = _validate_install_resource(root, root / "runtime" / "bin", directory=True, owner_uid=owner_uid)
+    runtime = binary_dir / "python3"
+    if runtime.is_symlink():
+        target = os.readlink(runtime)
+        if not re.fullmatch(r"python3\.[0-9]+", target):
+            raise RuntimeError("The packaged Python alias must name its adjacent versioned executable.")
+        runtime = binary_dir / target
+    return _validate_install_resource(root, runtime, owner_uid=owner_uid)
 
 
 def _validate_install_resource(root, resource, *, directory=False, owner_uid=0):
@@ -594,6 +605,56 @@ def _sshd_processes():
     return processes
 
 
+def _managed_sshd_session(pid, listeners, *, proc_root=pathlib.Path("/proc")):
+    """PAM can move authenticated sshd children out of the service cgroup."""
+    original = proc_root / pid
+    visited = set()
+    while pid not in listeners:
+        if pid in visited or pid in ("0", "1"):
+            return False
+        visited.add(pid)
+        process = proc_root / pid
+        try:
+            executable = os.readlink(process / "exe")
+            title = (process / "cmdline").read_bytes().split(b"\0", 1)[0]
+            status = (process / "status").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return not original.exists()
+        except OSError:
+            return False
+        if (executable != SSHD or
+                re.fullmatch(rb"sshd: [^\s]+(?: \[priv\]|@[^\s]+)", title) is None):
+            return False
+        match = re.search(r"^PPid:\s+([0-9]+)$", status, re.MULTILINE)
+        if not match:
+            return False
+        pid = match[1]
+
+    try:
+        descriptors = set()
+        for fd in (original / "fd").iterdir():
+            try:
+                target = os.readlink(fd)
+            except FileNotFoundError:
+                continue
+            if target.startswith("socket:[") and target.endswith("]"):
+                descriptors.add(target[8:-1])
+        if descriptors:
+            for name in ("tcp", "tcp6"):
+                try:
+                    with (original / "net" / name).open(encoding="ascii") as sockets:
+                        for line in sockets:
+                            fields = line.split()
+                            if len(fields) > 9 and fields[3] == "0A" and fields[9] in descriptors:
+                                return False
+                except FileNotFoundError:
+                    if name == "tcp":
+                        return not original.exists()
+        return True
+    except OSError:
+        return not original.exists()
+
+
 def _run_bounded_systemd_environment(*, timeout=3, max_bytes=SYSTEMD_MANAGER_ENV_MAX_BYTES):
     argv = ["/usr/bin/systemctl", "show-environment"]
     try:
@@ -822,6 +883,7 @@ def _ssh_systemd_state():
     sockets = {}
     configured_services = set()
     active_socket_triggers = {}
+    listeners = set()
     units = ("ssh.service", "sshd.service", "ssh.socket", "sshd.socket")
     for unit in units:
         try:
@@ -871,6 +933,7 @@ def _ssh_systemd_state():
             if not main_pid.isdigit() or int(main_pid) <= 0:
                 raise RuntimeError(f"Active OpenSSH service {unit} has no verifiable MainPID.")
             _validate_live_sshd_process(int(main_pid), control_group)
+            listeners.add(main_pid)
         else:
             active_socket_triggers[unit_id] = values.get("Triggers", "").split()
 
@@ -878,7 +941,7 @@ def _ssh_systemd_state():
     for pid, cgroups in _sshd_processes():
         if not any(
                 process_path == service_path or process_path.startswith(service_path.rstrip("/") + "/")
-                for process_path in cgroups for service_path in managed_groups):
+                for process_path in cgroups for service_path in managed_groups) and not _managed_sshd_session(pid, listeners):
             raise RuntimeError(
                 f"An unmanaged OpenSSH process ({pid}) is running; Relay left sshd_config unchanged."
             )
@@ -996,7 +1059,8 @@ def service_unit(runtime, app, relay_uid, relay_gid):
         "PrivateTmp=yes",
         "ProtectHome=yes",
         "ProtectSystem=strict",
-        "RestrictAddressFamilies=AF_INET AF_UNIX",
+        "LimitCORE=0",
+        "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK",
         "[Install]",
         "WantedBy=multi-user.target",
         "",

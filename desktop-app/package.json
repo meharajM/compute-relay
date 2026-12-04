@@ -99,6 +99,8 @@
     },
     "deb": {
       "depends": [
+        "bubblewrap",
+        "libseccomp2",
         "openssh-client",
         "policykit-1",
         "python3"

@@ -1570,9 +1570,9 @@ def worker_service_main() -> int:
         print("Worker mode is available only on Linux during the status-only cutover.", file=sys.stderr)
         return 1
     try:
-        sandbox_runtime.validate_worker_cgroups()
-    except (OSError, RuntimeError) as error:
-        print(f"Worker task cgroups are unavailable: {error}", file=sys.stderr)
+        sandbox_runtime.validate_worker_sandbox()
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"Worker task sandbox is unavailable: {error}", file=sys.stderr)
         return 1
     if not lifecycle.ssh_server_ready(worker_ssh_port()):
         print("SSH service is not reachable on the configured local port.", file=sys.stderr)

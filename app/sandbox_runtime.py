@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import os
+from concurrent.futures import CancelledError
+from contextlib import ExitStack
 from pathlib import Path
 import pwd
 import re
 import selectors
-import shutil
 import stat
 import subprocess
 import sys
 import threading
 import time
 import uuid
+
+from app.sandbox_policy import task_policy
 
 
 MANAGER_SUBGROUP = "manager"
@@ -27,8 +30,12 @@ TASK_LIMITS = {
     "pids.max": "256",
 }
 CGROUP_EMPTY_TIMEOUT = 5
+BUBBLEWRAP = Path("/usr/bin/bwrap")
+BUBBLEWRAP_VERSION = b"bubblewrap 0.9.0"
 # A systemd tmpfs at tasks/ must use the service UID/GID and mode 0700.
 TASK_STORAGE_ROOT = Path("/var/lib/compute-relay-worker")
+TASK_TMPFS_SIZE = 2 * 1024 * 1024 * 1024
+TASK_TMPFS_INODES = 65536
 TASK_ID_RE = r"[0-9a-f]{32}"
 TASK_SUBDIRECTORIES = ("workspace", "tmp", "home", "dev-shm")
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -96,6 +103,46 @@ def _open_task_directory(
         raise
 
 
+def _verify_task_tmpfs(tasks_fd: int) -> None:
+    # Match the open descriptor to its mount even if another mount covers the path.
+    fdinfo = Path(f"/proc/self/fdinfo/{tasks_fd}").read_text(encoding="ascii")
+    mount_id = next((line[7:].strip() for line in fdinfo.splitlines() if line.startswith("mnt_id:")), "")
+    with Path("/proc/self/mountinfo").open(encoding="ascii", errors="surrogateescape") as mounts:
+        for line in mounts:
+            if line.partition(" ")[0] != mount_id:
+                continue
+            before, _, after = line.partition(" - ")
+            mount, filesystem = before.split(), after.split()
+            if (len(mount) < 6 or len(filesystem) != 3 or
+                    mount[3:5] != ["/", str(TASK_STORAGE_ROOT / "tasks")] or filesystem[0] != "tmpfs"):
+                break
+            options = set(mount[5].split(","))
+            if ({"rw", "nodev", "nosuid"} <= options and "noexec" not in options and
+                    {"rw", "noswap"} <= set(filesystem[2].split(","))):
+                usage = os.fstatvfs(tasks_fd)
+                if (0 < usage.f_blocks * usage.f_frsize <= TASK_TMPFS_SIZE and
+                        0 < usage.f_files <= TASK_TMPFS_INODES):
+                    return
+            break
+    raise RuntimeError("Relay task storage must be a writable, executable tmpfs with the required limits and mount options.")
+
+
+def _open_task_storage(owner_uid: int, owner_gid: int) -> int:
+    state_fd = _open_storage_root(owner_uid, owner_gid)
+    try:
+        tasks_fd = _open_task_directory(
+            state_fd, "tasks", owner_uid=owner_uid, owner_gid=owner_gid, device=None,
+        )
+    finally:
+        os.close(state_fd)
+    try:
+        _verify_task_tmpfs(tasks_fd)
+        return tasks_fd
+    except Exception:
+        os.close(tasks_fd)
+        raise
+
+
 def _remove_directory_contents(directory_fd: int, *, owner_uid: int, owner_gid: int, device: int) -> None:
     for name in os.listdir(directory_fd):
         info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
@@ -128,18 +175,11 @@ def _create_task_workspace() -> tuple[str, Path, dict[str, int]]:
 def _create_task_workspace_locked() -> tuple[str, Path, dict[str, int]]:
     owner_uid = os.geteuid()
     owner_gid = os.getegid()
-    state_fd = _open_storage_root(owner_uid, owner_gid)
-    tasks_fd = task_fd = -1
+    tasks_fd = _open_task_storage(owner_uid, owner_gid)
+    task_fd = -1
     task_fds = {}
     task_id = None
     try:
-        try:
-            os.mkdir("tasks", 0o700, dir_fd=state_fd)
-        except FileExistsError:
-            pass
-        tasks_fd = _open_task_directory(
-            state_fd, "tasks", owner_uid=owner_uid, owner_gid=owner_gid, device=None,
-        )
         tasks_device = os.fstat(tasks_fd).st_dev
         if os.listdir(tasks_fd):
             raise RuntimeError("An undeleted Relay task workspace already exists.")
@@ -176,7 +216,7 @@ def _create_task_workspace_locked() -> tuple[str, Path, dict[str, int]]:
                 pass
             os.close(task_fd)
             task_fd = -1
-            if tasks_fd >= 0 and task_id is not None:
+            if task_id is not None:
                 try:
                     os.rmdir(task_id, dir_fd=tasks_fd)
                 except OSError:
@@ -185,9 +225,7 @@ def _create_task_workspace_locked() -> tuple[str, Path, dict[str, int]]:
     finally:
         if task_fd >= 0:
             os.close(task_fd)
-        if tasks_fd >= 0:
-            os.close(tasks_fd)
-        os.close(state_fd)
+        os.close(tasks_fd)
 
 
 def _delete_task_workspace(task_id: str) -> None:
@@ -197,12 +235,9 @@ def _delete_task_workspace(task_id: str) -> None:
     with _TASK_STORAGE_LOCK:
         owner_uid = os.geteuid()
         owner_gid = os.getegid()
-        state_fd = _open_storage_root(owner_uid, owner_gid)
-        tasks_fd = task_fd = -1
+        tasks_fd = _open_task_storage(owner_uid, owner_gid)
+        task_fd = -1
         try:
-            tasks_fd = _open_task_directory(
-                state_fd, "tasks", owner_uid=owner_uid, owner_gid=owner_gid, device=None,
-            )
             tasks_device = os.fstat(tasks_fd).st_dev
             task_fd = _open_task_directory(
                 tasks_fd, task_id, owner_uid=owner_uid, owner_gid=owner_gid, device=tasks_device,
@@ -220,9 +255,7 @@ def _delete_task_workspace(task_id: str) -> None:
         finally:
             if task_fd >= 0:
                 os.close(task_fd)
-            if tasks_fd >= 0:
-                os.close(tasks_fd)
-            os.close(state_fd)
+            os.close(tasks_fd)
 
 
 class CgroupRoot:
@@ -261,29 +294,24 @@ class CgroupRoot:
 
     def validate(self) -> None:
         available = set(self._tokens(self.path / "cgroup.controllers"))
-        enabled = {item.removeprefix("+") for item in self._tokens(self.path / "cgroup.subtree_control")}
         if missing := set(CGROUP_CONTROLLERS) - available:
             raise RuntimeError(f"Required cgroup v2 controllers unavailable: {', '.join(sorted(missing))}.")
-        if missing := set(CGROUP_CONTROLLERS) - enabled:
-            raise RuntimeError(f"Worker systemd unit did not delegate controllers: {', '.join(sorted(missing))}.")
         if self._tokens(self.path / "cgroup.procs"):
             raise RuntimeError("Worker unit cgroup must be empty before task controllers are used.")
         if str(os.getpid()) not in self._tokens(self.manager / "cgroup.procs"):
             raise RuntimeError("Worker process is not in the delegated manager subgroup.")
-        kill_control = self.manager / "cgroup.kill"
-        if not kill_control.is_file() or not os.access(kill_control, os.W_OK):
-            raise RuntimeError("Kernel cgroup.kill support is required for task cleanup.")
-        for name in (*TASK_LIMITS, "cgroup.procs", "cgroup.events"):
-            control = self.manager / name
-            if not control.is_file():
-                raise RuntimeError(f"Delegated cgroup control is missing: {name}.")
-            if name in (*TASK_LIMITS, "cgroup.procs") and not os.access(control, os.W_OK):
-                raise RuntimeError(f"Delegated cgroup control is not writable: {name}.")
         if (
             not os.access(self.path, os.W_OK)
             or not os.access(self.path / "cgroup.procs", os.W_OK)
         ):
             raise RuntimeError("Worker cannot create task cgroups in its delegated unit subtree.")
+        subtree_control = self.path / "cgroup.subtree_control"
+        enabled = set(self._tokens(subtree_control))
+        if missing := set(CGROUP_CONTROLLERS) - enabled:
+            try:
+                subtree_control.write_text(" ".join(f"+{controller}" for controller in sorted(missing)), encoding="ascii")
+            except OSError as error:
+                raise RuntimeError("Could not enable the delegated Worker task controllers.") from error
 
     @staticmethod
     def _tokens(path: Path) -> list[str]:
@@ -330,6 +358,9 @@ class TaskCgroup:
             return self._removed
 
     def configure(self) -> None:
+        kill_control = self.path / "cgroup.kill"
+        if not kill_control.is_file() or not os.access(kill_control, os.W_OK):
+            raise RuntimeError("Kernel cgroup.kill support is required for task cleanup.")
         for name, value in TASK_LIMITS.items():
             control = self.path / name
             if not control.is_file() or not os.access(control, os.W_OK):
@@ -385,9 +416,57 @@ class TaskCgroup:
             self._removed = True
 
 
-def validate_worker_cgroups() -> None:
-    """Fail readiness unless the fixed systemd unit delegated usable cgroup v2."""
-    CgroupRoot.for_current_service()
+def _bubblewrap_path() -> str:
+    try:
+        info = BUBBLEWRAP.lstat()
+    except OSError as error:
+        raise RuntimeError("Bubblewrap is required; refusing host execution") from error
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o6022 or
+            not os.access(BUBBLEWRAP, os.X_OK)):
+        raise RuntimeError("Bubblewrap must be a trusted, unprivileged system executable.")
+    return str(BUBBLEWRAP)
+
+
+def validate_bubblewrap_version() -> None:
+    result = subprocess.run(
+        [_bubblewrap_path(), "--version"], capture_output=True, timeout=5,
+        env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+    )
+    if result.returncode or result.stdout.strip() != BUBBLEWRAP_VERSION:
+        raise RuntimeError(f"Worker requires {BUBBLEWRAP_VERSION.decode('ascii')}.")
+
+
+def validate_worker_sandbox() -> None:
+    """Exercise the task boundary from the managed service before announcing readiness."""
+    validate_bubblewrap_version()
+    namespaces = ("mnt", "pid", "ipc", "user", "net")
+    host_namespaces = [os.readlink(f"/proc/self/ns/{name}") for name in namespaces]
+    probe = """import errno, os, pathlib, pwd, socket, sys
+for name, outside in zip(('mnt', 'pid', 'ipc', 'user', 'net'), sys.argv[1:]):
+    if os.readlink('/proc/self/ns/' + name) == outside:
+        raise RuntimeError('Worker namespace is shared: ' + name)
+try:
+    socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE).close()
+except OSError as error:
+    if error.errno != errno.EAFNOSUPPORT:
+        raise
+else:
+    raise RuntimeError('Worker task socket filter is missing.')
+if pwd.getpwuid(os.getuid()).pw_dir != '/home/relay':
+    raise RuntimeError('Worker task identity is missing.')
+paths = [pathlib.Path(path) for path in ('/workspace', '/tmp', '/home/relay', '/dev/shm')]
+if len({path.stat().st_dev for path in paths}) != 1:
+    raise RuntimeError('Worker writable paths do not share the task mount.')
+for path in paths:
+    (path / 'readiness').write_bytes(b'ready')
+"""
+    with Sandbox() as sandbox:
+        try:
+            result = sandbox.run(["/usr/bin/python3", "-I", "-S", "-c", probe, *host_namespaces], timeout=10)
+            if result.returncode:
+                raise RuntimeError(f"Worker sandbox readiness probe failed: {result.stderr.strip()[:1024]}")
+        finally:
+            sandbox.delete_workspace()
 
 
 def _launch_in_cgroup(command: list[str], task: TaskCgroup, *, pass_fds: tuple[int, ...], env: dict[str, str]):
@@ -482,8 +561,7 @@ class Sandbox:
     def __init__(self):
         if sys.platform != "linux":
             raise RuntimeError("This sandbox backend requires Linux")
-        if not shutil.which("bwrap"):
-            raise RuntimeError("Bubblewrap is required; refusing host execution")
+        _bubblewrap_path()
         self._cgroups = CgroupRoot.for_current_service()
         self.task_id, self.workspace, self._task_fds = _create_task_workspace()
         self._workspace_fd = self._task_fds["workspace"]
@@ -491,7 +569,8 @@ class Sandbox:
         self._latest_task_cgroup = None
         self._workspace_deleted = False
 
-    def run(self, argv: list[str], *, timeout: int = 60, input: str | None = None, gpu: bool = False):
+    def run(self, argv: list[str], *, timeout: int = 60, input: str | None = None,
+            gpu: bool = False, cancel: threading.Event | None = None):
         if not _TASK_RUN_LOCK.acquire(blocking=False):
             raise RuntimeError("A Worker task is already running.")
         try:
@@ -499,11 +578,12 @@ class Sandbox:
                 raise RuntimeError("Sandbox is closed because its workspace was deleted.")
             if self._workspace_fd is None:
                 raise RuntimeError("Sandbox is closed.")
-            return self._run_task(argv, timeout=timeout, input=input, gpu=gpu)
+            return self._run_task(argv, timeout=timeout, input=input, gpu=gpu, cancel=cancel)
         finally:
             _TASK_RUN_LOCK.release()
 
-    def _run_task(self, argv: list[str], *, timeout: int, input: str | None, gpu: bool):
+    def _run_task(self, argv: list[str], *, timeout: int, input: str | None, gpu: bool,
+                  cancel: threading.Event | None):
         if self._workspace_fd is None:
             raise RuntimeError("Sandbox is closed")
         if not argv or any(not isinstance(item, str) or "\x00" in item for item in argv):
@@ -515,14 +595,16 @@ class Sandbox:
         input_bytes = input.encode("utf-8") if input is not None else b""
         if len(input_bytes) > 1024 * 1024:
             raise ValueError("input must be UTF-8 text no larger than 1 MiB")
-        executable = shutil.which("bwrap")
-        if not executable:
-            raise RuntimeError("Bubblewrap is required; refusing host execution")
+        if cancel is not None and cancel.is_set():
+            raise CancelledError("Sandbox task was cancelled before launch.")
         command = [
-            executable, "--unshare-all", "--unshare-user", "--die-with-parent", "--new-session",
+            _bubblewrap_path(), "--unshare-all", "--unshare-user", "--die-with-parent", "--new-session",
             "--disable-userns", "--cap-drop", "ALL",
-            "--ro-bind", "/usr", "/usr",
         ]
+        for directory in ("/usr/bin", "/usr/lib", "/usr/lib64", "/usr/include", "/usr/share/locale",
+                          "/usr/share/git-core", "/usr/share/zoneinfo"):
+            if Path(directory).is_dir():
+                command += ["--ro-bind", directory, directory]
         for name in ("bin", "sbin", "lib", "lib64"):
             path = Path("/") / name
             if path.is_symlink():
@@ -530,7 +612,7 @@ class Sandbox:
             elif path.is_dir():
                 command += ["--ro-bind", str(path), str(path)]
         command += [
-            "--proc", "/proc", "--dev", "/dev",
+            "--proc", "/proc", "--dir", "/dev",
             "--dir", "/tmp",
             "--bind-fd", str(self._task_fds["tmp"]), "/tmp",
             "--dir", "/home/relay",
@@ -540,9 +622,16 @@ class Sandbox:
             "--bind-fd", str(self._task_fds["dev-shm"]), "/dev/shm",
             "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
             "--setenv", "HOME", "/home/relay", "--setenv", "LANG", "C.UTF-8",
+            "--setenv", "TMPDIR", "/tmp", "--setenv", "USER", "relay", "--setenv", "LOGNAME", "relay",
             "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
             "--chdir", "/workspace",
         ]
+        for device in ("null", "zero", "full", "random", "urandom"):
+            path = f"/dev/{device}"
+            command += ["--dev-bind", path, path]
+        for name, target in (("fd", "/proc/self/fd"), ("stdin", "/proc/self/fd/0"),
+                             ("stdout", "/proc/self/fd/1"), ("stderr", "/proc/self/fd/2")):
+            command += ["--symlink", target, f"/dev/{name}"]
         if gpu:
             # Render nodes allow compute without the display server or full card devices.
             for node in sorted(Path("/dev/dri").glob("renderD*")):
@@ -550,8 +639,6 @@ class Sandbox:
                 if node.is_symlink() or not stat.S_ISCHR(info.st_mode) or os.major(info.st_rdev) != 226:
                     raise RuntimeError("Unexpected GPU render node")
                 command += ["--dev-bind", str(node), str(node)]
-        # These remounts are non-recursive, so task-storage bind mounts stay writable.
-        command += ["--remount-ro", "/dev", "--remount-ro", "/"]
         captured = {"stdout": bytearray(), "stderr": bytearray()}
         truncated = {"stdout": False, "stderr": False}
         limit = 1024 * 1024
@@ -562,10 +649,17 @@ class Sandbox:
         self._task_started = True
         self._latest_task_cgroup = None
         try:
-            process = _launch_in_cgroup(
-                [*command, "--", *argv], task, pass_fds=tuple(self._task_fds.values()),
-                env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
-            )
+            with ExitStack() as resources:
+                policy_args, policy_fds = task_policy(resources)
+                # These remounts are non-recursive, so task-storage bind mounts stay writable.
+                task_command = [
+                    *command, *policy_args,
+                    "--remount-ro", "/proc", "--remount-ro", "/", "--", *argv,
+                ]
+                process = _launch_in_cgroup(
+                    task_command, task, pass_fds=(*self._task_fds.values(), *policy_fds),
+                    env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+                )
 
             selector = selectors.DefaultSelector()
             streams = {process.stdout: "stdout", process.stderr: "stderr"}
@@ -581,6 +675,8 @@ class Sandbox:
             deadline = time.monotonic() + timeout
             timed_out = False
             while selector.get_map() or process.poll() is None:
+                if cancel is not None and cancel.is_set():
+                    raise CancelledError("Sandbox task was cancelled.")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     timed_out = True
@@ -625,12 +721,12 @@ class Sandbox:
                     truncated[name] |= len(chunk) > keep
             if timed_out:
                 raise subprocess.TimeoutExpired(
-                    [*command, "--", *argv], timeout,
+                    argv, timeout,
                     output=bytes(captured["stdout"]).decode("utf-8", "replace"),
                     stderr=bytes(captured["stderr"]).decode("utf-8", "replace"),
                 )
             result = subprocess.CompletedProcess(
-                [*command, "--", *argv], process.wait(),
+                argv, process.wait(),
                 bytes(captured["stdout"]).decode("utf-8", "replace"),
                 bytes(captured["stderr"]).decode("utf-8", "replace"),
             )

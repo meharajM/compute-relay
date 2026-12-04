@@ -15,8 +15,8 @@ jobs:
       - name: Install pinned Bubblewrap runtime
         run: |
           sudo apt-get update
-          sudo apt-get install --yes bubblewrap
-          test "$(bwrap --version)" = "bubblewrap 0.9.0"
+          sudo apt-get install --yes bubblewrap libseccomp2
+          test "$(/usr/bin/bwrap --version)" = "bubblewrap 0.9.0"
       - name: Require Linux namespace execution
         run: bwrap --unshare-all --unshare-user --die-with-parent --new-session --disable-userns --cap-drop ALL --ro-bind / / --proc /proc --dev /dev -- /usr/bin/true
       - name: Run sandbox tests without skips

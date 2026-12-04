@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import io
 import json
+from concurrent.futures import CancelledError
 import os
 import signal
 import shutil
@@ -25,8 +27,12 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix="relay-storage-test-", dir=str(Path.home()))
         self.state_directory = Path(self.temporary.name) / "state"
         self.state_directory.mkdir(mode=0o700)
+        (self.state_directory / "tasks").mkdir(mode=0o700)
         self.storage_patcher = patch.object(sandbox_runtime, "TASK_STORAGE_ROOT", self.state_directory)
         self.storage_patcher.start()
+        tmpfs = patch.object(sandbox_runtime, "_verify_task_tmpfs")
+        self.addCleanup(tmpfs.stop)
+        self.verify_tmpfs = tmpfs.start()
 
     def tearDown(self):
         self.storage_patcher.stop()
@@ -45,6 +51,17 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
         finally:
             for descriptor in descriptors.values():
                 os.close(descriptor)
+
+    def test_invalid_or_missing_task_mount_does_not_create_workspace(self):
+        tasks = self.state_directory / "tasks"
+        self.verify_tmpfs.side_effect = RuntimeError("invalid tmpfs")
+        with self.assertRaisesRegex(RuntimeError, "invalid tmpfs"):
+            sandbox_runtime._create_task_workspace()
+        self.assertEqual(list(tasks.iterdir()), [])
+        tasks.rmdir()
+        with self.assertRaises(FileNotFoundError):
+            sandbox_runtime._create_task_workspace()
+        self.assertFalse(tasks.exists())
 
     def test_bubblewrap_binds_storage_and_gpu_before_read_only_remounts(self):
         task_id, workspace, descriptors = sandbox_runtime._create_task_workspace()
@@ -68,7 +85,8 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
             captured["pass_fds"] = pass_fds
             raise RuntimeError("stop after command capture")
 
-        with patch.object(sandbox_runtime.shutil, "which", return_value="/usr/bin/bwrap"), \
+        with patch.object(sandbox_runtime, "_bubblewrap_path", return_value="/usr/bin/bwrap"), \
+             patch.object(sandbox_runtime, "task_policy", return_value=([], ())), \
              patch.object(Path, "glob", return_value=[render_node]), \
              patch.object(Path, "is_symlink", new=is_symlink), \
              patch.object(Path, "lstat", new=lstat), \
@@ -82,14 +100,14 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
         bind_targets = [argv[index + 2] for index, item in enumerate(argv[:-2]) if item == "--bind-fd"]
         self.assertEqual(bind_targets, ["/tmp", "/home/relay", "/workspace", "/dev/shm"])
         self.assertEqual(len(captured["pass_fds"]), 4)
-        gpu_bind_index = argv.index("--dev-bind")
-        dev_readonly_index = argv.index("--remount-ro")
-        root_readonly_index = argv.index("--remount-ro", dev_readonly_index + 1)
+        gpu_bind_index = argv.index(str(render_node)) - 1
+        proc_readonly_index = argv.index("--remount-ro")
+        root_readonly_index = argv.index("--remount-ro", proc_readonly_index + 1)
         self.assertEqual(argv[gpu_bind_index + 1:gpu_bind_index + 3], [str(render_node), str(render_node)])
-        self.assertEqual(argv[dev_readonly_index + 1], "/dev")
+        self.assertEqual(argv[proc_readonly_index + 1], "/proc")
         self.assertEqual(argv[root_readonly_index + 1], "/")
-        self.assertLess(gpu_bind_index, dev_readonly_index)
-        self.assertLess(dev_readonly_index, root_readonly_index)
+        self.assertLess(gpu_bind_index, proc_readonly_index)
+        self.assertLess(proc_readonly_index, root_readonly_index)
         box.delete_workspace()
 
     def test_only_one_workspace_can_exist_until_explicit_deletion(self):
@@ -162,6 +180,7 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
 
         self.state_directory.unlink()
         state_target.rename(self.state_directory)
+        (self.state_directory / "tasks").rmdir()
         (self.state_directory / "tasks").symlink_to(outside, target_is_directory=True)
         with self.assertRaises(OSError):
             sandbox_runtime._create_task_workspace()
@@ -334,7 +353,8 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
             task._removed = True
             raise RuntimeError("synthetic cleanup error after cgroup removal")
 
-        with patch.object(sandbox_runtime.shutil, "which", return_value="/usr/bin/bwrap"), \
+        with patch.object(sandbox_runtime, "_bubblewrap_path", return_value="/usr/bin/bwrap"), \
+             patch.object(sandbox_runtime, "task_policy", return_value=([], ())), \
              patch.object(sandbox_runtime, "_launch_in_cgroup", side_effect=stop_after_cgroup_creation), \
              patch.object(sandbox_runtime, "_cleanup_task_cgroup", side_effect=clean_test_cgroup):
             runner = threading.Thread(target=lambda: self._capture_error(lambda: box.run(["true"]), errors))
@@ -370,7 +390,7 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
                     box._cgroups = SimpleNamespace(
                         create_task=Mock(side_effect=RuntimeError("synthetic cgroup creation failure")),
                     )
-                    with patch.object(sandbox_runtime.shutil, "which", return_value="/usr/bin/bwrap"):
+                    with patch.object(sandbox_runtime, "_bubblewrap_path", return_value="/usr/bin/bwrap"):
                         with self.assertRaisesRegex(RuntimeError, "synthetic cgroup creation failure"):
                             box.run(["true"])
                 self.assertIs(box._latest_task_cgroup, old_task_cgroup)
@@ -428,14 +448,47 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
         self.assertIn(os.unlink, os.supports_dir_fd)
 
 
-class FakeTaskCgroup:
+class TaskTmpfsMountTests(unittest.TestCase):
+    def test_mount_matches_open_fd_and_enforces_options_and_limits(self):
+        target = str(sandbox_runtime.TASK_STORAGE_ROOT / "tasks")
+        valid = f"42 1 0:9 / {target} rw,nosuid,nodev - tmpfs tmpfs rw,noswap\n"
+        cases = (
+            ("valid", valid, 524288, 65536),
+            ("different mount ID", valid.replace("42 ", "43 ", 1), 524288, 65536),
+            ("wrong target", valid.replace(target, "/elsewhere"), 524288, 65536),
+            ("subdirectory bind", valid.replace("0:9 / ", "0:9 /subdir "), 524288, 65536),
+            ("disk filesystem", valid.replace("- tmpfs", "- ext4"), 524288, 65536),
+            ("swap allowed", valid.replace(",noswap", ""), 524288, 65536),
+            ("devices allowed", valid.replace(",nodev", ""), 524288, 65536),
+            ("setuid allowed", valid.replace(",nosuid", ""), 524288, 65536),
+            ("noexec", valid.replace(",nodev", ",nodev,noexec"), 524288, 65536),
+            ("read-only", valid.replace("rw,nosuid", "ro,nosuid"), 524288, 65536),
+            ("unlimited size", valid, 0, 65536),
+            ("unlimited inodes", valid, 524288, 0),
+            ("oversized", valid, 524289, 65536),
+            ("too many inodes", valid, 524288, 65537),
+        )
+        for label, mountinfo, blocks, inodes in cases:
+            with self.subTest(label=label), \
+                 patch.object(Path, "read_text", return_value="pos:\t0\nmnt_id:\t42\n"), \
+                 patch.object(Path, "open", return_value=io.StringIO(mountinfo)), \
+                 patch.object(os, "fstatvfs", return_value=SimpleNamespace(
+                     f_blocks=blocks, f_frsize=4096, f_files=inodes,
+                 )) as fstatvfs:
+                if label == "valid":
+                    sandbox_runtime._verify_task_tmpfs(17)
+                    fstatvfs.assert_called_once_with(17)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "task storage must be"):
+                        sandbox_runtime._verify_task_tmpfs(17)
+
+
+class FakeTaskCgroup(TaskCgroup):
     """Models call order only; ordinary files cannot enforce cgroup semantics."""
 
     def __init__(self, root, workspace_id=None):
+        super().__init__(Path("/unused-fake-cgroup"), workspace_id)
         self.root = root
-        self.workspace_id = workspace_id
-        self.empty = False
-        self.removed = False
         self.pid = None
 
     def add_process(self, pid):
@@ -456,11 +509,11 @@ class FakeTaskCgroup:
 
     def wait_empty(self):
         self.root.events.append("empty")
-        self.empty = True
+        self._empty = True
 
     def remove(self):
         self.root.events.append("remove")
-        self.removed = True
+        self._removed = True
 
 
 class FakeCgroupRoot:
@@ -515,8 +568,12 @@ class CgroupV2Tests(unittest.TestCase):
                 "0::/system.slice/compute-relay-worker.service/manager\n", encoding="ascii",
             )
             (root / "cgroup.subtree_control").write_text("cpu pids\n", encoding="ascii")
-            with self.assertRaisesRegex(RuntimeError, "did not delegate controllers: memory"):
+            self._current_service(proc_cgroup, mount)
+            self.assertEqual((root / "cgroup.subtree_control").read_text(encoding="ascii"), "+memory")
+            (root / "cgroup.controllers").write_text("cpu pids\n", encoding="ascii")
+            with self.assertRaisesRegex(RuntimeError, "controllers unavailable: memory"):
                 self._current_service(proc_cgroup, mount)
+            (root / "cgroup.controllers").write_text("cpu memory pids\n", encoding="ascii")
             (root / "cgroup.subtree_control").write_text("cpu memory pids\n", encoding="ascii")
             (root / "cgroup.procs").write_text("123\n", encoding="ascii")
             with self.assertRaisesRegex(RuntimeError, "must be empty"):
@@ -538,15 +595,14 @@ class CgroupV2Tests(unittest.TestCase):
 
     def test_service_cgroup_requires_cgroup_kill(self):
         with tempfile.TemporaryDirectory() as temporary:
-            proc_cgroup, mount, _root = self._tree(temporary)
-            (mount / "system.slice/compute-relay-worker.service/manager/cgroup.kill").unlink()
             with self.assertRaisesRegex(RuntimeError, "cgroup.kill support"):
-                self._current_service(proc_cgroup, mount)
+                TaskCgroup(Path(temporary)).configure()
 
     def test_task_cgroup_writes_fixed_cpu_memory_and_pid_limits(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "task"
             path.mkdir()
+            (path / "cgroup.kill").touch()
             for name in TASK_LIMITS:
                 (path / name).write_text("", encoding="ascii")
             TaskCgroup(path).configure()
@@ -687,8 +743,12 @@ class SandboxRuntimeTests(unittest.TestCase):
         self.storage = tempfile.TemporaryDirectory(prefix="relay-sandbox-test-", dir=str(Path.home()))
         self.state_directory = Path(self.storage.name) / "state"
         self.state_directory.mkdir(mode=0o700)
+        (self.state_directory / "tasks").mkdir(mode=0o700)
         self.storage_patcher = patch.object(sandbox_runtime, "TASK_STORAGE_ROOT", self.state_directory)
         self.storage_patcher.start()
+        tmpfs = patch.object(sandbox_runtime, "_verify_task_tmpfs")
+        tmpfs.start()
+        self.addCleanup(tmpfs.stop)
         self.cgroups = FakeCgroupRoot()
         self.cgroup_patcher = patch.object(CgroupRoot, "for_current_service", return_value=self.cgroups)
         self.cgroup_patcher.start()
@@ -775,10 +835,54 @@ else:
             self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_missing_sandbox_never_executes_on_host(self):
-        with Sandbox() as box, patch("app.sandbox_runtime.shutil.which", return_value=None), patch("app.sandbox_runtime.subprocess.Popen") as popen:
+        with Sandbox() as box, patch.object(sandbox_runtime, "BUBBLEWRAP", Path("/missing-bwrap")), \
+             patch("app.sandbox_runtime.subprocess.Popen") as popen:
             with self.assertRaisesRegex(RuntimeError, "refusing host execution"):
                 box.run(["true"])
             popen.assert_not_called()
+
+    def test_readiness_runs_inside_the_sandbox_and_removes_its_workspace(self):
+        sandbox_runtime.validate_worker_sandbox()
+        self.assertEqual(list((self.state_directory / "tasks").iterdir()), [])
+
+    def test_task_filter_allows_normal_threads_and_blocks_namespace_changes(self):
+        code = """import ctypes, errno, pathlib, threading
+libc = ctypes.CDLL(None, use_errno=True)
+assert libc.unshare(0) == -1 and ctypes.get_errno() == errno.EPERM
+assert not pathlib.Path('/dev/pts').exists()
+assert not pathlib.Path('/dev/tty').exists()
+assert not pathlib.Path('/usr/local').exists()
+ran = threading.Event()
+worker = threading.Thread(target=ran.set)
+worker.start()
+worker.join()
+assert ran.is_set()
+"""
+        with Sandbox() as box:
+            result = box.run(["python3", "-c", code])
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_cancel_after_launch_uses_cgroup_cleanup(self):
+        cancel = threading.Event()
+        with Sandbox() as box:
+            code = "import pathlib,time; pathlib.Path('started').touch(); time.sleep(30)"
+            started = box.workspace / "started"
+
+            def request_cancel():
+                end = time.monotonic() + 5
+                while not started.exists() and time.monotonic() < end:
+                    time.sleep(0.01)
+                cancel.set()
+
+            caller = threading.Thread(target=request_cancel)
+            caller.start()
+            try:
+                with self.assertRaisesRegex(CancelledError, "was cancelled"):
+                    box.run(["python3", "-c", code], timeout=10, cancel=cancel)
+                self.assertTrue(started.is_file())
+                self.assertTrue(box._latest_task_cgroup.removed)
+            finally:
+                caller.join()
 
     def test_closed_sandbox_cannot_run(self):
         box = Sandbox()

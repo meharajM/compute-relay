@@ -21,8 +21,8 @@ class WorkerServiceStatusOnlyTests(unittest.TestCase):
             return True, ""
 
         with patch.object(relay_app.platform, "system", return_value="Linux"), \
-             patch.object(relay_app.sandbox_runtime, "validate_worker_cgroups",
-                          side_effect=lambda: events.append("cgroup")), \
+             patch.object(relay_app.sandbox_runtime, "validate_worker_sandbox",
+                          side_effect=lambda: events.append("sandbox")), \
              patch.object(relay_app.lifecycle, "ssh_server_ready",
                           side_effect=lambda *_: events.append("ssh") or True), \
              patch.object(relay_app.lifecycle, "set_worker_service_active", side_effect=service_state), \
@@ -40,7 +40,8 @@ class WorkerServiceStatusOnlyTests(unittest.TestCase):
         beacon_stop.assert_called_once_with()
         self.assertEqual(notify.call_count, 1)
         self.assertEqual(events, [
-            "cgroup", "ssh", "active", "signals", "signals", "beacon-start", "ready", "wait", "beacon-stop", "inactive",
+            "sandbox", "ssh", "active", "signals", "signals", "beacon-start", "ready", "wait",
+            "beacon-stop", "inactive",
         ])
         http_server.assert_not_called()
         a2a_queue.assert_not_called()
@@ -54,8 +55,8 @@ class WorkerServiceStatusOnlyTests(unittest.TestCase):
             return True, ""
 
         with patch.object(relay_app.platform, "system", return_value="Linux"), \
-             patch.object(relay_app.sandbox_runtime, "validate_worker_cgroups",
-                          side_effect=lambda: events.append("cgroup")), \
+             patch.object(relay_app.sandbox_runtime, "validate_worker_sandbox",
+                          side_effect=lambda: events.append("sandbox")), \
              patch.object(relay_app.lifecycle, "ssh_server_ready",
                           side_effect=lambda *_: events.append("ssh") or True), \
              patch.object(relay_app.lifecycle, "set_worker_service_active", side_effect=service_state), \
@@ -69,11 +70,11 @@ class WorkerServiceStatusOnlyTests(unittest.TestCase):
             self.assertEqual(relay_app.worker_service_main(), 1)
 
         event.wait.assert_not_called()
-        self.assertEqual(events, ["cgroup", "ssh", "active", "beacon-start", "ready", "beacon-stop", "inactive"])
+        self.assertEqual(events, ["sandbox", "ssh", "active", "beacon-start", "ready", "beacon-stop", "inactive"])
 
     def test_worker_service_never_notifies_ready_before_ssh_preflight(self):
         with patch.object(relay_app.platform, "system", return_value="Linux"), \
-             patch.object(relay_app.sandbox_runtime, "validate_worker_cgroups"), \
+             patch.object(relay_app.sandbox_runtime, "validate_worker_sandbox"), \
              patch.object(relay_app.lifecycle, "ssh_server_ready", return_value=False), \
              patch.object(relay_app.lifecycle, "set_worker_service_active") as service_state, \
              patch.object(relay_app.lifecycle, "notify_systemd_ready") as notify, \
@@ -85,9 +86,9 @@ class WorkerServiceStatusOnlyTests(unittest.TestCase):
         beacon_start.assert_not_called()
         notify.assert_not_called()
 
-    def test_worker_service_fails_closed_when_task_cgroups_are_unavailable(self):
+    def test_worker_service_fails_closed_when_the_sandbox_is_unavailable(self):
         with patch.object(relay_app.platform, "system", return_value="Linux"), \
-             patch.object(relay_app.sandbox_runtime, "validate_worker_cgroups",
+             patch.object(relay_app.sandbox_runtime, "validate_worker_sandbox",
                           side_effect=RuntimeError("cgroup.kill unavailable")) as validate, \
              patch.object(relay_app.lifecycle, "ssh_server_ready") as ssh, \
              patch.object(relay_app.lifecycle, "set_worker_service_active") as service_state, \
@@ -113,7 +114,7 @@ class WorkerServiceStatusOnlyTests(unittest.TestCase):
             raise OSError("broadcast unavailable")
 
         with patch.object(relay_app.platform, "system", return_value="Linux"), \
-             patch.object(relay_app.sandbox_runtime, "validate_worker_cgroups"), \
+             patch.object(relay_app.sandbox_runtime, "validate_worker_sandbox"), \
              patch.object(relay_app.lifecycle, "ssh_server_ready", return_value=True), \
              patch.object(relay_app.lifecycle, "set_worker_service_active", side_effect=service_state), \
              patch.object(relay_app.lifecycle, "notify_systemd_ready") as notify, \

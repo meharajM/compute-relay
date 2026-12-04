@@ -67,6 +67,29 @@ class LinuxWorkerHelperTests(unittest.TestCase):
         self.assertFalse(changed_again)
         self.assertEqual(again, updated)
 
+    def test_packaged_python_alias_resolves_only_to_a_trusted_adjacent_binary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary_dir = root / "runtime" / "bin"
+            binary_dir.mkdir(parents=True)
+            for parent in (root, binary_dir.parent, binary_dir):
+                parent.chmod(0o755)
+            executable = binary_dir / "python3.13"
+            executable.touch()
+            executable.chmod(0o755)
+            alias = binary_dir / "python3"
+            alias.symlink_to(executable.name)
+            self.assertEqual(worker_helper.packaged_runtime(root, owner_uid=os.getuid()), executable)
+            alias.unlink()
+            alias.symlink_to("../../python3.13")
+            with self.assertRaisesRegex(RuntimeError, "adjacent versioned executable"):
+                worker_helper.packaged_runtime(root, owner_uid=os.getuid())
+            alias.unlink()
+            alias.symlink_to(executable.name)
+            executable.chmod(0o775)
+            with self.assertRaisesRegex(RuntimeError, "not root-owned trusted state"):
+                worker_helper.packaged_runtime(root, owner_uid=os.getuid())
+
     def test_relay_sshd_policy_refuses_settings_after_its_managed_block(self):
         source = worker_helper.SSHD_POLICY + b"Port 2222\n"
         with self.assertRaisesRegex(RuntimeError, "not at the end"):
@@ -432,9 +455,38 @@ class LinuxWorkerHelperTests(unittest.TestCase):
         with patch.object(worker_helper.subprocess, "run", side_effect=fake_systemctl), \
                 patch.object(worker_helper, "_sshd_processes", return_value=[
                     ("999", ["/user.slice/user-1000.slice/session-2.scope"]),
-                ]):
+                ]), patch.object(worker_helper, "_managed_sshd_session", return_value=False):
             with self.assertRaisesRegex(RuntimeError, "unmanaged OpenSSH process"):
                 worker_helper._ssh_systemd_state()
+
+    def test_only_non_listening_children_of_a_verified_sshd_are_managed_sessions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory)
+
+            def session(pid, parent, title):
+                process = proc / pid
+                process.mkdir()
+                (process / "exe").symlink_to(worker_helper.SSHD)
+                (process / "cmdline").write_bytes(title + b"\0")
+                (process / "status").write_text(f"Name:\tsshd\nPPid:\t{parent}\n", encoding="ascii")
+                (process / "fd").mkdir()
+                (process / "net").mkdir()
+                (process / "net" / "tcp").write_text("", encoding="ascii")
+                return process
+
+            session("222", "123", b"sshd: owner [priv]")
+            child = session("333", "222", b"sshd: owner@notty")
+            session("444", "1", b"sshd: owner@notty")
+            session("555", "123", b"sshd: /usr/sbin/sshd -D [listener]")
+            self.assertTrue(worker_helper._managed_sshd_session("222", {"123"}, proc_root=proc))
+            self.assertTrue(worker_helper._managed_sshd_session("333", {"123"}, proc_root=proc))
+            self.assertFalse(worker_helper._managed_sshd_session("444", {"123"}, proc_root=proc))
+            self.assertFalse(worker_helper._managed_sshd_session("555", {"123"}, proc_root=proc))
+            (child / "fd" / "4").symlink_to("socket:[1024]")
+            (child / "net" / "tcp").write_text(
+                "  0: 00000000:0016 00000000:0000 0A 0:0 0:0 0 0 0 1024\n", encoding="ascii",
+            )
+            self.assertFalse(worker_helper._managed_sshd_session("333", {"123"}, proc_root=proc))
 
     def test_sshd_systemd_command_and_environment_reject_config_overrides(self):
         base = {
@@ -614,8 +666,8 @@ class LinuxWorkerHelperTests(unittest.TestCase):
         self.assertIn("PrivateTmp=yes", unit)
         self.assertIn("ProtectHome=yes", unit)
         self.assertIn("ProtectSystem=strict", unit)
-        self.assertIn("RestrictAddressFamilies=AF_INET AF_UNIX", unit)
-        self.assertNotIn("AF_INET6", unit)
+        self.assertIn("LimitCORE=0", unit)
+        self.assertIn("RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK", unit)
         self.assertNotIn("%i", unit)
 
     def test_task_tmpfs_mountpoint_must_be_private_empty_and_unmounted(self):
