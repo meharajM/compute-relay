@@ -5,6 +5,7 @@ import os
 import signal
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -32,14 +33,64 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
         self.temporary.cleanup()
 
     def test_workspace_is_created_under_private_root_and_fd_pins_directory(self):
-        task_id, workspace, descriptor = sandbox_runtime._create_task_workspace()
+        task_id, workspace, descriptors = sandbox_runtime._create_task_workspace()
         try:
             self.assertRegex(task_id, r"\A[0-9a-f]{32}\Z")
             self.assertEqual(workspace, self.state_directory / "tasks" / task_id / "workspace")
             self.assertTrue(workspace.is_dir())
-            self.assertEqual(os.fstat(descriptor).st_ino, workspace.stat().st_ino)
+            for name, descriptor in descriptors.items():
+                path = workspace.parent / name
+                self.assertEqual(os.fstat(descriptor).st_ino, path.stat().st_ino)
+                self.assertEqual(path.stat().st_mode & 0o777, 0o700)
         finally:
-            os.close(descriptor)
+            for descriptor in descriptors.values():
+                os.close(descriptor)
+
+    def test_bubblewrap_binds_storage_and_gpu_before_read_only_remounts(self):
+        task_id, workspace, descriptors = sandbox_runtime._create_task_workspace()
+        box = self._sandbox_for_workspace(task_id, workspace, descriptors)
+        task_cgroup = self._removed_cgroup(task_id)
+        box._cgroups = SimpleNamespace(create_task=lambda _task_id: task_cgroup)
+        render_node = Path("/dev/dri/renderD128")
+        render_stat = SimpleNamespace(st_mode=stat.S_IFCHR | 0o600, st_rdev=0)
+        original_is_symlink = Path.is_symlink
+        original_lstat = Path.lstat
+        captured = {}
+
+        def is_symlink(path):
+            return False if path == render_node else original_is_symlink(path)
+
+        def lstat(path):
+            return render_stat if path == render_node else original_lstat(path)
+
+        def capture_command(argv, _task, *, pass_fds, **_kwargs):
+            captured["argv"] = argv
+            captured["pass_fds"] = pass_fds
+            raise RuntimeError("stop after command capture")
+
+        with patch.object(sandbox_runtime.shutil, "which", return_value="/usr/bin/bwrap"), \
+             patch.object(Path, "glob", return_value=[render_node]), \
+             patch.object(Path, "is_symlink", new=is_symlink), \
+             patch.object(Path, "lstat", new=lstat), \
+             patch.object(sandbox_runtime.os, "major", return_value=226), \
+             patch.object(sandbox_runtime, "_launch_in_cgroup", side_effect=capture_command), \
+             patch.object(sandbox_runtime, "_cleanup_task_cgroup"):
+            with self.assertRaisesRegex(RuntimeError, "stop after command capture"):
+                box.run(["true"], gpu=True)
+
+        argv = captured["argv"]
+        bind_targets = [argv[index + 2] for index, item in enumerate(argv[:-2]) if item == "--bind-fd"]
+        self.assertEqual(bind_targets, ["/tmp", "/home/relay", "/workspace", "/dev/shm"])
+        self.assertEqual(len(captured["pass_fds"]), 4)
+        gpu_bind_index = argv.index("--dev-bind")
+        dev_readonly_index = argv.index("--remount-ro")
+        root_readonly_index = argv.index("--remount-ro", dev_readonly_index + 1)
+        self.assertEqual(argv[gpu_bind_index + 1:gpu_bind_index + 3], [str(render_node), str(render_node)])
+        self.assertEqual(argv[dev_readonly_index + 1], "/dev")
+        self.assertEqual(argv[root_readonly_index + 1], "/")
+        self.assertLess(gpu_bind_index, dev_readonly_index)
+        self.assertLess(dev_readonly_index, root_readonly_index)
+        box.delete_workspace()
 
     def test_only_one_workspace_can_exist_until_explicit_deletion(self):
         start = threading.Barrier(3)
@@ -63,8 +114,8 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertRegex(str(errors[0]), "undeleted Relay task workspace")
 
-        task_id, workspace, descriptor = results[0]
-        box = self._sandbox_for_workspace(task_id, workspace, descriptor)
+        task_id, workspace, descriptors = results[0]
+        box = self._sandbox_for_workspace(task_id, workspace, descriptors)
         box.close()  # Closing preserves the result and still occupies the task root.
         with self.assertRaisesRegex(RuntimeError, "undeleted Relay task workspace"):
             sandbox_runtime._create_task_workspace()
@@ -75,8 +126,9 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
         next_box.delete_workspace()
 
     def test_task_directory_rejects_device_changes(self):
-        task_id, _workspace, descriptor = sandbox_runtime._create_task_workspace()
-        os.close(descriptor)
+        task_id, _workspace, descriptors = sandbox_runtime._create_task_workspace()
+        for descriptor in descriptors.values():
+            os.close(descriptor)
         owner_uid, owner_gid = os.geteuid(), os.getegid()
         state_fd = sandbox_runtime._open_storage_root(owner_uid, owner_gid)
         try:
@@ -134,11 +186,12 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
         self.assertEqual(sentinel.read_text(encoding="utf-8"), "unchanged")
         self.assertEqual(list((self.state_directory / "tasks").iterdir()), [])
 
-    def _sandbox_for_workspace(self, task_id, workspace, descriptor):
+    def _sandbox_for_workspace(self, task_id, workspace, descriptors):
         box = Sandbox.__new__(Sandbox)
         box.task_id = task_id
         box.workspace = workspace
-        box._workspace_fd = descriptor
+        box._task_fds = descriptors
+        box._workspace_fd = descriptors["workspace"]
         box._task_started = False
         box._latest_task_cgroup = None
         box._workspace_deleted = False
@@ -155,8 +208,8 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
         return task_cgroup
 
     def test_delete_requires_latest_removed_cgroup_and_rejects_traversal(self):
-        task_id, workspace, descriptor = sandbox_runtime._create_task_workspace()
-        box = self._sandbox_for_workspace(task_id, workspace, descriptor)
+        task_id, workspace, descriptors = sandbox_runtime._create_task_workspace()
+        box = self._sandbox_for_workspace(task_id, workspace, descriptors)
         outside = Path(self.temporary.name) / "outside"
         outside.mkdir(mode=0o700)
         sentinel = outside / "sentinel"
@@ -201,8 +254,8 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
         self.assertIsNone(box._workspace_fd)
 
     def test_delete_is_rejected_while_a_run_holds_the_lifecycle_lock(self):
-        task_id, workspace, descriptor = sandbox_runtime._create_task_workspace()
-        box = self._sandbox_for_workspace(task_id, workspace, descriptor)
+        task_id, workspace, descriptors = sandbox_runtime._create_task_workspace()
+        box = self._sandbox_for_workspace(task_id, workspace, descriptors)
         entered, release = threading.Event(), threading.Event()
         errors = []
 
@@ -228,8 +281,8 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
         box.close()
 
     def test_close_is_rejected_while_a_run_holds_the_lifecycle_lock(self):
-        task_id, workspace, descriptor = sandbox_runtime._create_task_workspace()
-        box = self._sandbox_for_workspace(task_id, workspace, descriptor)
+        task_id, workspace, descriptors = sandbox_runtime._create_task_workspace()
+        box = self._sandbox_for_workspace(task_id, workspace, descriptors)
         entered, release = threading.Event(), threading.Event()
         errors = []
 
@@ -256,8 +309,8 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
         self.assertTrue(workspace.is_dir())
 
     def test_new_run_invalidates_a_stale_removed_cgroup(self):
-        task_id, workspace, descriptor = sandbox_runtime._create_task_workspace()
-        box = self._sandbox_for_workspace(task_id, workspace, descriptor)
+        task_id, workspace, descriptors = sandbox_runtime._create_task_workspace()
+        box = self._sandbox_for_workspace(task_id, workspace, descriptors)
         box._task_started = True
         old_task_cgroup = self._removed_cgroup(task_id)
         box._latest_task_cgroup = old_task_cgroup
@@ -305,8 +358,8 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
     def test_invalid_arguments_and_failed_cgroup_creation_keep_existing_proof(self):
         for fail_during in ("validation", "cgroup creation"):
             with self.subTest(fail_during=fail_during):
-                task_id, workspace, descriptor = sandbox_runtime._create_task_workspace()
-                box = self._sandbox_for_workspace(task_id, workspace, descriptor)
+                task_id, workspace, descriptors = sandbox_runtime._create_task_workspace()
+                box = self._sandbox_for_workspace(task_id, workspace, descriptors)
                 old_task_cgroup = self._removed_cgroup(task_id)
                 box._task_started = True
                 box._latest_task_cgroup = old_task_cgroup
@@ -325,8 +378,8 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
                 self.assertFalse(workspace.parent.exists())
 
     def test_failed_workspace_deletion_can_be_retried(self):
-        task_id, workspace, descriptor = sandbox_runtime._create_task_workspace()
-        box = self._sandbox_for_workspace(task_id, workspace, descriptor)
+        task_id, workspace, descriptors = sandbox_runtime._create_task_workspace()
+        box = self._sandbox_for_workspace(task_id, workspace, descriptors)
         actual_delete = sandbox_runtime._delete_task_workspace
         with patch.object(sandbox_runtime, "_delete_task_workspace", side_effect=OSError("synthetic cleanup failure")):
             with self.assertRaisesRegex(OSError, "synthetic cleanup failure"):
@@ -345,16 +398,16 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
         return TaskCgroup(path, workspace_id)
 
     def test_run_is_rejected_after_workspace_deletion(self):
-        task_id, workspace, descriptor = sandbox_runtime._create_task_workspace()
-        box = self._sandbox_for_workspace(task_id, workspace, descriptor)
+        task_id, workspace, descriptors = sandbox_runtime._create_task_workspace()
+        box = self._sandbox_for_workspace(task_id, workspace, descriptors)
         box.delete_workspace()
         self.assertFalse(workspace.parent.exists())
         with self.assertRaisesRegex(RuntimeError, "deleted"):
             box.run(["true"])
 
     def test_closed_workspace_rejects_future_runs_with_closed_message(self):
-        task_id, workspace, descriptor = sandbox_runtime._create_task_workspace()
-        box = self._sandbox_for_workspace(task_id, workspace, descriptor)
+        task_id, workspace, descriptors = sandbox_runtime._create_task_workspace()
+        box = self._sandbox_for_workspace(task_id, workspace, descriptors)
         box.close()
         with self.assertRaisesRegex(RuntimeError, "closed"):
             box.run(["true"])
@@ -656,16 +709,26 @@ class SandboxRuntimeTests(unittest.TestCase):
             sentinel = Path(temporary) / "sentinel"
             sentinel.write_text("unchanged")
             (box.workspace / "escape").symlink_to(sentinel)
-            code = """import pathlib,sys
+            code = """import os,pathlib,sys
 for p in (pathlib.Path(sys.argv[1]), pathlib.Path('/workspace/escape'), pathlib.Path('/proc/1/root') / sys.argv[1].lstrip('/')):
     assert not p.exists(), str(p)
-pathlib.Path('/workspace/result').write_text('done')
+paths = [pathlib.Path('/workspace/result'), pathlib.Path('/tmp/result'), pathlib.Path.home() / 'result', pathlib.Path('/dev/shm/result')]
+for p in paths:
+    p.write_text('bounded')
+assert len({p.parent.stat().st_dev for p in paths}) == 1, 'writable paths do not share task tmpfs'
+for p in (pathlib.Path('/relay-root-write'), pathlib.Path('/etc/relay-write'), pathlib.Path('/dev/relay-write')):
+    try:
+        p.write_text('must fail')
+    except OSError:
+        pass
+    else:
+        raise AssertionError(f'{p} is unexpectedly writable')
 assert not pathlib.Path('/home/meharaj').exists()
 """
             result = box.run(["python3", "-c", code, str(sentinel)])
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(sentinel.read_text(), "unchanged")
-            self.assertEqual((box.workspace / "result").read_text(), "done")
+            self.assertEqual((box.workspace / "result").read_text(), "bounded")
 
     def test_environment_file_descriptors_and_network_do_not_cross_boundary(self):
         with tempfile.TemporaryFile() as secret, socket.socket() as listener, Sandbox() as box:

@@ -30,6 +30,7 @@ CGROUP_EMPTY_TIMEOUT = 5
 # A systemd tmpfs at tasks/ must use the service UID/GID and mode 0700.
 TASK_STORAGE_ROOT = Path("/var/lib/compute-relay-worker")
 TASK_ID_RE = r"[0-9a-f]{32}"
+TASK_SUBDIRECTORIES = ("workspace", "tmp", "home", "dev-shm")
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _LAUNCHER_CODE = (
     "import os,sys; fd=int(sys.argv[1]); ready=os.read(fd,1); os.close(fd); "
@@ -119,16 +120,17 @@ def _remove_directory_contents(directory_fd: int, *, owner_uid: int, owner_gid: 
             os.unlink(name, dir_fd=directory_fd)
 
 
-def _create_task_workspace() -> tuple[str, Path, int]:
+def _create_task_workspace() -> tuple[str, Path, dict[str, int]]:
     with _TASK_STORAGE_LOCK:
         return _create_task_workspace_locked()
 
 
-def _create_task_workspace_locked() -> tuple[str, Path, int]:
+def _create_task_workspace_locked() -> tuple[str, Path, dict[str, int]]:
     owner_uid = os.geteuid()
     owner_gid = os.getegid()
     state_fd = _open_storage_root(owner_uid, owner_gid)
-    tasks_fd = task_fd = workspace_fd = -1
+    tasks_fd = task_fd = -1
+    task_fds = {}
     task_id = None
     try:
         try:
@@ -153,14 +155,16 @@ def _create_task_workspace_locked() -> tuple[str, Path, int]:
         task_fd = _open_task_directory(
             tasks_fd, task_id, owner_uid=owner_uid, owner_gid=owner_gid, device=tasks_device,
         )
-        os.mkdir("workspace", 0o700, dir_fd=task_fd)
-        workspace_fd = _open_task_directory(
-            task_fd, "workspace", owner_uid=owner_uid, owner_gid=owner_gid, device=tasks_device,
-        )
-        result_fd = workspace_fd
-        workspace_fd = -1
-        return task_id, TASK_STORAGE_ROOT / "tasks" / task_id / "workspace", result_fd
+        for name in TASK_SUBDIRECTORIES:
+            os.mkdir(name, 0o700, dir_fd=task_fd)
+            task_fds[name] = _open_task_directory(
+                task_fd, name, owner_uid=owner_uid, owner_gid=owner_gid, device=tasks_device,
+            )
+        return task_id, TASK_STORAGE_ROOT / "tasks" / task_id / "workspace", task_fds
     except Exception:
+        for descriptor in task_fds.values():
+            os.close(descriptor)
+        task_fds.clear()
         if task_fd >= 0:
             try:
                 _remove_directory_contents(
@@ -179,8 +183,6 @@ def _create_task_workspace_locked() -> tuple[str, Path, int]:
                     pass
         raise
     finally:
-        if workspace_fd >= 0:
-            os.close(workspace_fd)
         if task_fd >= 0:
             os.close(task_fd)
         if tasks_fd >= 0:
@@ -483,7 +485,8 @@ class Sandbox:
         if not shutil.which("bwrap"):
             raise RuntimeError("Bubblewrap is required; refusing host execution")
         self._cgroups = CgroupRoot.for_current_service()
-        self.task_id, self.workspace, self._workspace_fd = _create_task_workspace()
+        self.task_id, self.workspace, self._task_fds = _create_task_workspace()
+        self._workspace_fd = self._task_fds["workspace"]
         self._task_started = False
         self._latest_task_cgroup = None
         self._workspace_deleted = False
@@ -527,9 +530,14 @@ class Sandbox:
             elif path.is_dir():
                 command += ["--ro-bind", str(path), str(path)]
         command += [
-            "--proc", "/proc", "--dev", "/dev", "--size", str(64 * 1024 * 1024), "--tmpfs", "/tmp",
-            "--dir", "/home/relay", "--dir", "/etc",
+            "--proc", "/proc", "--dev", "/dev",
+            "--dir", "/tmp",
+            "--bind-fd", str(self._task_fds["tmp"]), "/tmp",
+            "--dir", "/home/relay",
+            "--bind-fd", str(self._task_fds["home"]), "/home/relay",
+            "--dir", "/etc",
             "--bind-fd", str(self._workspace_fd), "/workspace",
+            "--bind-fd", str(self._task_fds["dev-shm"]), "/dev/shm",
             "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
             "--setenv", "HOME", "/home/relay", "--setenv", "LANG", "C.UTF-8",
             "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
@@ -542,6 +550,8 @@ class Sandbox:
                 if node.is_symlink() or not stat.S_ISCHR(info.st_mode) or os.major(info.st_rdev) != 226:
                     raise RuntimeError("Unexpected GPU render node")
                 command += ["--dev-bind", str(node), str(node)]
+        # These remounts are non-recursive, so task-storage bind mounts stay writable.
+        command += ["--remount-ro", "/dev", "--remount-ro", "/"]
         captured = {"stdout": bytearray(), "stderr": bytearray()}
         truncated = {"stdout": False, "stderr": False}
         limit = 1024 * 1024
@@ -553,7 +563,7 @@ class Sandbox:
         self._latest_task_cgroup = None
         try:
             process = _launch_in_cgroup(
-                [*command, "--", *argv], task, pass_fds=(self._workspace_fd,),
+                [*command, "--", *argv], task, pass_fds=tuple(self._task_fds.values()),
                 env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
             )
 
@@ -655,9 +665,7 @@ class Sandbox:
                 if (not isinstance(task, TaskCgroup) or task.workspace_id != self.task_id or
                         not task.empty or not task.removed):
                     raise RuntimeError("Workspace deletion requires its latest removed task cgroup.")
-            if self._workspace_fd is not None:
-                os.close(self._workspace_fd)
-                self._workspace_fd = None
+            self._close_task_fds()
             _delete_task_workspace(self.task_id)
             self._workspace_deleted = True
         finally:
@@ -667,15 +675,20 @@ class Sandbox:
         if not _TASK_RUN_LOCK.acquire(blocking=False):
             raise RuntimeError("Cannot close a workspace while a Worker task is running.")
         try:
-            if self._workspace_fd is not None:
-                os.close(self._workspace_fd)
-                self._workspace_fd = None
+            self._close_task_fds()
             # Retain the task workspace for result inspection; never clean up by HOME.
         finally:
             _TASK_RUN_LOCK.release()
 
     def __enter__(self):
         return self
+
+    def _close_task_fds(self):
+        for name, descriptor in tuple(self._task_fds.items()):
+            os.close(descriptor)
+            del self._task_fds[name]
+            if name == "workspace":
+                self._workspace_fd = None
 
     def __exit__(self, *exception):
         self.close()
