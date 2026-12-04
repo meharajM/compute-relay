@@ -206,13 +206,34 @@ def _launch_in_cgroup(command: list[str], task: TaskCgroup, *, pass_fds: tuple[i
 
 def _cleanup_task_cgroup(task: TaskCgroup, process: subprocess.Popen | None) -> None:
     error = None
+    cgroup_killed = False
     try:
         task.kill()
+        cgroup_killed = True
     except Exception as caught:
         error = caught
     if process is not None:
+        if not cgroup_killed:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            except OSError as caught:
+                error = error or caught
         try:
             process.wait(timeout=CGROUP_EMPTY_TIMEOUT)
+        except subprocess.TimeoutExpired as caught:
+            error = error or caught
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            except OSError as kill_error:
+                error = error or kill_error
+            try:
+                process.wait(timeout=CGROUP_EMPTY_TIMEOUT)
+            except Exception as wait_error:
+                error = error or wait_error
         except Exception as caught:
             error = error or caught
     try:

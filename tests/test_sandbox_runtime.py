@@ -185,6 +185,36 @@ class CgroupV2Tests(unittest.TestCase):
         task.wait_empty.assert_called_once_with()
         task.remove.assert_called_once_with()
 
+    def test_cgroup_kill_failure_kills_launcher_and_still_checks_empty(self):
+        task = Mock()
+        task.kill.side_effect = OSError("synthetic cgroup.kill failure")
+        process = Mock(pid=12345)
+
+        with self.assertRaisesRegex(OSError, "synthetic cgroup.kill failure"):
+            sandbox_runtime._cleanup_task_cgroup(task, process)
+
+        process.kill.assert_called_once_with()
+        process.wait.assert_called_once_with(timeout=sandbox_runtime.CGROUP_EMPTY_TIMEOUT)
+        task.wait_empty.assert_called_once_with()
+        task.remove.assert_called_once_with()
+
+    def test_wait_timeout_kills_launcher_retries_wait_and_reports_timeout(self):
+        task = Mock()
+        process = Mock(pid=12345)
+        process.wait.side_effect = [
+            subprocess.TimeoutExpired(["trusted-launcher"], sandbox_runtime.CGROUP_EMPTY_TIMEOUT),
+            0,
+        ]
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            sandbox_runtime._cleanup_task_cgroup(task, process)
+
+        task.kill.assert_called_once_with()
+        process.kill.assert_called_once_with()
+        self.assertEqual(process.wait.call_count, 2)
+        task.wait_empty.assert_called_once_with()
+        task.remove.assert_called_once_with()
+
     def test_failed_attach_kills_only_blocked_trusted_launcher(self):
         class FailedAttach:
             def add_process(self, _pid):
