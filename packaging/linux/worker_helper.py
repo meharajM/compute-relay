@@ -25,6 +25,10 @@ MARKER = "# Compute Relay managed worker service"
 RELAY_USER = "compute-relay"
 RELAY_HOME = "/var/lib/compute-relay"
 RELAY_STATE_DIR = "/var/lib/compute-relay-worker"
+RELAY_TASKS_DIR = f"{RELAY_STATE_DIR}/tasks"
+TASK_TMPFS_SIZE = 2 * 1024 * 1024 * 1024
+TASK_TMPFS_INODES = 65536
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 SSHD = "/usr/sbin/sshd"
 SSHD_CONFIG = pathlib.Path("/etc/ssh/sshd_config")
 SSHD_CONFIG_TRUST_ROOT = pathlib.Path("/etc")
@@ -904,7 +908,64 @@ def systemd_quote(value):
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
 
 
-def service_unit(runtime, app):
+def _verify_task_mountpoint(directory_fd, path, *, owner_uid, owner_gid):
+    info = os.fstat(directory_fd)
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != owner_uid or info.st_gid != owner_gid or
+            stat.S_IMODE(info.st_mode) != 0o700):
+        raise RuntimeError("Relay task tmpfs mountpoint must be an empty, private directory.")
+    if os.path.ismount(path):
+        raise RuntimeError("Relay task tmpfs mountpoint is already mounted.")
+    if os.listdir(directory_fd):
+        raise RuntimeError("Relay task tmpfs mountpoint contains data that would be hidden.")
+
+
+def ensure_task_tmpfs_mountpoint(service_uid, service_gid):
+    state_dir = pathlib.Path(RELAY_STATE_DIR)
+    tasks_dir = pathlib.Path(RELAY_TASKS_DIR)
+    if not state_dir.is_absolute() or state_dir.parent != pathlib.Path("/var/lib") or tasks_dir != state_dir / "tasks":
+        raise RuntimeError("Relay task tmpfs paths are not the fixed state paths.")
+    _validate_install_resource(pathlib.Path("/"), state_dir.parent, directory=True, owner_uid=0)
+    parent_fd = os.open(state_dir.parent, _DIRECTORY_FLAGS)
+    state_fd = tasks_fd = -1
+    try:
+        parent_info = os.fstat(parent_fd)
+        if parent_info.st_gid != 0:
+            raise RuntimeError("Relay task state parent must be root-owned.")
+        try:
+            os.mkdir(state_dir.name, 0o700, dir_fd=parent_fd)
+            state_created = True
+        except FileExistsError:
+            state_created = False
+        state_fd = os.open(state_dir.name, _DIRECTORY_FLAGS, dir_fd=parent_fd)
+        state_info = os.fstat(state_fd)
+        if state_created:
+            os.fchown(state_fd, service_uid, service_gid)
+            os.fchmod(state_fd, 0o700)
+            state_info = os.fstat(state_fd)
+        if (not stat.S_ISDIR(state_info.st_mode) or state_info.st_uid != service_uid or
+                state_info.st_gid != service_gid or stat.S_IMODE(state_info.st_mode) != 0o700):
+            raise RuntimeError("Relay Worker state directory has an unexpected owner or mode.")
+        try:
+            os.mkdir(tasks_dir.name, 0o700, dir_fd=state_fd)
+            tasks_created = True
+        except FileExistsError:
+            tasks_created = False
+        tasks_fd = os.open(tasks_dir.name, _DIRECTORY_FLAGS, dir_fd=state_fd)
+        if tasks_created:
+            os.fchown(tasks_fd, 0, 0)
+            os.fchmod(tasks_fd, 0o700)
+        _verify_task_mountpoint(tasks_fd, tasks_dir, owner_uid=0, owner_gid=0)
+    except OSError as error:
+        raise RuntimeError(f"Could not safely prepare Relay task tmpfs mountpoint: {error}") from error
+    finally:
+        if tasks_fd >= 0:
+            os.close(tasks_fd)
+        if state_fd >= 0:
+            os.close(state_fd)
+        os.close(parent_fd)
+
+
+def service_unit(runtime, app, relay_uid, relay_gid):
     return "\n".join((
         MARKER,
         "[Unit]",
@@ -921,6 +982,7 @@ def service_unit(runtime, app):
         f"Environment=HOME={RELAY_STATE_DIR}",
         "StateDirectory=compute-relay-worker",
         "StateDirectoryMode=0700",
+        f"TemporaryFileSystem={RELAY_TASKS_DIR}:size={TASK_TMPFS_SIZE},nr_inodes={TASK_TMPFS_INODES},noswap,nodev,nosuid,mode=0700,uid={relay_uid},gid={relay_gid}",
         "RuntimeDirectory=compute-relay-worker",
         "RuntimeDirectoryMode=0700",
         "Environment=PYTHONDONTWRITEBYTECODE=1",
@@ -948,7 +1010,10 @@ def install_unit(runtime, app):
         current = UNIT.read_text(encoding="utf-8")
         if MARKER not in current:
             raise RuntimeError("A service with Relay's reserved name already exists; it was left unchanged.")
-    content = service_unit(runtime, app)
+    group = _relay_group(create=False)
+    user = _relay_user(group, create=False)
+    ensure_task_tmpfs_mountpoint(user.pw_uid, group.gr_gid)
+    content = service_unit(runtime, app, user.pw_uid, group.gr_gid)
     UNIT.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=UNIT.name + ".", dir=UNIT.parent)
     try:

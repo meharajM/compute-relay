@@ -586,7 +586,9 @@ class LinuxWorkerHelperTests(unittest.TestCase):
         ])
 
     def test_system_service_uses_relay_identity_and_isolates_filesystem_and_network(self):
-        unit = worker_helper.service_unit("/opt/Compute Relay/runtime/bin/python3", "/opt/Compute Relay/app/relay_app.py")
+        unit = worker_helper.service_unit(
+            "/opt/Compute Relay/runtime/bin/python3", "/opt/Compute Relay/app/relay_app.py", 997, 997,
+        )
         self.assertIn("User=compute-relay", unit)
         self.assertIn("Delegate=cpu memory pids", unit)
         self.assertIn("DelegateSubgroup=manager", unit)
@@ -597,6 +599,11 @@ class LinuxWorkerHelperTests(unittest.TestCase):
         self.assertNotEqual(worker_helper.RELAY_STATE_DIR, worker_helper.RELAY_HOME)
         self.assertIn("StateDirectory=compute-relay-worker", unit)
         self.assertIn("StateDirectoryMode=0700", unit)
+        self.assertIn(
+            "TemporaryFileSystem=/var/lib/compute-relay-worker/tasks:size=2147483648,nr_inodes=65536,"
+            "noswap,nodev,nosuid,mode=0700,uid=997,gid=997",
+            unit,
+        )
         self.assertIn("RuntimeDirectory=compute-relay-worker", unit)
         self.assertIn("RuntimeDirectoryMode=0700", unit)
         self.assertIn("Environment=PYTHONDONTWRITEBYTECODE=1", unit)
@@ -610,6 +617,64 @@ class LinuxWorkerHelperTests(unittest.TestCase):
         self.assertIn("RestrictAddressFamilies=AF_INET AF_UNIX", unit)
         self.assertNotIn("AF_INET6", unit)
         self.assertNotIn("%i", unit)
+
+    def test_task_tmpfs_mountpoint_must_be_private_empty_and_unmounted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            mountpoint = Path(directory) / "tasks"
+            mountpoint.mkdir(mode=0o700)
+            descriptor = os.open(mountpoint, worker_helper._DIRECTORY_FLAGS)
+            try:
+                owner_uid, owner_gid = os.geteuid(), os.getegid()
+                worker_helper._verify_task_mountpoint(
+                    descriptor, mountpoint, owner_uid=owner_uid, owner_gid=owner_gid,
+                )
+                with patch.object(worker_helper.os.path, "ismount", return_value=True):
+                    with self.assertRaisesRegex(RuntimeError, "already mounted"):
+                        worker_helper._verify_task_mountpoint(
+                            descriptor, mountpoint, owner_uid=owner_uid, owner_gid=owner_gid,
+                        )
+                (mountpoint / "old-result").write_text("preserve", encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "contains data"):
+                    worker_helper._verify_task_mountpoint(
+                        descriptor, mountpoint, owner_uid=owner_uid, owner_gid=owner_gid,
+                    )
+                (mountpoint / "old-result").unlink()
+                mountpoint.chmod(0o755)
+                with self.assertRaisesRegex(RuntimeError, "private directory"):
+                    worker_helper._verify_task_mountpoint(
+                        descriptor, mountpoint, owner_uid=owner_uid, owner_gid=owner_gid,
+                    )
+                mountpoint.chmod(0o700)
+                with self.assertRaisesRegex(RuntimeError, "private directory"):
+                    worker_helper._verify_task_mountpoint(
+                        descriptor, mountpoint, owner_uid=owner_uid + 1, owner_gid=owner_gid,
+                    )
+            finally:
+                os.close(descriptor)
+
+            outside = Path(directory) / "outside"
+            outside.mkdir(mode=0o700)
+            symlink = Path(directory) / "symlink"
+            symlink.symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(OSError):
+                os.open(symlink, worker_helper._DIRECTORY_FLAGS)
+
+    def test_install_unit_checks_mountpoint_before_replacing_unit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            unit = Path(directory) / "compute-relay-worker.service"
+            original = f"{worker_helper.MARKER}\nold unit\n"
+            unit.write_text(original, encoding="utf-8")
+            with patch.object(worker_helper, "UNIT", unit), \
+                    patch.object(worker_helper, "_relay_group", return_value=type("G", (), {"gr_gid": 997})()), \
+                    patch.object(worker_helper, "_relay_user", return_value=type("U", (), {"pw_uid": 997})()), \
+                    patch.object(
+                        worker_helper, "ensure_task_tmpfs_mountpoint",
+                        side_effect=RuntimeError("unsafe mountpoint"),
+                    ) as preflight:
+                with self.assertRaisesRegex(RuntimeError, "unsafe mountpoint"):
+                    worker_helper.install_unit("/runtime/python3", "/app/relay_app.py")
+            preflight.assert_called_once_with(997, 997)
+            self.assertEqual(unit.read_text(encoding="utf-8"), original)
 
     def test_start_restarts_an_active_service_to_load_updated_worker_code(self):
         commands = []
