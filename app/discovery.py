@@ -172,31 +172,37 @@ class HostScanner:
         self.max_workers = 64
         self._workers: dict[str, dict] = {}
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
-        if self._thread and self._thread.is_alive():
-            return
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            if hasattr(socket, "SO_REUSEPORT"):
-                try:
-                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-                except OSError:
-                    pass
-            sock.settimeout(1.0)
-            sock.bind(("", self.port))
-        except OSError:
-            sock.close()
-            raise
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, args=(sock,), daemon=True)
-        self._thread.start()
+        with self._lifecycle_lock:
+            if self._thread and self._thread.is_alive():
+                return
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if hasattr(socket, "SO_REUSEPORT"):
+                    try:
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                    except OSError:
+                        pass
+                sock.settimeout(1.0)
+                sock.bind(("", self.port))
+                self._stop.clear()
+                thread = threading.Thread(target=self._run, args=(sock,), daemon=True)
+                thread.start()
+            except (OSError, RuntimeError):
+                sock.close()
+                raise
+            self._thread = thread
 
     def stop(self) -> None:
-        self._stop.set()
+        with self._lifecycle_lock:
+            self._stop.set()
+            if self._thread:
+                self._thread.join()
 
     def is_running(self) -> bool:
         return bool(self._thread and self._thread.is_alive() and not self._stop.is_set())

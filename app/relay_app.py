@@ -31,6 +31,7 @@ from app.discovery import HostScanner, WorkerBeacon, get_local_ip, get_ssh_finge
 from app.config_io import atomic_write_json, atomic_write_text, config_lock, read_json_object
 from app import lifecycle
 from app import pairing
+from app.pairing_transfer import HostKeyShare, fetch_host_key
 from app import sandbox_runtime
 from app import worker_credentials
 
@@ -47,6 +48,7 @@ STATE = {
 }
 BEACON = WorkerBeacon()
 SCANNER = HostScanner()
+HOST_KEY_SHARE = HostKeyShare()
 WORKER_CREDENTIAL_OPERATION_LOCK = threading.Lock()
 
 
@@ -204,10 +206,12 @@ HTML = """<!doctype html>
         <div><label for="pairFingerprint">Worker SSH fingerprint</label><input id="pairFingerprint" autocomplete="off" spellcheck="false" placeholder="SHA256:…" aria-describedby="pairFingerprintHelp" /></div>
         <button type="button" class="primary" id="preparePairButton" onclick="prepareWorkerPairing()">Prepare Relay key</button>
         <label class="pair-confirm"><input type="checkbox" id="pairConfirmation" />I compared this Worker SSH fingerprint with its screen.</label>
-        <p class="pair-note muted" id="pairFingerprintHelp">First prepare the key, then copy its public line into the Worker-local approval screen and approve it there. Relay never asks for a Worker account password or installs a key in an owner account.</p>
+        <p class="pair-note muted" id="pairFingerprintHelp">Prepare the key, then share it to the Worker with a short one-time code. Compare its fingerprint on both screens and approve it locally. Relay never asks for a Worker account password or installs a key in an owner account.</p>
         <div class="pair-key"><label for="relayPublicKey">Relay Host public key</label><textarea id="relayPublicKey" rows="3" readonly autocomplete="off" spellcheck="false" placeholder="Prepare the Relay key to show the public line."></textarea></div>
         <button type="button" id="copyRelayPublicKeyButton" onclick="copyRelayPublicKey()" disabled>Copy public key</button>
-        <label class="pair-confirm"><input type="checkbox" id="workerApprovalConfirmation" />I pasted this public key into the Worker app and approved it.</label>
+        <button type="button" id="shareRelayPublicKeyButton" onclick="shareRelayPublicKey()" disabled>Share key for 2 minutes</button>
+        <pre id="relayKeyShareStatus" role="status" aria-live="polite" style="margin-top:10px;">Share the public key to get a short code for the Worker.</pre>
+        <label class="pair-confirm"><input type="checkbox" id="workerApprovalConfirmation" />I compared the Host key fingerprint and approved it on the Worker.</label>
         <button type="button" class="primary" id="pairButton" onclick="verifyWorkerPairing()">Verify after Worker approval</button>
         <p class="pair-note muted">Only <code>worker.status</code> is granted. Task, model, browser, desktop, Git, and A2A capabilities are not ready.</p>
       </div>
@@ -258,7 +262,13 @@ HTML = """<!doctype html>
     </div>
     <section class="card" id="workerCredentialsCard" aria-labelledby="workerCredentialsTitle" hidden>
       <h2 id="workerCredentialsTitle">Approve a Host credential</h2>
-      <p class="muted">Paste the Host’s <code>ssh-ed25519</code> public key. Approval opens the Linux authorization dialog and grants only <code>worker.status</code>. The public key is sent to the fixed local helper; it is not saved in owner settings.</p>
+      <p class="muted">On the Host, choose <b>Share key for 2 minutes</b>. Enter its LAN/VPN address, port, and eight-digit code here. Fetch transfers only the public key over unencrypted HTTP. Compare the fingerprint shown here with the Host screen; do not approve if they differ. Approval grants only <code>worker.status</code>.</p>
+      <div class="target-field"><label for="hostShareAddress">Host LAN/VPN IPv4 address</label><input id="hostShareAddress" autocomplete="off" spellcheck="false" placeholder="192.168.1.10" /></div>
+      <div class="target-field"><label for="hostSharePort">One-time share port</label><input id="hostSharePort" type="number" min="1" max="65535" /></div>
+      <div class="target-field"><label for="hostShareCode">Eight-digit code</label><input id="hostShareCode" inputmode="numeric" autocomplete="one-time-code" maxlength="8" pattern="[0-9]{8}" /></div>
+      <button type="button" id="fetchHostKeyButton" onclick="fetchHostPublicKey()">Fetch Host public key</button>
+      <pre id="hostKeyFingerprintStatus" role="status" aria-live="polite" style="margin-top:10px;">No Host key fetched.</pre>
+      <p class="muted">You can also paste the public key manually.</p>
       <label for="hostPublicKey">Host public key</label>
       <textarea id="hostPublicKey" rows="3" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="ssh-ed25519 AAAA… host-label"></textarea>
       <label class="credential-confirm"><input type="checkbox" id="hostKeyConfirmation" />I checked this Host’s identity and approve this key for this Worker.</label>
@@ -314,6 +324,29 @@ async function loadWorkerCredentials() {
     renderWorkerCredentials(Array.isArray(response.credentials) ? response.credentials : []);
   } catch (error) {
     list.textContent = `Approved Hosts could not be loaded: ${error.message}`;
+  }
+}
+async function fetchHostPublicKey() {
+  const button = document.getElementById('fetchHostKeyButton');
+  const status = document.getElementById('hostKeyFingerprintStatus');
+  button.disabled = true;
+  status.textContent = 'Fetching the public key from the Host…';
+  try {
+    const response = await api('/api/pair/fetch-host-key', {
+      method: 'POST',
+      body: JSON.stringify({
+        host: document.getElementById('hostShareAddress').value.trim(),
+        port: Number(document.getElementById('hostSharePort').value),
+        code: document.getElementById('hostShareCode').value.trim(),
+      }),
+    });
+    document.getElementById('hostPublicKey').value = response.public_key;
+    status.textContent = `Host key fetched. Compare this fingerprint with the Host screen before approval:\n${response.fingerprint}`;
+    document.getElementById('hostKeyConfirmation').checked = false;
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
   }
 }
 async function enrollWorkerCredential() {
@@ -412,9 +445,26 @@ async function prepareWorkerPairing() {
     document.getElementById('relayPublicKey').value = result.public_key;
     document.getElementById('workerApprovalConfirmation').checked = false;
     document.getElementById('copyRelayPublicKeyButton').disabled = false;
-    issue.textContent = 'Public key ready. Copy it into the Worker-local approval screen; then verify here.';
+    document.getElementById('shareRelayPublicKeyButton').disabled = false;
+    issue.textContent = 'Relay key ready. Share it to transfer the public key with a short code.';
   } catch (error) {
     issue.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+async function shareRelayPublicKey() {
+  const button = document.getElementById('shareRelayPublicKeyButton');
+  const status = document.getElementById('relayKeyShareStatus');
+  button.disabled = true;
+  status.textContent = 'Opening a one-time share on this Host…';
+  try {
+    const result = await api('/api/pair/share-start', {
+      method: 'POST', body: JSON.stringify({ confirmed: true }),
+    });
+    status.textContent = `Host address: ${result.host}\nPort: ${result.port}\nOne-time code: ${result.code}\nHost key fingerprint: ${result.fingerprint}\nExpires in ${result.expires_in} seconds. Enter the address, port, and code on the Worker, then compare fingerprints.`;
+  } catch (error) {
+    status.textContent = error.message;
   } finally {
     button.disabled = false;
   }
@@ -445,6 +495,8 @@ function preparePair(host, port, fingerprint, platform) {
   document.getElementById('workerApprovalConfirmation').checked = false;
   document.getElementById('relayPublicKey').value = '';
   document.getElementById('copyRelayPublicKeyButton').disabled = true;
+  document.getElementById('shareRelayPublicKeyButton').disabled = true;
+  document.getElementById('relayKeyShareStatus').textContent = 'Share the public key to get a short code for the Worker.';
   document.getElementById('pairConfirmation').focus();
 }
 async function verifyWorkerPairing() {
@@ -777,6 +829,7 @@ async function refresh() {
         const identity = await api('/api/host-identity');
         document.getElementById('relayPublicKey').value = identity.public_key;
         document.getElementById('copyRelayPublicKeyButton').disabled = false;
+        document.getElementById('shareRelayPublicKeyButton').disabled = false;
       } catch (_error) {
         document.getElementById('relayPublicKey').value = '';
         document.getElementById('copyRelayPublicKeyButton').disabled = true;
@@ -1128,6 +1181,8 @@ def apply_mode(mode: str) -> tuple[bool, str]:
             persist_role_state(mode, STATE["running"])
         except (OSError, ValueError) as error:
             return False, f"Role preference was not saved: {error}"
+        if STATE["mode"] != mode:
+            HOST_KEY_SHARE.stop()
         STATE["mode"] = mode
         return True, f"Selected {mode.title()} mode."
 
@@ -1174,6 +1229,7 @@ def stop_role() -> tuple[bool, str]:
             return False, message
     else:
         SCANNER.stop()
+        HOST_KEY_SHARE.stop()
     try:
         persist_role_state(mode, False)
     except (OSError, ValueError) as error:
@@ -1340,8 +1396,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             credential_routes = {
                 "/api/worker-credentials/enroll", "/api/worker-credentials/revoke",
+                "/api/pair/fetch-host-key",
             }
-            pair_routes = {"/api/pair/prepare", "/api/pair/verify"}
+            pair_routes = {"/api/pair/prepare", "/api/pair/verify", "/api/pair/share-start"}
             max_length = 16 * 1024 if path in credential_routes | pair_routes else 65536
             if length < 0 or length > max_length:
                 raise ValueError("Request is too large")
@@ -1362,6 +1419,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api/worker-credentials/revoke":
             status, response = revoke_worker_credential(payload)
             self._send_json(response, status=status)
+            return
+
+        if path == "/api/pair/fetch-host-key":
+            if platform.system() != "Linux" or STATE["mode"] != "worker":
+                self._send_json({"ok": False, "error": "Host key transfer is available only in Linux Worker mode."}, status=409)
+                return
+            if set(payload) != {"host", "port", "code"}:
+                self._send_json({"ok": False, "error": "Only Host address, transfer port, and one-time code are accepted."}, status=400)
+                return
+            try:
+                result = fetch_host_key(payload.get("host"), payload.get("port"), payload.get("code"))
+            except ValueError as error:
+                self._send_json({"ok": False, "error": str(error)}, status=400)
+                return
+            self._send_json({"ok": True, **result})
             return
 
         if path == "/api/mode":
@@ -1408,6 +1480,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             status=200 if ok else 400)
             return
 
+        if path == "/api/pair/share-start":
+            if STATE["mode"] != "host":
+                self._send_json({"ok": False, "error": "A Host key can be shared only in Host mode."}, status=409)
+                return
+            if set(payload) != {"confirmed"} or payload.get("confirmed") is not True:
+                self._send_json({"ok": False, "error": "Confirm the Host key share request."}, status=400)
+                return
+            try:
+                with config_lock(CONFIG_PATH):
+                    config = read_json_object(CONFIG_PATH)
+                pending = config.get("relay_pairing_pending")
+                if not isinstance(pending, dict):
+                    raise ValueError("Prepare a Worker pairing before sharing the Host key.")
+                identity = pairing.current_host_identity()
+                if identity["identity_file"] != pending.get("identity_file"):
+                    raise ValueError("The prepared Host identity changed. Prepare the Worker pairing again.")
+                result = HOST_KEY_SHARE.start(
+                    identity["public_key"], identity["fingerprint"], get_local_ip(),
+                )
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                self._send_json({"ok": False, "error": str(error)}, status=409)
+                return
+            self._send_json({"ok": True, **result})
+            return
+
         if path == "/api/pair/verify":
             if STATE["mode"] != "host":
                 self._send_json({"ok": False, "error": "Pairing can be verified only in Host mode."}, status=409)
@@ -1416,6 +1513,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": "Only explicit Worker approval confirmation is accepted."}, status=400)
                 return
             ok, message = pairing.verify_worker_pairing(payload.get("confirmed"), config_path=CONFIG_PATH)
+            if ok:
+                HOST_KEY_SHARE.stop()
             self._send_json({"ok": ok, "message": message, "error": None if ok else message},
                             status=200 if ok else 409)
             return
@@ -1954,6 +2053,7 @@ def main() -> int:
     finally:
         BEACON.stop()
         SCANNER.stop()
+        HOST_KEY_SHARE.stop()
         server.server_close()
     return 0
 

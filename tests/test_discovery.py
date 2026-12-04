@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import socket
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -57,8 +60,38 @@ class HostScannerLifecycleTests(unittest.TestCase):
             self.assertTrue(scanner.is_running())
         finally:
             scanner.stop()
-            scanner._thread.join(timeout=2)
         self.assertFalse(scanner.is_running())
+
+    def test_immediate_restart_receives_worker_beacon(self):
+        scanner = HostScanner(port=0)
+        receiving = threading.Event()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as first_socket, \
+             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as restarted_socket, \
+             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            first_receiver = Mock(wraps=first_socket)
+
+            def receive(size):
+                receiving.set()
+                return first_socket.recvfrom(size)
+
+            first_receiver.recvfrom.side_effect = receive
+            with patch.object(discovery.socket, "socket", side_effect=[first_receiver, restarted_socket]):
+                try:
+                    scanner.start()
+                    self.assertTrue(receiving.wait(2))
+                    scanner.stop()
+                    scanner.start()
+                    self.assertTrue(scanner.is_running())
+                    packet = json.dumps({"magic": MAGIC, "hostname": "restart-worker"}).encode()
+                    sender.sendto(packet, ("127.0.0.1", restarted_socket.getsockname()[1]))
+                    deadline = time.monotonic() + 2
+                    workers = scanner.list_workers()
+                    while not workers and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                        workers = scanner.list_workers()
+                    self.assertEqual([worker["hostname"] for worker in workers], ["restart-worker"])
+                finally:
+                    scanner.stop()
 
 
 class WorkerBeaconLifecycleTests(unittest.TestCase):

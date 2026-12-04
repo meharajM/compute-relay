@@ -4,7 +4,7 @@
 
 **Compute Relay currently exposes aggregate Worker status over a paired Relay-only SSH identity.** This source-stage transport cutover is not yet installed or verified against a live Worker. It supports macOS and Linux Hosts with Linux Workers only; Mac and Termux Worker roles are unavailable. Task execution, project/files, Git, models, browser/desktop, process/GPU, and A2A task operations are disabled until their scoped Worker brokers are integrated.
 
-The Host app prepares a Relay-only ed25519 key and pins the Worker SSH fingerprint. The Host user copies the public key into the Worker-local approval screen, explicitly approves it there, then verifies the status-only transport from the Host. Active pairing is saved only after the fixed `compute-relay@host` forced command returns a correlated protocol-v1 status response. No owner-account SSH key or password is used.
+The Host app prepares a Relay-only ed25519 key and pins the Worker SSH fingerprint. The Host can share its public key through a two-minute, one-use LAN/VPN transfer; the Worker fetches it with an eight-digit code. Compare the Host key fingerprint on both screens before explicit Worker-local approval, then verify the status-only transport from the Host. The transfer sends only a public key over HTTP; fingerprint comparison is required before approval. Active pairing is saved only after the fixed `compute-relay@host` forced command returns a correlated protocol-v1 status response. No owner-account SSH key or password is used.
 
 ## How it works
 
@@ -19,7 +19,7 @@ flowchart LR
 
 The current status response contains Worker platform, CPU count/load, memory totals/free memory, root filesystem free space, and sample time. It does not include battery, process command lines, owner paths, or task results. Unsupported MCP calls return `capability_unavailable` locally without starting SSH. The packaged Worker service does not start an A2A listener; the Host browser, Git branch-fetch, task, process, GPU, model, local-agent, and A2A routes are disabled.
 
-For pairing, compare the displayed Worker SSH fingerprint, copy the Host Relay public key to the Worker app, approve it on the Worker, then select **Verify after Worker approval** in Host mode. If authentication fails, the pending pairing remains available for retry and active Worker settings remain unchanged.
+For pairing, compare the displayed Worker SSH fingerprint and prepare the Relay key. On Host, select **Share key for 2 minutes**. On Worker, enter the Host LAN/VPN IPv4 address, share port, and eight-digit code, fetch the key, compare its fingerprint with the Host screen, and approve it locally. Then select **Verify after Worker approval** in Host mode. Manual public-key paste remains available. If authentication fails, the pending pairing remains available for retry and active Worker settings remain unchanged.
 
 `./setup.sh mac` installs the local CLI integration, refreshes the Codex MCP command/args, and installs or updates the Compute Handoff skill. The MCP entry runs Python with `-B` and an absolute path to this checkout's `compute_handoff.py`. Target-based `./setup.sh mac USER@HOST` and Termux pairing are disabled. `doctor.py mac` validates a previously saved Relay pairing through the status transport; it does not perform arbitrary SSH logins.
 
@@ -47,9 +47,9 @@ Open **Compute Relay** from the applications menu. The package installs its requ
 
 If Worker was active during an upgrade, restart it from the app after any running tasks finish. The systemd service can keep its old process until restarted, even though the installed files have been updated.
 
-This repository checkout contains the status-only transport cutover; the latest desktop package has not yet been rebuilt or live-Worker verified. Do not use target-based `./setup.sh mac USER@HOST` or Termux pairing. `./setup.sh mac` installs or refreshes the local CLI integration, Codex MCP command/args, and skill. `doctor.py mac` checks a saved Relay-managed pairing and does not log in to arbitrary SSH targets.
+This checkout contains the status-only transport cutover. Mac Host `0.2.11` is built, signed, installed, and visibly launched; the Linux `0.2.11` package and live Worker pairing are still pending. The physical Worker remains `0.2.10`. Do not use target-based `./setup.sh mac USER@HOST` or Termux pairing. `./setup.sh mac` installs or refreshes the local CLI integration, Codex MCP command/args, and skill. `doctor.py mac` checks a saved Relay-managed pairing and does not log in to arbitrary SSH targets.
 
-No physical Worker was changed during this source development. If run, `./setup.sh worker` may install Python 3 and the OpenSSH server and enable the SSH service; it changes UFW only when explicitly given `--allow-from`. Worker-local credential approval invokes the root helper to enforce the dedicated account's sshd policy, then create or validate the `compute-relay` account and credential registry. This source cutover has not been installed or verified against a live Worker.
+The current Host key-transfer UI has not been installed on the physical Worker. If run, `./setup.sh worker` may install Python 3 and the OpenSSH server and enable the SSH service; it changes UFW only when explicitly given `--allow-from`. Worker-local credential approval invokes the root helper to enforce the dedicated account's sshd policy, then create or validate the `compute-relay` account and credential registry. The short-code transfer and a live status roundtrip still need Worker `0.2.11`.
 
 The desktop app's **AI Agent Integrations** card installs the shared Compute Handoff skill and configures the MCP server for Codex, Claude, VS Code Copilot, OpenCode, or Antigravity. It preserves existing client settings and verifies the MCP server; restart the selected client to load the changes. The app writes to each client's global configuration locations on both macOS and Linux:
 
@@ -91,7 +91,7 @@ The Host doctor uses only the saved Relay-managed identity and pinned known_host
 
 ### Host / Worker status flow
 
-Use the desktop app on macOS or Linux as Host and the packaged Linux app as Worker. Start the Worker from its app, confirm the Worker SSH fingerprint shown on its screen, then prepare a Relay-only Host key. Copy the public key into the Worker-local approval screen, approve it there, and verify from the Host app.
+Use the desktop app on macOS or Linux as Host and the packaged Linux app as Worker. Start the Worker from its app, confirm the Worker SSH fingerprint shown on its screen, then prepare a Relay-only Host key. Share it with the one-time code, fetch it on the Worker, compare the Host key fingerprint on both screens, approve it there, and verify from the Host app.
 
 After verification, the Host status card displays aggregate platform, CPU/load, memory, root filesystem free space, and sample time. The dashboard explicitly marks task capabilities as unavailable. Worker credential enrollment/revocation is shown only in Linux Worker mode. Mac and Termux Worker roles are unavailable until their credential and sandbox brokers are implemented.
 
@@ -105,7 +105,7 @@ The Host routes for task submission, remote files/commands, model inventory, bro
 - SSH uses the configured network. Setup changes UFW rules only when `worker --allow-from MAC_IP` is explicitly supplied; keep SSH restricted to trusted networks.
 - The MCP bridge uses the paired Relay-only identity and pinned Worker host key. The current transport sends only aggregate `worker.status` over SSH stdio; it supplies no remote command.
 - Task execution, files, Git, browser/desktop, models, processes/GPU, and A2A tasks are unavailable until their scoped Worker brokers are integrated.
-- The legacy owner-account pairing and remote shell routes are disabled. The status-only source change has not yet been installed or live-Worker verified.
+- The legacy owner-account pairing and remote shell routes are disabled. The Host status-only change is installed in Mac `0.2.11`; Worker `0.2.11` and live verification remain pending.
 - Codex's configured MCP approval behavior remains in effect; Compute Relay does not disable it.
 
 ## Scope
@@ -124,7 +124,7 @@ Compute Relay currently lets a macOS or Linux Host read aggregate status from an
 
 | Symptom | Check |
 | --- | --- |
-| Host pairing fails | Compare the Worker SSH fingerprint with the Worker screen. Copy the Host Relay public key into the Worker-local approval UI, approve it, then verify from the Host app. Do not use an owner SSH username/password. |
+| Host pairing fails | Compare the Worker SSH fingerprint with the Worker screen. Share the Host key with the two-minute code, fetch it on the Worker, compare the Host key fingerprint on both screens, approve it, then verify from the Host app. Manual paste is also available. Do not use an owner SSH username/password. |
 | Worker status cannot be read | Check the saved Relay pairing, Worker SSH service, Worker-local credential approval, and whether the installed Worker package includes the fixed forced-command dispatcher. |
 | MCP tools do not appear | Restart Codex. Check `~/.codex/config.toml`: `mcp_servers.compute_relay.command` should be the Python executable, and `args` should include `-B`, the absolute path to this checkout's `compute_handoff.py`, `--config`, the config path, and `mcp`. |
 | `Connection refused` | On Mint, run `sudo systemctl status ssh`; confirm the Mac has the current LAN address and the Wi-Fi does not isolate clients. |

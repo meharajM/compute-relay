@@ -308,8 +308,7 @@ def verify_worker_pairing(confirmed: bool, config_path: Path | None = None) -> t
             raise ValueError("Pending Worker fingerprint is invalid; prepare the pairing again.")
         if pending.get("active_snapshot") != _pairing_snapshot(original):
             raise ValueError("Active Worker settings changed after preparation. Prepare the pairing again.")
-        candidate = {
-            **original,
+        pairing_fields = {
             "target": host,
             "ssh_host": host,
             "ssh_port": port,
@@ -321,7 +320,7 @@ def verify_worker_pairing(confirmed: bool, config_path: Path | None = None) -> t
         }
         from compute_handoff import request_worker
         try:
-            response = request_worker(candidate, {"op": "status"})
+            response = request_worker(pairing_fields, {"op": "status"})
         except SystemExit as error:
             raise ValueError(f"Relay key verification failed: {error}") from error
         if not isinstance(response, dict) or response.get("ok") is not True or not isinstance(response.get("status"), dict):
@@ -333,7 +332,7 @@ def verify_worker_pairing(confirmed: bool, config_path: Path | None = None) -> t
             current = read_json_object(config_path)
             if current.get("relay_pairing_pending") != pending or _pairing_snapshot(current) != pending["active_snapshot"]:
                 raise ValueError("Saved Worker settings changed during verification. Review them and retry.")
-            current.update(candidate)
+            current.update(pairing_fields)
             current.pop("relay_pairing_pending", None)
             atomic_write_json(config_path, current, mode=0o600)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
