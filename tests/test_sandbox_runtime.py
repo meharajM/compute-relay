@@ -226,6 +226,54 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
         task_cgroup.remove()
         return task_cgroup
 
+    def test_read_result_requires_latest_removed_cgroup_and_open_workspace(self):
+        task_id, workspace, descriptors = sandbox_runtime._create_task_workspace()
+        with self._sandbox_for_workspace(task_id, workspace, descriptors) as box:
+            result = workspace / sandbox_runtime.TASK_RESULT_NAME
+            data = b"\x00\xffopaque result"
+            result.write_bytes(data)
+            with self.assertRaisesRegex(RuntimeError, "requires the latest removed task cgroup"):
+                box.read_result_artifact()
+            box._task_started = True
+            box._latest_task_cgroup = self._removed_cgroup("0" * 32)
+            with self.assertRaisesRegex(RuntimeError, "requires the latest removed task cgroup"):
+                box.read_result_artifact()
+            box._latest_task_cgroup = self._removed_cgroup(task_id)
+            with sandbox_runtime._TASK_RUN_LOCK:
+                with self.assertRaisesRegex(RuntimeError, "while a Worker task is running"):
+                    box.read_result_artifact()
+            self.assertEqual(box.read_result_artifact(), data)
+            box.delete_workspace()
+            self.assertFalse(workspace.parent.exists())
+            with self.assertRaisesRegex(RuntimeError, "workspace is closed"):
+                box.read_result_artifact()
+
+    def test_read_result_rejects_oversize_links_and_nonregular_files(self):
+        task_id, workspace, descriptors = sandbox_runtime._create_task_workspace()
+        with self._sandbox_for_workspace(task_id, workspace, descriptors) as box:
+            box._task_started = True
+            box._latest_task_cgroup = self._removed_cgroup(task_id)
+            result = workspace / sandbox_runtime.TASK_RESULT_NAME
+            with self.assertRaises(FileNotFoundError):
+                box.read_result_artifact()
+            limit = sandbox_runtime.TASK_RESULT_MAX_BYTES
+            with result.open("wb") as stream:
+                stream.truncate(limit)
+            self.assertEqual(len(box.read_result_artifact()), limit)
+            with result.open("r+b") as stream:
+                stream.truncate(limit + 1)
+            with self.assertRaisesRegex(RuntimeError, "exceeds its size limit"):
+                box.read_result_artifact()
+            result.unlink()
+            fixture = workspace / "sample"
+            fixture.write_bytes(b"sample data")
+            for create in (lambda: result.symlink_to(fixture.name),
+                           lambda: os.link(fixture, result), lambda: os.mkfifo(result)):
+                create()
+                with self.assertRaisesRegex(RuntimeError, "must be a regular file"):
+                    box.read_result_artifact()
+                result.unlink()
+
     def test_delete_requires_latest_removed_cgroup_and_rejects_traversal(self):
         task_id, workspace, descriptors = sandbox_runtime._create_task_workspace()
         box = self._sandbox_for_workspace(task_id, workspace, descriptors)
@@ -763,6 +811,16 @@ class SandboxRuntimeTests(unittest.TestCase):
         workspace = box.workspace
         box.close()
         self.assertTrue(workspace.is_dir())
+
+    def test_sandbox_can_return_an_opaque_result_after_cleanup(self):
+        with Sandbox() as box:
+            result = box.run([
+                "python3", "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(bytes([0, 255, 10]))",
+                sandbox_runtime.TASK_RESULT_NAME,
+            ])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(box.read_result_artifact(), b"\x00\xff\n")
+            box.delete_workspace()
 
     def test_workspace_is_writable_but_owner_files_and_symlinks_are_hidden(self):
         with tempfile.TemporaryDirectory(prefix="relay-owner-probe-") as temporary, Sandbox() as box:

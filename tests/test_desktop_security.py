@@ -7,6 +7,7 @@ import struct
 import tempfile
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
 import unittest
 from urllib.error import HTTPError
@@ -105,6 +106,7 @@ class DesktopBackendSecurityTests(unittest.TestCase):
     def test_worker_credential_approval_is_visible_only_in_worker_mode_and_requires_checkbox(self):
         self.assertIn('id="workerCredentialsCard"', relay_app.HTML)
         self.assertIn('id="hostKeyConfirmation"', relay_app.HTML)
+        self.assertIn('oninput="resetHostKeyReview(', relay_app.HTML)
         self.assertIn("credentialCard.hidden = s.mode !== 'worker' || s.credential_enrollment_supported !== true", relay_app.HTML)
         self.assertIn("worker.platform === 'Linux'", relay_app.HTML)
         self.assertIn("Pairing unavailable for this Worker", relay_app.HTML)
@@ -175,10 +177,15 @@ class DesktopBackendSecurityTests(unittest.TestCase):
     def test_host_key_share_requires_prepared_pairing_and_returns_no_public_key(self):
         headers = {"X-Compute-Relay-Token": self.token}
         payload = {"confirmed": True}
+        with patch.dict(relay_app.STATE, {"mode": "host", "running": False}):
+            status, body = self.post("/api/pair/share-start", payload, headers)
+        self.assertEqual(status, 409)
+        self.assertIn("Start Host", body["error"])
+
         with tempfile.TemporaryDirectory() as directory:
             config_path = pathlib.Path(directory) / "config.json"
             config_path.write_text("{}", encoding="utf-8")
-            with patch.dict(relay_app.STATE, {"mode": "host"}), \
+            with patch.dict(relay_app.STATE, {"mode": "host", "running": True}), \
                  patch.object(relay_app, "CONFIG_PATH", config_path), \
                  patch.object(relay_app.HOST_KEY_SHARE, "start") as start_share:
                 status, body = self.post("/api/pair/share-start", payload, headers)
@@ -189,24 +196,27 @@ class DesktopBackendSecurityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             config_path = pathlib.Path(directory) / "config.json"
             config_path.write_text(json.dumps({
-                "relay_pairing_pending": {"identity_file": "/relay/host-key"},
+                "relay_pairing_pending": {
+                    "identity_file": "/relay/host-key", "host": "100.64.0.12", "ssh_port": 2222,
+                },
             }), encoding="utf-8")
-            with patch.dict(relay_app.STATE, {"mode": "host"}), \
+            with patch.dict(relay_app.STATE, {"mode": "host", "running": True}), \
                  patch.object(relay_app, "CONFIG_PATH", config_path), \
                  patch.object(relay_app.pairing, "current_host_identity", return_value={
                      "identity_file": "/relay/host-key", "public_key": host_public_key(),
                      "fingerprint": "SHA256:host-fingerprint",
                  }), \
-                 patch.object(relay_app, "get_local_ip", return_value="192.168.1.8"), \
+                 patch.object(relay_app, "get_local_ip", return_value="100.64.0.8") as get_ip, \
                  patch.object(relay_app.HOST_KEY_SHARE, "start", return_value={
-                     "host": "192.168.1.8", "port": 49876, "code": "12345678",
+                     "host": "100.64.0.8", "port": 49876, "code": "12345678",
                      "fingerprint": "SHA256:host-fingerprint", "expires_in": 120,
                  }) as start_share:
                 status, body = self.post("/api/pair/share-start", payload, headers)
         self.assertEqual(status, 200)
         self.assertEqual(body["code"], "12345678")
         self.assertNotIn("public_key", body)
-        start_share.assert_called_once()
+        get_ip.assert_called_once_with(("100.64.0.12", 2222))
+        start_share.assert_called_once_with(host_public_key(), "SHA256:host-fingerprint", "100.64.0.8")
 
     def test_worker_key_fetch_is_linux_worker_only_and_validates_request_fields(self):
         headers = {"X-Compute-Relay-Token": self.token}
@@ -267,6 +277,37 @@ class DesktopBackendSecurityTests(unittest.TestCase):
         self.assertEqual(saved["ssh_host"], pending["host"])
         self.assertIs(saved["role_running"], False)
         self.assertNotIn("relay_pairing_pending", saved)
+
+    def test_overlapping_host_start_waits_for_stop_to_persist(self):
+        stopping = threading.Event()
+        start_requested = threading.Event()
+        allow_stop = threading.Event()
+
+        def stop_scanner():
+            stopping.set()
+            self.assertTrue(allow_stop.wait(2))
+
+        def request_start():
+            start_requested.set()
+            return relay_app.start_role()
+
+        with patch.dict(relay_app.STATE, {"mode": "host", "running": True}), \
+                patch.object(relay_app, "SCANNER") as scanner, \
+                patch.object(relay_app, "persist_role_state") as persist, \
+                ThreadPoolExecutor(max_workers=2) as operations:
+            scanner.stop.side_effect = stop_scanner
+            stop = operations.submit(relay_app.stop_role)
+            try:
+                self.assertTrue(stopping.wait(2))
+                start = operations.submit(request_start)
+                self.assertTrue(start_requested.wait(2))
+            finally:
+                allow_stop.set()
+            self.assertTrue(stop.result(timeout=2)[0])
+            self.assertEqual(start.result(timeout=2), (True, "Host is running."))
+            self.assertIs(relay_app.STATE["running"], True)
+        scanner.start.assert_called_once()
+        self.assertEqual(persist.call_args_list, [call("host", False), call("host", True)])
 
     def test_pairing_prepare_rejects_non_linux_worker_platform(self):
         with patch.dict(relay_app.STATE, {"mode": "host"}), \

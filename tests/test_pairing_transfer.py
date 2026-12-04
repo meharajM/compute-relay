@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import base64
+import socket
 import struct
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -42,11 +44,56 @@ class PairingTransferTests(unittest.TestCase):
     def test_three_wrong_codes_exhaust_the_share(self):
         share, _public_key, fingerprint = self._start_local_share()
         data = share.start(host_public_key(), fingerprint, "127.0.0.1")
+        wrong_code = "00000001" if data["code"] == "00000000" else "00000000"
         for _ in range(3):
             with self.assertRaisesRegex(ValueError, "invalid, expired, or already used"):
-                pairing_transfer.fetch_host_key("127.0.0.1", data["port"], "00000000")
+                pairing_transfer.fetch_host_key("127.0.0.1", data["port"], wrong_code)
         with self.assertRaisesRegex(ValueError, "invalid, expired, or already used"):
             pairing_transfer.fetch_host_key("127.0.0.1", data["port"], data["code"])
+
+    def test_stop_rejects_a_previously_accepted_request(self):
+        public_key, fingerprint = validate_ed25519_public_key(" ".join(host_public_key().split()[:2]))
+        share = pairing_transfer.HostKeyShare()
+        self.addCleanup(share.stop)
+        with patch.object(pairing_transfer, "_local_transfer_address", return_value="127.0.0.1"):
+            data = share.start(public_key, fingerprint, "127.0.0.1")
+        handler = pairing_transfer._ShareHandler.__new__(pairing_transfer._ShareHandler)
+        handler.server = share._server
+        handler.path = "/key"
+        handler.headers = {"X-Compute-Relay-Code": data["code"]}
+
+        share.stop()
+
+        with patch.object(handler, "_reply") as reply:
+            handler.do_GET()
+        reply.assert_called_once_with(410)
+
+    def test_connections_are_capped_and_a_deadline_releases_the_slot(self):
+        server = pairing_transfer._ShareHTTPServer(("127.0.0.1", 0), "", "", "", 0, None)
+        self.addCleanup(server.server_close)
+        for _ in range(pairing_transfer._MAX_SHARE_CONNECTIONS):
+            self.assertTrue(server._slots.acquire(blocking=False))
+        with patch.object(server, "shutdown_request") as shutdown_request:
+            server.process_request(None, None)
+        shutdown_request.assert_called_once_with(None)
+
+        finished = threading.Event()
+        accepted, peer = socket.socketpair()
+        with accepted, peer:
+            accepted.settimeout(1)
+
+            def wait_for_request(request, _address):
+                if request.recv(1) == b"":
+                    finished.set()
+
+            with patch.object(server, "finish_request", side_effect=wait_for_request), \
+                 patch.object(pairing_transfer, "_SHARE_CONNECTION_SECONDS", 0.05):
+                thread = threading.Thread(target=server.process_request_thread, args=(accepted, None))
+                thread.start()
+                thread.join(timeout=2)
+            self.assertFalse(thread.is_alive())
+            self.assertTrue(finished.is_set())
+        self.assertTrue(server._slots.acquire(blocking=False))
 
     def test_share_expires_after_its_ttl(self):
         public_key, fingerprint = validate_ed25519_public_key(" ".join(host_public_key().split()[:2]))

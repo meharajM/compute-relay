@@ -21,7 +21,7 @@ Scope: new application and clean installations. No legacy migration, compatibili
 
 Security acceptance is based on the checks below, not a promised numerical score.
 
-**Package B live mount and cleanup acceptance.** The installed service verified the exact 2 GiB/65,536-inode `noswap,nodev,nosuid` tmpfs and removed its readiness workspace. A separate protected system unit used the same runtime and a real 1 MiB/32-inode `noswap` tmpfs. Sandbox writes hit `ENOSPC` at both bounds, and cancellation killed the recorded descendants and removed the task cgroup and workspace. Runtime integration with project tasks, artifact limits, and the hosted isolation gate remain open. [Linux `noswap` privilege check](https://github.com/torvalds/linux/blob/v6.14/mm/shmem.c#L4394-L4400)
+**Package B live mount and cleanup acceptance.** The installed service verified the exact 2 GiB/65,536-inode `noswap,nodev,nosuid` tmpfs and removed its readiness workspace. A separate protected system unit used the same runtime and a real 1 MiB/32-inode `noswap` tmpfs. Sandbox writes hit `ENOSPC` at both bounds, and cancellation killed the recorded descendants and removed the task cgroup and workspace. Runtime integration with project tasks, cancellation reporting, and retention remain open. [Linux `noswap` privilege check](https://github.com/torvalds/linux/blob/v6.14/mm/shmem.c#L4394-L4400)
 
 ## 2. Threat model and limits
 
@@ -93,7 +93,7 @@ Primary areas are `app/sandbox_runtime.py`, `app/sandbox_policy.py`, the Worker 
 - [x] Bound task CPU, memory, swap, processes, output, wall time, and shared task tmpfs bytes/inodes. Source tests passed on both platforms; the physical Worker verified actual delegated cgroup enforcement, the installed tmpfs ceilings, and a separate privileged byte/inode exhaustion canary.
 - [x] Replace unbounded output capture in the standalone primitive with bounded per-stream capture and truncation indicators. This does not enable or protect normal app task routes.
 - [ ] Connect full-cgroup cleanup to task cancellation, disconnect, and resource-limit reporting. The standalone runtime uses the same cleanup on timeout, cancellation, and supervision failure. Physical Linux user- and system-unit tests verified descendant termination and cgroup removal. The unavailable task transport has no disconnect or result-reporting integration.
-- [ ] Implement explicit retention and safe garbage collection for Relay-owned task directories. The standalone primitive preserves one workspace until explicit deletion and blocks another workspace while it remains. Task-scoped artifact limits and any scheduled collection policy remain open. Use task IDs and verified directory handles; never derive cleanup targets from HOME or shell expansion.
+- [ ] Implement explicit retention and safe garbage collection for Relay-owned task directories. The standalone primitive preserves one workspace until explicit deletion and blocks another workspace while it remains. The local result reader opens only the fixed workspace basename, caps opaque bytes at 1 MiB, and requires proof that its latest cgroup was removed. Reserve that output path during project import. Authenticated retrieval, artifact provenance, and scheduled collection remain open.
 
 Acceptance: synthetic files outside the sandbox cannot be read, changed, or deleted through normal paths, traversal, links, descriptors, /proc, or subprocesses. Exhaustion and cancellation tests leave owner data intact and no task processes running.
 
@@ -195,7 +195,7 @@ Use synthetic marker files and disposable task data on the physical Worker. Neve
 | Product functionality | Native app → paired client → native dispatcher → Worker task → validated Host branch/result |
 | Packaging | Clean installation, helper/identity permissions, startup/reboot, update verification, uninstall scope |
 
-CI must distinguish an executed test from a skipped one. Run mandatory Linux isolation tests on a runner with the required features; missing prerequisites must fail that acceptance job. Keep hardware-specific tests explicitly tracked on the physical Worker.
+The required hosted job checks namespace support before running Linux isolation tests and fails if any test skips. Run `47319024954` passed all 45 isolation tests. The job temporarily changes the GitHub runner's AppArmor user namespace setting and restores it after the tests. Keep hardware verification on the physical Worker. [Hosted CI run](https://github.com/meharajM/compute-relay/actions/runs/47319024954)
 
 ## 7. Review and release gates
 
@@ -211,7 +211,7 @@ CI must distinguish an executed test from a skipped one. Run mandatory Linux iso
 ## 8. Immediate next implementation tasks
 
 1. Finish remaining Package B requirements, including full task transport integration, artifact bounds, retention, and cancellation reporting.
-2. Provide an isolation-capable CI runner for the required namespace tests. The physical Worker passed the actual systemd task mount, delegated limits, and descendant cleanup tests.
+2. Keep the required Linux isolation job green on each release candidate. The hosted job passed namespace preflight and all 45 sandbox tests without skips at `89b4561`. The physical Worker passed the earlier systemd task mount, delegated limits, and descendant cleanup checks. [Hosted CI run](https://github.com/meharajM/compute-relay/actions/runs/47319024954)
 3. Implement committed-project import and validated branch export before enabling project tasks.
 4. Add the brokers and sandbox desktop/browser needed for functional parity.
 5. Complete clean-install app integration, security review, and installed-artifact acceptance on the physical Worker.

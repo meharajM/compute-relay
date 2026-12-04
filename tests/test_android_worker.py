@@ -35,12 +35,13 @@ class AndroidWorkerTests(unittest.TestCase):
             self.assertFalse(config_path.exists())
             request.assert_not_called()
 
-    def test_ssh_port_validation_and_legacy_default(self):
+    def test_managed_ssh_port_validation_and_default(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
-            path.write_text(json.dumps({"ssh_host": "worker"}))
+            path.write_text(json.dumps({"managed_pairing": True, "ssh_host": "worker"}))
             self.assertEqual(compute_handoff.load_config(path)["ssh_port"], 22)
             config = compute_handoff.default_config()
+            config["managed_pairing"] = True
             config["ssh_port"] = 8022
             path.write_text(json.dumps(config))
             self.assertEqual(compute_handoff.load_config(path)["ssh_port"], 8022)

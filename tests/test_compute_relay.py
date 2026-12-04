@@ -73,10 +73,10 @@ class ComputeRelayTests(unittest.TestCase):
     def test_status_config_rejects_owner_user_component_before_transport(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
-            path.write_text(json.dumps({"ssh_host": "owner@worker.example"}), encoding="utf-8")
+            path.write_text(json.dumps({"managed_pairing": True, "ssh_host": "owner@worker.example"}), encoding="utf-8")
             with self.assertRaisesRegex(SystemExit, "without a user name"):
                 compute_handoff.load_config(path)
-            path.write_text(json.dumps({"ssh_host": "worker.example."}), encoding="utf-8")
+            path.write_text(json.dumps({"managed_pairing": True, "ssh_host": "worker.example."}), encoding="utf-8")
             self.assertEqual(compute_handoff.load_config(path)["ssh_host"], "worker.example")
 
     def test_cli_symlink_resolves_bundled_worker_source(self):
@@ -446,6 +446,30 @@ class ComputeRelayTests(unittest.TestCase):
             )
         self.assertFalse(result["ok"])
         self.assertEqual(result["code"], "unpaired")
+        start_ssh.assert_not_called()
+
+    def test_mcp_status_ignores_stale_owner_target_when_unpaired(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "config.json"
+            config_path.write_text(json.dumps({
+                "ssh_host": "owner@worker.example", "selected_role": "host", "role_running": True,
+            }), encoding="utf-8")
+            call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "remote_status", "arguments": {}}}
+            output = io.StringIO()
+            response_written = threading.Event()
+
+            def messages():
+                yield json.dumps(call) + "\n"
+                self.assertTrue(response_written.wait(2))
+
+            with patch.object(compute_handoff.subprocess, "Popen") as start_ssh, \
+                    patch("sys.stdin", messages()), patch("sys.stdout", output), \
+                    patch.object(output, "flush", side_effect=response_written.set):
+                compute_handoff.mcp_server(compute_handoff.default_config(), config_path)
+        result = json.loads(output.getvalue())["result"]
+        self.assertTrue(result["isError"])
+        self.assertIn("No Relay-managed Worker pairing is active", result["content"][0]["text"])
         start_ssh.assert_not_called()
 
     def test_mcp_disabled_task_does_not_forward_progress(self):

@@ -38,6 +38,8 @@ TASK_TMPFS_SIZE = 2 * 1024 * 1024 * 1024
 TASK_TMPFS_INODES = 65536
 TASK_ID_RE = r"[0-9a-f]{32}"
 TASK_SUBDIRECTORIES = ("workspace", "tmp", "home", "dev-shm")
+TASK_RESULT_NAME = ".compute-relay-result"
+TASK_RESULT_MAX_BYTES = 1024 * 1024
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _LAUNCHER_CODE = (
     "import os,sys; fd=int(sys.argv[1]); ready=os.read(fd,1); os.close(fd); "
@@ -749,6 +751,44 @@ class Sandbox:
                     if task.empty and task.removed and task.workspace_id == self.task_id:
                         self._latest_task_cgroup = task
 
+    def _has_removed_task_cgroup(self) -> bool:
+        task = self._latest_task_cgroup
+        return (isinstance(task, TaskCgroup) and task.workspace_id == self.task_id and
+                task.empty and task.removed)
+
+    def read_result_artifact(self) -> bytes:
+        """Read the fixed, opaque result after the latest task cgroup was removed."""
+        if not _TASK_RUN_LOCK.acquire(blocking=False):
+            raise RuntimeError("Cannot read a result while a Worker task is running.")
+        try:
+            workspace_fd = self._workspace_fd
+            if workspace_fd is None:
+                raise RuntimeError("Sandbox workspace is closed.")
+            if not self._has_removed_task_cgroup():
+                raise RuntimeError("Result reading requires the latest removed task cgroup.")
+            workspace = os.fstat(workspace_fd)
+            entry = os.stat(TASK_RESULT_NAME, dir_fd=workspace_fd, follow_symlinks=False)
+            if (not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1 or
+                    (entry.st_uid, entry.st_gid, entry.st_dev) !=
+                    (workspace.st_uid, workspace.st_gid, workspace.st_dev)):
+                raise RuntimeError("Task result must be a regular file owned by the workspace with a single link.")
+            if entry.st_size > TASK_RESULT_MAX_BYTES:
+                raise RuntimeError("Task result exceeds its size limit.")
+            fd = os.open(TASK_RESULT_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                         dir_fd=workspace_fd)
+            try:
+                if os.fstat(fd) != entry:
+                    raise RuntimeError("Task result changed while it was opened.")
+                with open(fd, "rb", closefd=False) as stream:
+                    data = stream.read(TASK_RESULT_MAX_BYTES + 1)
+                if len(data) > TASK_RESULT_MAX_BYTES:
+                    raise RuntimeError("Task result exceeds its size limit.")
+                return data
+            finally:
+                os.close(fd)
+        finally:
+            _TASK_RUN_LOCK.release()
+
     def delete_workspace(self) -> None:
         """Delete this workspace only after its latest task cgroup was removed."""
         if not _TASK_RUN_LOCK.acquire(blocking=False):
@@ -756,11 +796,8 @@ class Sandbox:
         try:
             if self._workspace_deleted:
                 raise RuntimeError("Sandbox workspace was already deleted.")
-            if self._task_started:
-                task = self._latest_task_cgroup
-                if (not isinstance(task, TaskCgroup) or task.workspace_id != self.task_id or
-                        not task.empty or not task.removed):
-                    raise RuntimeError("Workspace deletion requires its latest removed task cgroup.")
+            if self._task_started and not self._has_removed_task_cgroup():
+                raise RuntimeError("Workspace deletion requires its latest removed task cgroup.")
             self._close_task_fds()
             _delete_task_workspace(self.task_id)
             self._workspace_deleted = True

@@ -95,6 +95,8 @@ def load_config(path: Path) -> dict[str, Any]:
         raise SystemExit(f"Cannot read config {path}: {exc}")
     if not isinstance(data, dict):
         raise SystemExit("Config root must be a JSON object.")
+    if data.get("managed_pairing") is not True:
+        return data
     try:
         from app.pairing import _host_name
 

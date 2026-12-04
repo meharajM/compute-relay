@@ -89,12 +89,14 @@ def parse_worker_datagram(data: bytes, source_ip: str) -> dict | None:
     }
 
 
-def get_local_ip() -> str:
+def get_local_ip(peer: tuple[str, int] | None = None) -> str:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("8.8.8.8", 80))
+            s.connect(peer or ("8.8.8.8", 80))
             return s.getsockname()[0]
-    except Exception:
+    except OSError as error:
+        if peer is not None:
+            raise ValueError("Could not find a local IPv4 route to the prepared Worker.") from error
         return "127.0.0.1"
 
 
