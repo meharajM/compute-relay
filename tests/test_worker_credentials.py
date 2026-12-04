@@ -35,6 +35,24 @@ def public_key(seed: bytes = b"k" * 32) -> str:
     return "ssh-ed25519 " + base64.b64encode(blob).decode("ascii")
 
 
+def run_worker_protocol(frame, stdout, stderr, **kwargs):
+    read_fd, write_fd = os.pipe()
+    try:
+        remaining = memoryview(frame)
+        while remaining:
+            remaining = remaining[os.write(write_fd, remaining):]
+        os.close(write_fd)
+        write_fd = -1
+        with os.fdopen(read_fd, "rb", buffering=0) as stdin:
+            read_fd = -1
+            return worker_protocol.main(stdin, stdout, stderr, **kwargs)
+    finally:
+        if read_fd >= 0:
+            os.close(read_fd)
+        if write_fd >= 0:
+            os.close(write_fd)
+
+
 class WorkerCredentialTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -532,8 +550,8 @@ class WorkerCredentialTests(unittest.TestCase):
             "operation": "worker.status", "payload": {},
         }).encode() + b"\n"
         output = io.BytesIO()
-        worker_protocol.main(io.BytesIO(status), output, io.StringIO(), credential_id=credential_id,
-                             credential_loader=self.store.load_credential)
+        run_worker_protocol(status, output, io.StringIO(), credential_id=credential_id,
+                            credential_loader=self.store.load_credential)
         status_response = json.loads(output.getvalue())
         self.assertTrue(status_response["ok"])
         self.assertIn("status", status_response["result"])
@@ -542,15 +560,15 @@ class WorkerCredentialTests(unittest.TestCase):
             "operation": "models.list", "payload": {},
         }).encode() + b"\n"
         output = io.BytesIO()
-        worker_protocol.main(io.BytesIO(models), output, io.StringIO(), credential_id=credential_id,
-                             credential_loader=self.store.load_credential)
+        run_worker_protocol(models, output, io.StringIO(), credential_id=credential_id,
+                            credential_loader=self.store.load_credential)
         self.assertEqual(json.loads(output.getvalue())["error"]["code"], "unauthorized")
         self.store.revoke_credential(
             credential_id, runtime="/runtime/python3", dispatcher="/app/worker_protocol.py",
         )
         output = io.BytesIO()
-        worker_protocol.main(io.BytesIO(status), output, io.StringIO(), credential_id=credential_id,
-                             credential_loader=self.store.load_credential)
+        run_worker_protocol(status, output, io.StringIO(), credential_id=credential_id,
+                            credential_loader=self.store.load_credential)
         self.assertEqual(json.loads(output.getvalue())["error"]["code"], "unauthorized")
 
 

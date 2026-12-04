@@ -9,6 +9,7 @@ import os
 import pathlib
 import platform
 import re
+import selectors
 import shutil
 import stat
 import sys
@@ -20,6 +21,7 @@ from typing import Any, BinaryIO, TextIO
 
 MAX_REQUEST_BYTES = 16 * 1024 * 1024
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+REQUEST_READ_TIMEOUT_SECONDS = 15
 MAX_DEPTH = 32
 MAX_OBJECT_MEMBERS = 128
 MAX_ARRAY_ITEMS = 256
@@ -353,6 +355,42 @@ def _load_credential(credential_id: str | None, *, owner_uid: int = 0) -> dict[s
         return None
 
 
+def _read_request_frame(stdin: BinaryIO) -> bytes:
+    try:
+        descriptor = stdin.fileno()
+    except (AttributeError, OSError, ValueError) as error:
+        raise ProtocolError("invalid_request", "Request stream must support deadline reads.") from error
+    if not isinstance(descriptor, int) or descriptor < 0:
+        raise ProtocolError("invalid_request", "Request stream must support deadline reads.")
+
+    deadline = time.monotonic() + REQUEST_READ_TIMEOUT_SECONDS
+    frame = bytearray()
+    with selectors.DefaultSelector() as selector:
+        try:
+            selector.register(descriptor, selectors.EVENT_READ)
+        except (OSError, ValueError) as error:
+            raise ProtocolError("invalid_request", "Request stream must support deadline reads.") from error
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProtocolError("request_timeout", "Request frame timed out.")
+            try:
+                ready = selector.select(remaining)
+            except InterruptedError:
+                continue
+            if not ready:
+                continue
+            try:
+                chunk = os.read(descriptor, min(65536, MAX_REQUEST_BYTES + 1 - len(frame)))
+            except InterruptedError:
+                continue
+            if not chunk:
+                return bytes(frame)
+            frame.extend(chunk)
+            if len(frame) > MAX_REQUEST_BYTES:
+                raise ProtocolError("request_too_large", "Request frame exceeds 16 MiB.")
+
+
 def main(stdin: BinaryIO | None = None, stdout: BinaryIO | None = None,
          stderr: TextIO | None = None, *, credential_id: str | None = None,
          credential_loader=None) -> int:
@@ -360,9 +398,7 @@ def main(stdin: BinaryIO | None = None, stdout: BinaryIO | None = None,
     stdout = stdout or sys.stdout.buffer
     stderr = stderr or sys.stderr
     try:
-        frame = stdin.read(MAX_REQUEST_BYTES + 1)
-        if len(frame) > MAX_REQUEST_BYTES:
-            raise ProtocolError("request_too_large", "Request frame exceeds 16 MiB.")
+        frame = _read_request_frame(stdin)
         request = parse_request_frame(frame)
         if credential_id is None:
             credential_id = _credential_id_from_argv(sys.argv[1:])
