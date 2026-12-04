@@ -42,6 +42,20 @@ class DiscoveryValidationTests(unittest.TestCase):
         self.assertIsNone(parse_worker_datagram(b" " * 4096, "192.0.2.14"))
         self.assertIsNone(parse_worker_datagram(self.packet(), "2001:db8::1"))
 
+    def test_reports_pairing_compatibility_without_trusting_discovery(self):
+        old_worker = parse_worker_datagram(self.packet(), "192.0.2.14")
+        current_worker = parse_worker_datagram(
+            self.packet(credential_enrollment_protocol=discovery.CREDENTIAL_ENROLLMENT_PROTOCOL),
+            "192.0.2.14",
+        )
+        invalid_worker = parse_worker_datagram(
+            self.packet(credential_enrollment_protocol=True), "192.0.2.14",
+        )
+
+        self.assertIsNone(old_worker["credential_enrollment_protocol"])
+        self.assertEqual(current_worker["credential_enrollment_protocol"], 1)
+        self.assertIsNone(invalid_worker["credential_enrollment_protocol"])
+
 
 class HostScannerLifecycleTests(unittest.TestCase):
     def test_bind_failure_is_reported_before_scanner_starts(self):
@@ -95,6 +109,22 @@ class HostScannerLifecycleTests(unittest.TestCase):
 
 
 class WorkerBeaconLifecycleTests(unittest.TestCase):
+    def test_beacon_advertises_worker_credential_enrollment_protocol(self):
+        beacon = WorkerBeacon()
+        beacon._stop = Mock()
+        beacon._stop.is_set.side_effect = [False, True]
+        beacon._stop.wait.return_value = True
+        sock = Mock()
+
+        with patch.object(discovery, "get_local_ip", return_value="192.168.1.2"), \
+                patch.object(discovery, "get_ssh_fingerprint", return_value="SHA256:test"), \
+                patch.object(discovery.socket, "gethostname", return_value="worker"):
+            beacon._run(sock)
+
+        packet = json.loads(sock.sendto.call_args.args[0])
+        self.assertEqual(packet["credential_enrollment_protocol"], 1)
+        sock.close.assert_called_once_with()
+
     def test_start_initializes_broadcast_socket_before_thread_start(self):
         events = []
         sock = Mock()

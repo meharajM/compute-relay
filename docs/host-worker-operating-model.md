@@ -47,6 +47,8 @@ The Host MCP bridge is available only while the Compute Relay app is running in 
 ## Pairing, security, and tunnels
 
 - Discovering an address never grants trust. Pairing requires review of the SSH host fingerprint and explicit approval.
+- Worker discovery advertises a credential-enrollment protocol version. A missing marker is a compatibility warning, not proof that an older Worker cannot pair: Linux Workers remain selectable, and users must check that the Worker app has a Host-approval screen. The prepared Host fingerprint remains visible even if the one-time share cannot open. A manually pasted Host key must be fingerprinted in the Worker app and compared with the Host screen before its approval control is enabled.
+- Pairing progress and errors use dedicated live-status regions rather than the polled role-status message, so background refresh cannot erase the user's current step.
 - The Linux Worker-local credential screen provisions dedicated Relay credentials through the authenticated local app API and the fixed `pkexec` helper. It stores only the server-issued IDs, fingerprint, and `worker.status` grant. The Host status-only cutover consumes the approved Relay identity and does not use owner-account SSH keys or passwords.
 - Use existing system OpenSSH. Preserve the machine's existing keys and SSH configuration; write/remove only Relay's managed key material.
 - All `remote_a2a_*` task operations are unavailable during the status-only cutover. The packaged Worker service starts no A2A HTTP listener or task queue; port 8767 has no Relay endpoint.

@@ -55,6 +55,7 @@ class PackagingConfigTests(unittest.TestCase):
             '["POST /api/worker-credentials/revoke", true]',
             '["POST /api/pair/share-start", true]',
             '["POST /api/pair/fetch-host-key", true]',
+            '["POST /api/pair/inspect-host-key", true]',
         ):
             self.assertIn(route, main)
 

@@ -41,6 +41,7 @@ class PairingTests(unittest.TestCase):
             self.assertEqual(prepared["host"], "192.0.2.8")
             self.assertEqual(prepared["ssh_port"], 2222)
             self.assertEqual(prepared["fingerprint"], FINGERPRINT)
+            self.assertEqual(prepared["host_fingerprint"], pairing._fingerprint(prepared["public_key"]))
             self.assertEqual(Path(prepared["identity_file"]).stat().st_mode & 0o777, 0o600)
             saved = json.loads(config_path.read_text(encoding="utf-8"))
             self.assertEqual({key: saved[key] for key in original}, original)

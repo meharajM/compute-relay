@@ -282,7 +282,8 @@ def prepare_worker_pairing(host: str, port: int, expected_fingerprint: str, conf
                 raise ValueError("Saved Worker settings changed during preparation. Review them and retry.")
             current["relay_pairing_pending"] = pending
             atomic_write_json(config_path, current, mode=0o600)
-        return True, {**host_identity, "host": host, "ssh_port": port, "fingerprint": expected_fingerprint}
+        return True, {**host_identity, "host_fingerprint": host_identity["fingerprint"],
+                      "host": host, "ssh_port": port, "fingerprint": expected_fingerprint}
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return False, str(error) or "Could not prepare a Relay pairing."
 

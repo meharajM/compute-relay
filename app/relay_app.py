@@ -146,13 +146,22 @@ HTML = """<!doctype html>
   .pill.warn { color: var(--warn); border-color: var(--warn-line); background:var(--warn-tint); }
   .pill.err { color: var(--err); border-color: var(--err-line); background:var(--err-tint); }
   .setup-note { margin:12px 0 0; color:var(--muted); font-size:14px; }
-  .pair-form { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto; gap:10px; align-items:end; margin-top:16px; padding-top:16px; border-top:1px solid var(--border); }
-  .pair-form label { margin-top:0; }
-  .pair-form .pair-confirm, .pair-form .pair-note, .pair-form .pair-key { grid-column:1/-1; }
-  .pair-form .pair-confirm { margin:2px 0; font-weight:450; }
-  .pair-form .pair-note { margin:0; }
+  .pairing-flow { display:grid; gap:14px; margin-top:16px; }
+  .pair-step { padding:16px; border:1px solid var(--border); border-radius:10px; background:var(--surface-subtle); }
+  .pair-step h3 { margin:0 0 6px; font-size:15px; }
+  .pair-step p { margin:0 0 12px; max-width:72ch; }
+  .pair-fields { display:grid; grid-template-columns:minmax(0,1fr) 140px; gap:10px; align-items:end; }
+  .pair-fields .target-field, .pair-fields .pair-confirm, .pair-fields button { grid-column:1/-1; }
+  .pair-fields label { margin-top:0; }
+  .pair-confirm { margin:2px 0; font-weight:450; }
+  .pair-actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .pair-key { margin-top:12px; }
+  .pair-key label { margin-top:0; }
+  .pair-status { margin-top:12px; }
+  .pair-step details { margin-top:10px; }
+  .pair-step summary { cursor:pointer; color:var(--accent-strong); font-size:14px; }
   @media (max-width: 700px) { body { padding:18px 16px; } .role-card { align-items:flex-start; flex-direction:column; } .role-actions { width:100%; justify-content:space-between; } .worker-item { align-items:flex-start; flex-direction:column; } }
-  @media (max-width: 560px) { .pair-form { grid-template-columns:1fr; } .pair-form .pair-note, .pair-form .pair-confirm, .pair-form .pair-key { grid-column:auto; } }
+  @media (max-width: 560px) { .pair-fields { grid-template-columns:1fr; } .pair-fields > * { grid-column:1/-1; } }
   @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior:auto !important; animation-duration:.01ms !important; transition-duration:.01ms !important; } }
 </style>
 </head>
@@ -198,22 +207,44 @@ HTML = """<!doctype html>
       <div id="activeWorker" class="muted"></div>
       <button type="button" id="changeWorkerButton" onclick="showWorkerPicker()" hidden>Change worker</button>
       <div id="workerPicker" hidden>
-      <p class="muted">Choose a Linux Worker on this LAN or enter its hostname over your existing VPN. Mac and Termux Worker roles are unavailable during this status-only cutover. Pairing uses a Relay-only key and the fixed <code>compute-relay</code> SSH account.</p>
-      <div id="workersList" class="muted">Scanning local network...</div>
-      <div class="pair-form" role="group" aria-label="Prepare and verify a Relay-only Worker pairing">
-        <div class="target-field"><label for="manualTarget">Worker hostname or IP</label><input id="manualTarget" name="manualTarget" autocomplete="off" spellcheck="false" placeholder="192.168.1.24" oninput="resetWorkerPairingReview()" /></div>
-        <div><label for="manualPort">SSH port</label><input id="manualPort" name="manualPort" type="number" min="1" max="65535" value="22" oninput="resetWorkerPairingReview()" /></div>
-        <div><label for="pairFingerprint">Worker SSH fingerprint</label><input id="pairFingerprint" autocomplete="off" spellcheck="false" placeholder="SHA256:…" aria-describedby="pairFingerprintHelp" oninput="resetWorkerPairingReview()" /></div>
-        <button type="button" class="primary" id="preparePairButton" onclick="prepareWorkerPairing()">Prepare Relay key</button>
-        <label class="pair-confirm"><input type="checkbox" id="pairConfirmation" />I compared this Worker SSH fingerprint with its screen.</label>
-        <p class="pair-note muted" id="pairFingerprintHelp">Prepare the key and start Host to share it with a one-time code. Compare its fingerprint on both screens and approve it locally. Relay never asks for a Worker account password or installs a key in an owner account.</p>
-        <div class="pair-key"><label for="relayPublicKey">Relay Host public key</label><textarea id="relayPublicKey" rows="3" readonly autocomplete="off" spellcheck="false" placeholder="Prepare the Relay key to show the public line."></textarea></div>
-        <button type="button" id="copyRelayPublicKeyButton" onclick="copyRelayPublicKey()" disabled>Copy public key</button>
-        <button type="button" id="shareRelayPublicKeyButton" onclick="shareRelayPublicKey()" disabled>Share key for 2 minutes</button>
-        <pre id="relayKeyShareStatus" role="status" aria-live="polite" style="margin-top:10px;">Share the public key to get a short code for the Worker.</pre>
-        <label class="pair-confirm"><input type="checkbox" id="workerApprovalConfirmation" />I compared the Host key fingerprint and approved it on the Worker.</label>
-        <button type="button" class="primary" id="pairButton" onclick="verifyWorkerPairing()" disabled>Verify after Worker approval</button>
-        <p class="pair-note muted">Only <code>worker.status</code> is granted. Task, model, browser, desktop, Git, and A2A capabilities are not ready.</p>
+      <p class="muted">Pair a Linux Worker with Host-key approval support. Relay uses its own dedicated key and never asks for a Worker account password. Workers that do not advertise pairing support can still be selected; check their screen for Host approval. Mac and Termux Workers are not supported in this status-only release.</p>
+      <div class="pairing-flow" aria-label="Pair a Linux Worker">
+        <section class="pair-step" aria-labelledby="hostPairStep1Title">
+          <h3 id="hostPairStep1Title">1. Choose and confirm the Worker</h3>
+          <p class="muted">Select a compatible Worker below, or enter its address over your VPN. Compare its SSH fingerprint with the one shown on the Worker screen.</p>
+          <div id="workersList" class="muted">Scanning local network...</div>
+          <div class="pair-fields">
+            <div class="target-field"><label for="manualTarget">Worker hostname or IP</label><input id="manualTarget" name="manualTarget" autocomplete="off" spellcheck="false" placeholder="192.168.1.24" oninput="resetWorkerPairingReview()" /></div>
+            <div><label for="manualPort">SSH port</label><input id="manualPort" name="manualPort" type="number" min="1" max="65535" value="22" oninput="resetWorkerPairingReview()" /></div>
+            <div class="target-field"><label for="pairFingerprint">Worker SSH fingerprint</label><input id="pairFingerprint" autocomplete="off" spellcheck="false" placeholder="SHA256:…" oninput="resetWorkerPairingReview()" /></div>
+            <label class="pair-confirm"><input type="checkbox" id="pairConfirmation" />I compared this Worker fingerprint with its screen.</label>
+            <button type="button" class="primary" id="preparePairButton" onclick="prepareWorkerPairing()">Check fingerprint and prepare key</button>
+          </div>
+          <p class="setup-note">Confirm the Worker app shows “Pair with a Host” or “Approve a Host credential.” If neither appears, update and reopen the Linux Worker app.</p>
+        </section>
+        <section class="pair-step" id="hostKeyShareStep" aria-labelledby="hostPairStep2Title" hidden>
+          <h3 id="hostPairStep2Title">2. Share this Host key</h3>
+          <p class="muted">Start Host above, then open a one-time share. On the Worker, enter the address, port, and code shown here. The share expires after two minutes.</p>
+          <pre id="hostKeyFingerprint" class="pair-status" role="status" aria-live="polite"></pre>
+          <div class="pair-actions">
+            <button type="button" class="primary" id="shareRelayPublicKeyButton" onclick="shareRelayPublicKey()" disabled>Open one-time share</button>
+          </div>
+          <pre id="relayKeyShareStatus" class="pair-status" role="status" aria-live="polite">Start Host before opening the share.</pre>
+          <details class="pair-key">
+            <summary>Manual fallback: copy the Host public key</summary>
+            <label for="relayPublicKey">Host public key</label>
+            <textarea id="relayPublicKey" rows="3" readonly autocomplete="off" spellcheck="false" placeholder="The Host public key appears after preparation."></textarea>
+            <button type="button" id="copyRelayPublicKeyButton" onclick="copyRelayPublicKey()" disabled>Copy public key</button>
+            <p class="muted">Paste it into the Worker’s manual key field, then compare the fingerprint before approval.</p>
+          </details>
+        </section>
+        <section class="pair-step" id="hostVerifyStep" aria-labelledby="hostPairStep3Title" hidden>
+          <h3 id="hostPairStep3Title">3. Approve on the Worker, then verify</h3>
+          <p class="muted">On the Worker, compare the Host key fingerprint with the value above and approve it locally. Approval grants only <code>worker.status</code>.</p>
+          <label class="pair-confirm"><input type="checkbox" id="workerApprovalConfirmation" onchange="updateWorkerApprovalState()" />The Worker shows this Host fingerprint and says the Host was approved.</label>
+          <button type="button" class="primary" id="pairButton" onclick="verifyWorkerPairing()" disabled>Verify Worker status</button>
+        </section>
+        <pre id="pairingStatus" class="pair-status" role="status" aria-live="polite">Choose a Worker to begin. Pairing is complete only after status verification succeeds.</pre>
       </div>
       </div>
     </div>
@@ -261,18 +292,31 @@ HTML = """<!doctype html>
       <p class="setup-note">Linux Worker setup uses the graphical authorization dialog for required packages and service setup. Mac and Termux Worker modes are unavailable during this cutover.</p>
     </div>
     <section class="card" id="workerCredentialsCard" aria-labelledby="workerCredentialsTitle" hidden>
-      <h2 id="workerCredentialsTitle">Approve a Host credential</h2>
-      <p class="muted">On the Host, choose <b>Share key for 2 minutes</b>. Enter its LAN/VPN address, port, and eight-digit code here. Fetch transfers only the public key over unencrypted HTTP. Compare the fingerprint shown here with the Host screen; do not approve if they differ. Approval grants only <code>worker.status</code>.</p>
-      <div class="target-field"><label for="hostShareAddress">Host LAN/VPN IPv4 address</label><input id="hostShareAddress" autocomplete="off" spellcheck="false" placeholder="192.168.1.10" /></div>
-      <div class="target-field"><label for="hostSharePort">One-time share port</label><input id="hostSharePort" type="number" min="1" max="65535" /></div>
-      <div class="target-field"><label for="hostShareCode">Eight-digit code</label><input id="hostShareCode" inputmode="numeric" autocomplete="one-time-code" maxlength="8" pattern="[0-9]{8}" /></div>
-      <button type="button" id="fetchHostKeyButton" onclick="fetchHostPublicKey()">Fetch Host public key</button>
-      <pre id="hostKeyFingerprintStatus" role="status" aria-live="polite" style="margin-top:10px;">No Host key fetched.</pre>
-      <p class="muted">You can also paste the public key manually.</p>
-      <label for="hostPublicKey">Host public key</label>
-      <textarea id="hostPublicKey" rows="3" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="hostKeyFingerprintStatus" oninput="resetHostKeyReview('Public key changed. Verify it with the Host before approval.')" placeholder="ssh-ed25519 AAAA… host-label"></textarea>
-      <label class="credential-confirm"><input type="checkbox" id="hostKeyConfirmation" />I checked this Host’s identity and approve this key for this Worker.</label>
-      <button type="button" class="primary" id="approveHostKeyButton" onclick="enrollWorkerCredential()">Approve Host key</button>
+      <h2 id="workerCredentialsTitle">Pair with a Host</h2>
+      <p class="muted">Keep the Host screen open. The Host must be running and sharing its key before you fetch it. If this section is missing, update and reopen the Linux Worker app.</p>
+      <section class="pair-step" aria-labelledby="workerPairStep1Title">
+        <h3 id="workerPairStep1Title">1. Fetch the Host key</h3>
+        <p class="muted">Enter the Host address, share port, and eight-digit code shown on the Host screen. The public key travels over unencrypted HTTP.</p>
+        <div class="pair-fields">
+          <div class="target-field"><label for="hostShareAddress">Host LAN/VPN IPv4 address</label><input id="hostShareAddress" autocomplete="off" spellcheck="false" placeholder="192.168.1.10" /></div>
+          <div><label for="hostSharePort">Share port</label><input id="hostSharePort" type="number" min="1" max="65535" /></div>
+          <div class="target-field"><label for="hostShareCode">Eight-digit code</label><input id="hostShareCode" inputmode="numeric" autocomplete="one-time-code" maxlength="8" pattern="[0-9]{8}" /></div>
+          <button type="button" id="fetchHostKeyButton" onclick="fetchHostPublicKey()">Fetch Host key</button>
+        </div>
+        <pre id="hostKeyFingerprintStatus" class="pair-status" role="status" aria-live="polite">No Host key fetched.</pre>
+        <details>
+          <summary>Manual fallback: paste a Host public key</summary>
+          <label for="hostPublicKey">Host public key</label>
+          <textarea id="hostPublicKey" rows="3" autocomplete="off" autocapitalize="off" spellcheck="false" oninput="resetHostKeyReview('Public key changed. Verify its fingerprint with the Host before approval.')" placeholder="ssh-ed25519 AAAA… host-label"></textarea>
+          <button type="button" id="inspectHostKeyButton" onclick="inspectManualHostKey()">Check fingerprint</button>
+        </details>
+      </section>
+      <section class="pair-step" id="workerKeyApprovalStep" aria-labelledby="workerPairStep2Title" hidden>
+        <h3 id="workerPairStep2Title">2. Compare and approve</h3>
+        <p class="muted">Compare this fingerprint with the Host screen. Do not approve if it differs. Approval grants only <code>worker.status</code>.</p>
+        <label class="pair-confirm"><input type="checkbox" id="hostKeyConfirmation" onchange="updateHostKeyApprovalState()" />I compared the Host fingerprint and approve this Host for worker.status.</label>
+        <button type="button" class="primary" id="approveHostKeyButton" onclick="enrollWorkerCredential()" disabled>Approve Host</button>
+      </section>
       <pre id="workerCredentialStatus" role="status" aria-live="polite" style="margin-top:10px;">No Host key has been approved.</pre>
       <h3>Approved Hosts</h3>
       <div class="muted">Revoke any Host credential from this Worker.</div>
@@ -326,15 +370,48 @@ async function loadWorkerCredentials() {
     list.textContent = `Approved Hosts could not be loaded: ${error.message}`;
   }
 }
+let hostKeyReviewed = false;
 function resetHostKeyReview(message = 'No Host key fetched.') {
   document.getElementById('hostKeyConfirmation').checked = false;
+  hostKeyReviewed = false;
   document.getElementById('hostKeyFingerprintStatus').textContent = message;
+  document.getElementById('workerKeyApprovalStep').hidden = true;
+  updateHostKeyApprovalState();
 }
 function setHostKeyReviewBusy(busy) {
-  for (const id of ['fetchHostKeyButton', 'approveHostKeyButton', 'hostKeyConfirmation']) {
-    document.getElementById(id).disabled = busy;
-  }
+  document.getElementById('fetchHostKeyButton').disabled = busy;
+  document.getElementById('inspectHostKeyButton').disabled = busy;
   document.getElementById('hostPublicKey').readOnly = busy;
+  updateHostKeyApprovalState(busy);
+}
+function updateHostKeyApprovalState(busy = false) {
+  const hasKey = Boolean(document.getElementById('hostPublicKey').value.trim());
+  document.getElementById('hostKeyConfirmation').disabled = busy || !hasKey || !hostKeyReviewed;
+  document.getElementById('approveHostKeyButton').disabled =
+    busy || !hasKey || !hostKeyReviewed || !document.getElementById('hostKeyConfirmation').checked;
+}
+async function inspectManualHostKey() {
+  const keyField = document.getElementById('hostPublicKey');
+  const status = document.getElementById('hostKeyFingerprintStatus');
+  if (!keyField.value.trim()) {
+    resetHostKeyReview('Paste the Host public key first.');
+    return;
+  }
+  setHostKeyReviewBusy(true);
+  status.textContent = 'Checking the pasted Host key…';
+  try {
+    const response = await api('/api/pair/inspect-host-key', {
+      method: 'POST', body: JSON.stringify({ public_key: keyField.value }),
+    });
+    hostKeyReviewed = true;
+    status.textContent = `Host key fingerprint. Compare it with the Host screen before approval:\n${response.fingerprint}`;
+    document.getElementById('workerKeyApprovalStep').hidden = false;
+    updateHostKeyApprovalState();
+  } catch (error) {
+    resetHostKeyReview(`Could not check this Host key: ${error.message}`);
+  } finally {
+    setHostKeyReviewBusy(false);
+  }
 }
 async function fetchHostPublicKey() {
   if (document.getElementById('fetchHostKeyButton').disabled) return;
@@ -353,7 +430,10 @@ async function fetchHostPublicKey() {
       }),
     });
     keyField.value = response.public_key;
+    hostKeyReviewed = true;
     status.textContent = `Host key fetched. Compare this fingerprint with the Host screen before approval:\n${response.fingerprint}`;
+    document.getElementById('workerKeyApprovalStep').hidden = false;
+    updateHostKeyApprovalState();
   } catch (error) {
     status.textContent = error.message;
   } finally {
@@ -443,11 +523,15 @@ async function toggleRole() {
 }
 let pairingDraftRevision = 0;
 let workerPickerOpen = false;
-function setPreparedWorkerKey(publicKey) {
+function setPreparedWorkerKey(publicKey, fingerprint = '') {
+  const prepared = Boolean(publicKey);
   document.getElementById('relayPublicKey').value = publicKey;
-  for (const id of ['copyRelayPublicKeyButton', 'shareRelayPublicKeyButton', 'pairButton']) {
-    document.getElementById(id).disabled = !publicKey;
-  }
+  document.getElementById('hostKeyFingerprint').textContent = prepared ? `Host key fingerprint:\n${fingerprint}` : '';
+  document.getElementById('hostKeyShareStep').hidden = !prepared;
+  document.getElementById('hostVerifyStep').hidden = !prepared;
+  document.getElementById('copyRelayPublicKeyButton').disabled = !prepared;
+  document.getElementById('shareRelayPublicKeyButton').disabled = !prepared;
+  updateWorkerApprovalState();
 }
 function resetWorkerPairingReview() {
   pairingDraftRevision++;
@@ -455,31 +539,36 @@ function resetWorkerPairingReview() {
   document.getElementById('workerApprovalConfirmation').checked = false;
   setPreparedWorkerKey('');
   document.getElementById('relayKeyShareStatus').textContent = 'Share the public key to get a short code for the Worker.';
+  document.getElementById('pairingStatus').textContent = 'Worker details changed. Compare the fingerprint and prepare the key again.';
+}
+function updateWorkerApprovalState() {
+  document.getElementById('pairButton').disabled =
+    !document.getElementById('relayPublicKey').value || !document.getElementById('workerApprovalConfirmation').checked;
 }
 async function prepareWorkerPairing() {
   const button = document.getElementById('preparePairButton');
-  const issue = document.getElementById('roleIssue');
+  const status = document.getElementById('pairingStatus');
   const host = document.getElementById('manualTarget').value.trim();
   const port = Number(document.getElementById('manualPort').value);
   const fingerprint = document.getElementById('pairFingerprint').value.trim();
   if (!document.getElementById('pairConfirmation').checked) {
-    issue.textContent = 'Compare the Worker fingerprint with its screen and confirm before preparing.';
+    status.textContent = 'Compare the Worker fingerprint with its screen, then check the confirmation box.';
     return;
   }
   resetWorkerPairingReview();
   const revision = pairingDraftRevision;
   button.disabled = true;
-  issue.textContent = 'Checking the Worker fingerprint and preparing the Relay public key…';
+  status.textContent = 'Checking the Worker fingerprint and preparing the Host key…';
   try {
     const result = await api('/api/pair/prepare', {
       method: 'POST',
       body: JSON.stringify({ host, ssh_port: port, fingerprint, confirmed: true, worker_platform: 'Linux' }),
     });
     if (revision !== pairingDraftRevision) return;
-    setPreparedWorkerKey(result.public_key);
-    issue.textContent = 'Relay key ready. Share it to transfer the public key with a short code.';
+    setPreparedWorkerKey(result.public_key, result.host_fingerprint);
+    status.textContent = 'Worker fingerprint verified. Keep Host running, then open the one-time share in step 2.';
   } catch (error) {
-    if (revision === pairingDraftRevision) issue.textContent = error.message;
+    if (revision === pairingDraftRevision) status.textContent = `Could not prepare pairing: ${error.message}`;
   } finally {
     button.disabled = false;
   }
@@ -495,7 +584,7 @@ async function shareRelayPublicKey() {
       method: 'POST', body: JSON.stringify({ confirmed: true }),
     });
     if (revision === pairingDraftRevision) {
-      status.textContent = `Host address: ${result.host}\nPort: ${result.port}\nOne-time code: ${result.code}\nHost key fingerprint: ${result.fingerprint}\nExpires in ${result.expires_in} seconds. Enter the address, port, and code on the Worker, then compare fingerprints.`;
+      status.textContent = `On the Worker, enter:\nHost address: ${result.host}\nShare port: ${result.port}\nOne-time code: ${result.code}\n\nThen compare this Host fingerprint before approval:\n${result.fingerprint}\n\nShare expires in ${result.expires_in} seconds.`;
     }
   } catch (error) {
     if (revision === pairingDraftRevision) status.textContent = error.message;
@@ -505,39 +594,40 @@ async function shareRelayPublicKey() {
 }
 async function copyRelayPublicKey() {
   const key = document.getElementById('relayPublicKey');
-  const issue = document.getElementById('roleIssue');
+  const status = document.getElementById('pairingStatus');
   if (!key.value) return;
   key.focus();
   key.select();
   try {
     await navigator.clipboard.writeText(key.value);
-    issue.textContent = 'Relay public key copied. Paste it into the Worker-local approval screen.';
+    status.textContent = 'Host public key copied. Paste it into the Worker’s manual key field, then compare the full key.';
   } catch (_error) {
     document.execCommand('copy');
-    issue.textContent = 'Relay public key selected. Copy it and paste it into the Worker-local approval screen.';
+    status.textContent = 'Host public key selected. Copy it into the Worker’s manual key field, then compare the full key.';
   }
 }
 function preparePair(host, port, fingerprint, platform) {
   if (platform !== 'Linux') {
-    document.getElementById('roleIssue').textContent = 'Only Linux Workers are available for this status-only pairing flow; Mac and Termux Workers are not supported yet.';
+    document.getElementById('pairingStatus').textContent = 'Only Linux Workers are supported for this status-only pairing flow. Mac and Termux Workers are not available yet.';
     return;
   }
   resetWorkerPairingReview();
   document.getElementById('manualTarget').value = host;
   document.getElementById('manualPort').value = String(port);
   document.getElementById('pairFingerprint').value = /^SHA256:[A-Za-z0-9+/]{20,50}$/.test(fingerprint) ? fingerprint : '';
+  document.getElementById('pairingStatus').textContent = 'Worker selected. Compare the fingerprint above with the Worker screen.';
   document.getElementById('pairConfirmation').focus();
 }
 async function verifyWorkerPairing() {
   const button = document.getElementById('pairButton');
-  const issue = document.getElementById('roleIssue');
+  const status = document.getElementById('pairingStatus');
   const revision = pairingDraftRevision;
   if (!document.getElementById('workerApprovalConfirmation').checked) {
-    issue.textContent = 'Confirm that you approved this Relay key on the Worker first.';
+    status.textContent = 'Confirm that the Worker approved the matching Host fingerprint first.';
     return;
   }
   button.disabled = true;
-  issue.textContent = 'Verifying the approved Relay key over the fixed status-only transport…';
+  status.textContent = 'Verifying the approved key by requesting worker.status…';
   try {
     const result = await api('/api/pair/verify', {
       method: 'POST', body: JSON.stringify({ confirmed: true }),
@@ -546,14 +636,14 @@ async function verifyWorkerPairing() {
     workerPickerOpen = false;
     resetWorkerPairingReview();
     await refresh();
-    issue.textContent = result.message || 'Relay identity verified. Only worker.status is enabled; task capabilities are not ready. Keep the Compute Relay app running in Host mode to use MCP worker.status.';
+    status.textContent = result.message || 'Worker status verified. Keep Compute Relay running in Host mode to use worker.status.';
   } catch (error) {
-    if (revision === pairingDraftRevision) issue.textContent = error.message;
+    if (revision === pairingDraftRevision) status.textContent = `Pairing is not verified: ${error.message}`;
   } finally {
     if (revision === pairingDraftRevision) button.disabled = false;
   }
 }
-function appendWorkerCard(container, { hostname, subtitle, fingerprint, onPair }) {
+function appendWorkerCard(container, { hostname, subtitle, fingerprint, onPair, unavailableText }) {
   const card = document.createElement('div');
   card.className = 'worker-item';
   const details = document.createElement('div');
@@ -581,7 +671,7 @@ function appendWorkerCard(container, { hostname, subtitle, fingerprint, onPair }
   } else {
     const unavailable = document.createElement('span');
     unavailable.className = 'muted';
-    unavailable.textContent = 'Pairing unavailable for this Worker';
+    unavailable.textContent = unavailableText || 'Pairing unavailable for this Worker';
     actions.append(unavailable);
   }
   card.append(actions);
@@ -599,13 +689,18 @@ function renderWorkerList(container, workers) {
   for (const worker of workers) {
     if (typeof worker.ip !== 'string' || typeof worker.hostname !== 'string') continue;
     const port = Number.isInteger(worker.ssh_port) && worker.ssh_port >= 1 && worker.ssh_port <= 65535 ? worker.ssh_port : 22;
+    const linuxWorker = worker.platform === 'Linux';
+    const pairingSupported = worker.credential_enrollment_protocol === 1;
     appendWorkerCard(container, {
       hostname: worker.hostname,
-      subtitle: `${String(worker.platform || 'Linux')} · ${worker.ip} · SSH ${port}`,
+      subtitle: `${String(worker.platform || 'Linux')} · ${worker.ip} · SSH ${port}${linuxWorker && !pairingSupported ? ' · Pairing support not advertised; check Worker approval screen' : ''}`,
       fingerprint: String(worker.fingerprint || 'unknown'),
-      onPair: worker.platform === 'Linux'
+      onPair: linuxWorker
         ? () => preparePair(worker.ip, port, String(worker.fingerprint || ''), worker.platform)
         : null,
+      unavailableText: linuxWorker
+        ? 'No pairing support advertised; update Worker or use a compatible manual address'
+        : 'Pairing requires a Linux Worker',
     });
   }
 }
@@ -864,7 +959,7 @@ async function refresh() {
           document.getElementById('manualTarget').value = s.pairing_pending_host;
           document.getElementById('manualPort').value = String(s.pairing_pending_port || 22);
           document.getElementById('pairFingerprint').value = s.pairing_pending_fingerprint || '';
-          setPreparedWorkerKey(identity.public_key);
+          setPreparedWorkerKey(identity.public_key, identity.fingerprint);
         }
       } catch (_error) {
         if (pairingDraftRevision === 0) setPreparedWorkerKey('');
@@ -1472,7 +1567,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             credential_routes = {
                 "/api/worker-credentials/enroll", "/api/worker-credentials/revoke",
-                "/api/pair/fetch-host-key",
+                "/api/pair/fetch-host-key", "/api/pair/inspect-host-key",
             }
             pair_routes = {"/api/pair/prepare", "/api/pair/verify", "/api/pair/share-start"}
             max_length = 16 * 1024 if path in credential_routes | pair_routes else 65536
@@ -1495,6 +1590,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api/worker-credentials/revoke":
             status, response = revoke_worker_credential(payload)
             self._send_json(response, status=status)
+            return
+
+        if path == "/api/pair/inspect-host-key":
+            if platform.system() != "Linux" or STATE["mode"] != "worker":
+                self._send_json({"ok": False, "error": "Host key review is available only in Linux Worker mode."}, status=409)
+                return
+            if set(payload) != {"public_key"}:
+                self._send_json({"ok": False, "error": "Only one Host public key is accepted."}, status=400)
+                return
+            try:
+                _, fingerprint = _normalize_host_public_key(payload.get("public_key"))
+            except ValueError as error:
+                self._send_json({"ok": False, "error": str(error)}, status=400)
+                return
+            self._send_json({"ok": True, "fingerprint": fingerprint})
             return
 
         if path == "/api/pair/fetch-host-key":

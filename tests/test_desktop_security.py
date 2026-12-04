@@ -3,7 +3,9 @@ from __future__ import annotations
 import base64
 import json
 import pathlib
+import shutil
 import struct
+import subprocess
 import tempfile
 import threading
 import uuid
@@ -106,18 +108,58 @@ class DesktopBackendSecurityTests(unittest.TestCase):
     def test_worker_credential_approval_is_visible_only_in_worker_mode_and_requires_checkbox(self):
         self.assertIn('id="workerCredentialsCard"', relay_app.HTML)
         self.assertIn('id="hostKeyConfirmation"', relay_app.HTML)
+        self.assertIn('id="inspectHostKeyButton"', relay_app.HTML)
+        self.assertIn("hostKeyReviewed || !document.getElementById('hostKeyConfirmation').checked", relay_app.HTML)
         self.assertIn('oninput="resetHostKeyReview(', relay_app.HTML)
         self.assertIn("credentialCard.hidden = s.mode !== 'worker' || s.credential_enrollment_supported !== true", relay_app.HTML)
-        self.assertIn("worker.platform === 'Linux'", relay_app.HTML)
+        self.assertIn("worker.credential_enrollment_protocol === 1", relay_app.HTML)
         self.assertIn("Pairing unavailable for this Worker", relay_app.HTML)
         self.assertIn("Check the approval box after verifying this Host key.", relay_app.HTML)
         self.assertIn("window.confirm(`Revoke Worker credential", relay_app.HTML)
         self.assertIn("worker_mode_supported", relay_app.HTML)
         self.assertIn("Worker mode is unavailable on this platform", relay_app.HTML)
         self.assertIn("approved Relay credentials remain authorized for worker.status until explicitly revoked here", relay_app.HTML)
-        self.assertIn("Share key for 2 minutes", relay_app.HTML)
+        self.assertIn('id="hostKeyShareStep"', relay_app.HTML)
+        self.assertIn('id="hostVerifyStep"', relay_app.HTML)
+        self.assertIn("Open one-time share", relay_app.HTML)
         self.assertIn("Eight-digit code", relay_app.HTML)
         self.assertIn("Compare this fingerprint with the Host screen", relay_app.HTML)
+        self.assertIn('id="pairingStatus" class="pair-status" role="status" aria-live="polite"', relay_app.HTML)
+        self.assertIn("Worker details changed. Compare the fingerprint and prepare the key again.", relay_app.HTML)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for UI behavior checks")
+    def test_pairing_ui_accepts_older_worker_and_shows_host_fingerprint(self):
+        script = relay_app.HTML.split("<script>", 1)[1].split("</script>", 1)[0]
+        setup = script[script.index("function setPreparedWorkerKey"):script.index("async function prepareWorkerPairing")]
+        cards = script[script.index("function appendWorkerCard"):script.index("function showWorkerPicker")]
+        check = r"""
+const assert = require('assert');
+const elements = {};
+function element() {
+  return {style: {}, children: [], value: '', checked: false,
+    append(...items) { this.children.push(...items); },
+    replaceChildren() { this.children = []; },
+    addEventListener(name, callback) { this[name] = callback; }};
+}
+const document = {getElementById(id) { return elements[id] ||= element(); }, createElement: element};
+let pairingDraftRevision = 0;
+let selected = false;
+function preparePair() { selected = true; }
+"""
+        check += setup + cards + r"""
+setPreparedWorkerKey('public-key', 'SHA256:host-fingerprint');
+assert.match(elements.hostKeyFingerprint.textContent, /SHA256:host-fingerprint/);
+setPreparedWorkerKey('');
+assert.strictEqual(elements.hostKeyFingerprint.textContent, '');
+const list = element();
+renderWorkerList(list, [{hostname: 'older', ip: '192.0.2.8', platform: 'Linux', ssh_port: 22}]);
+const [details, actions] = list.children[0].children;
+assert.match(details.children[1].textContent, /Pairing support not advertised/);
+assert.strictEqual(actions.children[0].textContent, 'Pair Worker');
+actions.children[0].click();
+assert.strictEqual(selected, true);
+"""
+        subprocess.run([shutil.which("node"), "-e", check], check=True, capture_output=True, text=True)
 
     def test_non_linux_platform_cannot_select_or_start_worker_mode(self):
         with patch.object(relay_app.platform, "system", return_value="Darwin"), \
@@ -245,6 +287,37 @@ class DesktopBackendSecurityTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("Only Host address", body["error"])
         fetch.assert_not_called()
+
+    def test_manual_host_key_review_returns_fingerprint_without_enrolling(self):
+        headers = {"X-Compute-Relay-Token": self.token}
+        key = host_public_key()
+        with patch.dict(relay_app.STATE, {"mode": "host"}), \
+             patch.object(relay_app.platform, "system", return_value="Linux"):
+            status, body = self.post("/api/pair/inspect-host-key", {"public_key": key}, headers)
+        self.assertEqual(status, 409)
+        self.assertIn("Linux Worker mode", body["error"])
+
+        with patch.dict(relay_app.STATE, {"mode": "worker"}), \
+             patch.object(relay_app.platform, "system", return_value="Linux"):
+            status, body = self.post("/api/pair/inspect-host-key", {"public_key": key}, headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["fingerprint"], relay_app._normalize_host_public_key(key)[1])
+
+        with patch.dict(relay_app.STATE, {"mode": "worker"}), \
+             patch.object(relay_app.platform, "system", return_value="Linux"):
+            status, body = self.post("/api/pair/inspect-host-key", {
+                "public_key": "ssh-rsa invalid",
+            }, headers)
+        self.assertEqual(status, 400)
+        self.assertIn("ssh-ed25519", body["error"])
+
+        with patch.dict(relay_app.STATE, {"mode": "worker"}), \
+             patch.object(relay_app.platform, "system", return_value="Linux"):
+            status, body = self.post("/api/pair/inspect-host-key", {
+                "public_key": key, "confirmed": True,
+            }, headers)
+        self.assertEqual(status, 400)
+        self.assertIn("Only one Host public key", body["error"])
 
     def test_pairing_verification_preserves_host_stop_completed_during_status(self):
         headers = {"X-Compute-Relay-Token": self.token}

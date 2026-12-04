@@ -15,6 +15,7 @@ import time
 
 DISCOVERY_PORT = 45454
 MAGIC = "compute-relay-v1"
+CREDENTIAL_ENROLLMENT_PROTOCOL = 1
 
 
 def worker_ssh_port() -> int:
@@ -77,6 +78,10 @@ def parse_worker_datagram(data: bytes, source_ip: str) -> dict | None:
     worker_platform = msg.get("platform", "Linux")
     if not isinstance(worker_platform, str) or len(worker_platform) > 64:
         worker_platform = "Linux"
+    enrollment_protocol = msg.get("credential_enrollment_protocol")
+    if (isinstance(enrollment_protocol, bool) or not isinstance(enrollment_protocol, int)
+            or not 1 <= enrollment_protocol <= 255):
+        enrollment_protocol = None
     return {
         "magic": MAGIC,
         "hostname": hostname,
@@ -85,6 +90,7 @@ def parse_worker_datagram(data: bytes, source_ip: str) -> dict | None:
         "ssh_port": ssh_port,
         "platform": worker_platform,
         "fingerprint": fingerprint,
+        "credential_enrollment_protocol": enrollment_protocol,
         "last_seen": time.time(),
     }
 
@@ -154,6 +160,7 @@ class WorkerBeacon:
                     "platform": worker_platform(),
                     "ssh_port": self.ssh_port,
                     "fingerprint": get_ssh_fingerprint(),
+                    "credential_enrollment_protocol": CREDENTIAL_ENROLLMENT_PROTOCOL,
                     "ts": time.time(),
                 }).encode("utf-8")
                 try:
