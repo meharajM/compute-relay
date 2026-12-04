@@ -842,7 +842,9 @@ else:
             popen.assert_not_called()
 
     def test_readiness_runs_inside_the_sandbox_and_removes_its_workspace(self):
-        sandbox_runtime.validate_worker_sandbox()
+        with patch.object(sandbox_runtime, "validate_bubblewrap_version") as version_check:
+            sandbox_runtime.validate_worker_sandbox()
+        version_check.assert_called_once_with()
         self.assertEqual(list((self.state_directory / "tasks").iterdir()), [])
 
     def test_task_filter_allows_normal_threads_and_blocks_namespace_changes(self):
