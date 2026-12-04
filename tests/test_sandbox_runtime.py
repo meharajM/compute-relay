@@ -41,6 +41,39 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
         finally:
             os.close(descriptor)
 
+    def test_only_one_workspace_can_exist_until_explicit_deletion(self):
+        start = threading.Barrier(3)
+        results, errors = [], []
+
+        def create_workspace():
+            start.wait(3)
+            try:
+                results.append(sandbox_runtime._create_task_workspace())
+            except Exception as error:
+                errors.append(error)
+
+        creators = [threading.Thread(target=create_workspace) for _ in range(2)]
+        for creator in creators:
+            creator.start()
+        start.wait(3)
+        for creator in creators:
+            creator.join(5)
+        self.assertTrue(all(not creator.is_alive() for creator in creators))
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(errors), 1)
+        self.assertRegex(str(errors[0]), "undeleted Relay task workspace")
+
+        task_id, workspace, descriptor = results[0]
+        box = self._sandbox_for_workspace(task_id, workspace, descriptor)
+        box.close()  # Closing preserves the result and still occupies the task root.
+        with self.assertRaisesRegex(RuntimeError, "undeleted Relay task workspace"):
+            sandbox_runtime._create_task_workspace()
+        box.delete_workspace()
+
+        next_id, next_workspace, next_descriptor = sandbox_runtime._create_task_workspace()
+        next_box = self._sandbox_for_workspace(next_id, next_workspace, next_descriptor)
+        next_box.delete_workspace()
+
     def test_task_directory_rejects_device_changes(self):
         task_id, _workspace, descriptor = sandbox_runtime._create_task_workspace()
         os.close(descriptor)
@@ -101,9 +134,29 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
         self.assertEqual(sentinel.read_text(encoding="utf-8"), "unchanged")
         self.assertEqual(list((self.state_directory / "tasks").iterdir()), [])
 
-    def test_delete_requires_matching_empty_cgroup_and_rejects_traversal(self):
+    def _sandbox_for_workspace(self, task_id, workspace, descriptor):
+        box = Sandbox.__new__(Sandbox)
+        box.task_id = task_id
+        box.workspace = workspace
+        box._workspace_fd = descriptor
+        box._task_started = False
+        box._latest_task_cgroup = None
+        box._workspace_deleted = False
+        return box
+
+    def _removed_cgroup(self, task_id):
+        cgroup_path = Path(self.temporary.name) / f"cgroup-{task_id}"
+        cgroup_path.mkdir(mode=0o700)
+        (cgroup_path / "cgroup.events").write_text("populated 0\n", encoding="ascii")
+        task_cgroup = TaskCgroup(cgroup_path, task_id)
+        task_cgroup.wait_empty()
+        (cgroup_path / "cgroup.events").unlink()
+        task_cgroup.remove()
+        return task_cgroup
+
+    def test_delete_requires_latest_removed_cgroup_and_rejects_traversal(self):
         task_id, workspace, descriptor = sandbox_runtime._create_task_workspace()
-        os.close(descriptor)
+        box = self._sandbox_for_workspace(task_id, workspace, descriptor)
         outside = Path(self.temporary.name) / "outside"
         outside.mkdir(mode=0o700)
         sentinel = outside / "sentinel"
@@ -115,27 +168,196 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
         restricted.chmod(0)
 
         with self.assertRaises(ValueError):
-            sandbox_runtime.delete_task_workspace_after_empty("../outside", SimpleNamespace(
-                workspace_id="../outside", empty=True,
-            ))
+            sandbox_runtime._delete_task_workspace("../outside")
         cgroup_path = Path(self.temporary.name) / "cgroup"
         cgroup_path.mkdir(mode=0o700)
         cgroup_events = cgroup_path / "cgroup.events"
         cgroup_events.write_text("populated 1\n", encoding="ascii")
         task_cgroup = TaskCgroup(cgroup_path, task_id)
+        box._task_started = True
+        box._latest_task_cgroup = task_cgroup
         with self.assertRaises(RuntimeError):
-            sandbox_runtime.delete_task_workspace_after_empty(task_id, task_cgroup)
+            box.delete_workspace()
         cgroup_events.write_text("populated 0\n", encoding="ascii")
         task_cgroup.wait_empty()
-        other_task_cgroup = TaskCgroup(cgroup_path, "0" * 32)
-        other_task_cgroup.wait_empty()
         with self.assertRaises(RuntimeError):
-            sandbox_runtime.delete_task_workspace_after_empty(task_id, other_task_cgroup)
+            task_cgroup.add_process(1234)
+        other_task_cgroup = self._removed_cgroup("0" * 32)
+        box._latest_task_cgroup = other_task_cgroup
+        with self.assertRaises(RuntimeError):
+            box.delete_workspace()
         self.assertTrue(workspace.is_dir())
 
-        sandbox_runtime.delete_task_workspace_after_empty(task_id, task_cgroup)
+        cgroup_events.unlink()
+        task_cgroup.remove()
+        self.assertTrue(task_cgroup.removed)
+        with self.assertRaises(RuntimeError):
+            task_cgroup.add_process(1234)
+        box._latest_task_cgroup = task_cgroup
+        box.delete_workspace()
         self.assertFalse(workspace.parent.exists())
         self.assertEqual(sentinel.read_text(encoding="utf-8"), "unchanged")
+        self.assertTrue(box._workspace_deleted)
+        self.assertIsNone(box._workspace_fd)
+
+    def test_delete_is_rejected_while_a_run_holds_the_lifecycle_lock(self):
+        task_id, workspace, descriptor = sandbox_runtime._create_task_workspace()
+        box = self._sandbox_for_workspace(task_id, workspace, descriptor)
+        entered, release = threading.Event(), threading.Event()
+        errors = []
+
+        def active_run(_argv, **_kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("test did not release active run")
+
+        with patch.object(box, "_run_task", side_effect=active_run):
+            runner = threading.Thread(target=lambda: self._capture_error(lambda: box.run(["true"]), errors))
+            runner.start()
+            self.assertTrue(entered.wait(3), "run did not enter its task body")
+            try:
+                with self.assertRaisesRegex(RuntimeError, "while a Worker task is running"):
+                    box.delete_workspace()
+                self.assertTrue(workspace.is_dir())
+                self.assertIsNotNone(box._workspace_fd)
+            finally:
+                release.set()
+                runner.join(5)
+        self.assertFalse(runner.is_alive(), "active run did not finish")
+        self.assertFalse(errors, errors)
+        box.close()
+
+    def test_close_is_rejected_while_a_run_holds_the_lifecycle_lock(self):
+        task_id, workspace, descriptor = sandbox_runtime._create_task_workspace()
+        box = self._sandbox_for_workspace(task_id, workspace, descriptor)
+        entered, release = threading.Event(), threading.Event()
+        errors = []
+
+        def active_run(_argv, **_kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("test did not release active run")
+
+        with patch.object(box, "_run_task", side_effect=active_run):
+            runner = threading.Thread(target=lambda: self._capture_error(lambda: box.run(["true"]), errors))
+            runner.start()
+            self.assertTrue(entered.wait(3), "run did not enter its task body")
+            try:
+                with self.assertRaisesRegex(RuntimeError, "while a Worker task is running"):
+                    box.close()
+                self.assertIsNotNone(os.fstat(box._workspace_fd))
+            finally:
+                release.set()
+                runner.join(5)
+        self.assertFalse(runner.is_alive(), "active run did not finish")
+        self.assertFalse(errors, errors)
+        box.close()
+        self.assertIsNone(box._workspace_fd)
+        self.assertTrue(workspace.is_dir())
+
+    def test_new_run_invalidates_a_stale_removed_cgroup(self):
+        task_id, workspace, descriptor = sandbox_runtime._create_task_workspace()
+        box = self._sandbox_for_workspace(task_id, workspace, descriptor)
+        box._task_started = True
+        old_task_cgroup = self._removed_cgroup(task_id)
+        box._latest_task_cgroup = old_task_cgroup
+        cgroup_path = Path(self.temporary.name) / "new-task-cgroup"
+        cgroup_root = SimpleNamespace(
+            create_task=lambda workspace_id: self._create_test_cgroup(cgroup_path, workspace_id),
+        )
+        box._cgroups = cgroup_root
+        entered, release = threading.Event(), threading.Event()
+        errors = []
+
+        def stop_after_cgroup_creation(*_args, **_kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("test did not release active run")
+            raise RuntimeError("synthetic stop after task cgroup creation")
+
+        def clean_test_cgroup(task, _process):
+            task._empty = True
+            task.path.rmdir()
+            task._removed = True
+            raise RuntimeError("synthetic cleanup error after cgroup removal")
+
+        with patch.object(sandbox_runtime.shutil, "which", return_value="/usr/bin/bwrap"), \
+             patch.object(sandbox_runtime, "_launch_in_cgroup", side_effect=stop_after_cgroup_creation), \
+             patch.object(sandbox_runtime, "_cleanup_task_cgroup", side_effect=clean_test_cgroup):
+            runner = threading.Thread(target=lambda: self._capture_error(lambda: box.run(["true"]), errors))
+            runner.start()
+            self.assertTrue(entered.wait(3), "new run did not reach the launcher")
+            self.assertIsNone(box._latest_task_cgroup)
+            try:
+                with self.assertRaisesRegex(RuntimeError, "while a Worker task is running"):
+                    box.delete_workspace()
+            finally:
+                release.set()
+                runner.join(5)
+        self.assertFalse(runner.is_alive(), "new run did not finish")
+        self.assertEqual(len(errors), 1)
+        self.assertRegex(str(errors[0]), "synthetic cleanup error after cgroup removal")
+        self.assertIsNot(box._latest_task_cgroup, old_task_cgroup)
+        self.assertEqual(box._latest_task_cgroup.workspace_id, task_id)
+        box.delete_workspace()
+        self.assertFalse(workspace.parent.exists())
+
+    def test_invalid_arguments_and_failed_cgroup_creation_keep_existing_proof(self):
+        for fail_during in ("validation", "cgroup creation"):
+            with self.subTest(fail_during=fail_during):
+                task_id, workspace, descriptor = sandbox_runtime._create_task_workspace()
+                box = self._sandbox_for_workspace(task_id, workspace, descriptor)
+                old_task_cgroup = self._removed_cgroup(task_id)
+                box._task_started = True
+                box._latest_task_cgroup = old_task_cgroup
+                if fail_during == "validation":
+                    with self.assertRaises(ValueError):
+                        box.run([])
+                else:
+                    box._cgroups = SimpleNamespace(
+                        create_task=Mock(side_effect=RuntimeError("synthetic cgroup creation failure")),
+                    )
+                    with patch.object(sandbox_runtime.shutil, "which", return_value="/usr/bin/bwrap"):
+                        with self.assertRaisesRegex(RuntimeError, "synthetic cgroup creation failure"):
+                            box.run(["true"])
+                self.assertIs(box._latest_task_cgroup, old_task_cgroup)
+                box.delete_workspace()
+                self.assertFalse(workspace.parent.exists())
+
+    def test_failed_workspace_deletion_can_be_retried(self):
+        task_id, workspace, descriptor = sandbox_runtime._create_task_workspace()
+        box = self._sandbox_for_workspace(task_id, workspace, descriptor)
+        actual_delete = sandbox_runtime._delete_task_workspace
+        with patch.object(sandbox_runtime, "_delete_task_workspace", side_effect=OSError("synthetic cleanup failure")):
+            with self.assertRaisesRegex(OSError, "synthetic cleanup failure"):
+                box.delete_workspace()
+        self.assertFalse(box._workspace_deleted)
+        self.assertIsNone(box._workspace_fd)
+        self.assertTrue(workspace.is_dir())
+        with patch.object(sandbox_runtime, "_delete_task_workspace", wraps=actual_delete) as retry:
+            box.delete_workspace()
+        retry.assert_called_once_with(task_id)
+        self.assertTrue(box._workspace_deleted)
+        self.assertFalse(workspace.parent.exists())
+
+    def _create_test_cgroup(self, path, workspace_id):
+        path.mkdir(mode=0o700)
+        return TaskCgroup(path, workspace_id)
+
+    def test_run_is_rejected_after_workspace_deletion(self):
+        task_id, workspace, descriptor = sandbox_runtime._create_task_workspace()
+        box = self._sandbox_for_workspace(task_id, workspace, descriptor)
+        box.delete_workspace()
+        self.assertFalse(workspace.parent.exists())
+        with self.assertRaisesRegex(RuntimeError, "no longer available"):
+            box.run(["true"])
+
+    @staticmethod
+    def _capture_error(function, errors):
+        try:
+            function()
+        except Exception as error:
+            errors.append(error)
 
     def test_cleanup_uses_available_descriptor_relative_apis(self):
         self.assertIn(os.open, os.supports_dir_fd)
@@ -153,6 +375,7 @@ class FakeTaskCgroup:
         self.root = root
         self.workspace_id = workspace_id
         self.empty = False
+        self.removed = False
         self.pid = None
 
     def add_process(self, pid):
@@ -177,6 +400,7 @@ class FakeTaskCgroup:
 
     def remove(self):
         self.root.events.append("remove")
+        self.removed = True
 
 
 class FakeCgroupRoot:

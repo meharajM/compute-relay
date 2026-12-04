@@ -139,6 +139,8 @@ def _create_task_workspace_locked() -> tuple[str, Path, int]:
             state_fd, "tasks", owner_uid=owner_uid, owner_gid=owner_gid, device=None,
         )
         tasks_device = os.fstat(tasks_fd).st_dev
+        if os.listdir(tasks_fd):
+            raise RuntimeError("An undeleted Relay task workspace already exists.")
         for _ in range(8):
             task_id = uuid.uuid4().hex
             try:
@@ -186,13 +188,10 @@ def _create_task_workspace_locked() -> tuple[str, Path, int]:
         os.close(state_fd)
 
 
-def delete_task_workspace_after_empty(task_id: str, task_cgroup: TaskCgroup) -> None:
-    """Remove one workspace only after its matching task cgroup was observed empty."""
+def _delete_task_workspace(task_id: str) -> None:
+    """Remove one workspace using only validated, descriptor-relative paths."""
     if not isinstance(task_id, str) or re.fullmatch(TASK_ID_RE, task_id) is None:
         raise ValueError("task_id must be a 128-bit lowercase hex ID.")
-    if (not isinstance(task_cgroup, TaskCgroup) or task_cgroup.workspace_id != task_id or
-            not task_cgroup.empty):
-        raise RuntimeError("Task workspace deletion requires its matching empty cgroup.")
     with _TASK_STORAGE_LOCK:
         owner_uid = os.geteuid()
         owner_gid = os.getegid()
@@ -315,10 +314,18 @@ class TaskCgroup:
         self.path = Path(path)
         self.workspace_id = workspace_id
         self._empty = False
+        self._removed = False
+        self._state_lock = threading.Lock()
 
     @property
     def empty(self) -> bool:
-        return self._empty
+        with self._state_lock:
+            return self._empty
+
+    @property
+    def removed(self) -> bool:
+        with self._state_lock:
+            return self._removed
 
     def configure(self) -> None:
         for name, value in TASK_LIMITS.items():
@@ -331,10 +338,13 @@ class TaskCgroup:
                 raise RuntimeError(f"Could not set task cgroup limit: {name}.") from error
 
     def add_process(self, pid: int) -> None:
-        try:
-            (self.path / "cgroup.procs").write_text(f"{pid}\n", encoding="ascii")
-        except OSError as error:
-            raise RuntimeError("Could not place the task launcher in its cgroup.") from error
+        with self._state_lock:
+            if self._empty or self._removed:
+                raise RuntimeError("Task cgroup no longer accepts processes.")
+            try:
+                (self.path / "cgroup.procs").write_text(f"{pid}\n", encoding="ascii")
+            except OSError as error:
+                raise RuntimeError("Could not place the task launcher in its cgroup.") from error
 
     def kill(self) -> None:
         try:
@@ -346,24 +356,31 @@ class TaskCgroup:
         deadline = time.monotonic() + CGROUP_EMPTY_TIMEOUT
         events = self.path / "cgroup.events"
         while True:
-            try:
-                values = dict(line.split() for line in events.read_text(encoding="ascii").splitlines())
-            except (OSError, ValueError) as error:
-                raise RuntimeError("Could not read task cgroup state.") from error
-            if values.get("populated") == "0":
-                self._empty = True
-                return
+            with self._state_lock:
+                if self._removed:
+                    raise RuntimeError("Task cgroup was already removed.")
+                try:
+                    values = dict(line.split() for line in events.read_text(encoding="ascii").splitlines())
+                except (OSError, ValueError) as error:
+                    raise RuntimeError("Could not read task cgroup state.") from error
+                if values.get("populated") == "0":
+                    self._empty = True
+                    return
             if time.monotonic() >= deadline:
                 raise RuntimeError("Task cgroup did not become empty after SIGKILL.")
             time.sleep(0.01)
 
     def remove(self) -> None:
-        if not self.empty:
-            raise RuntimeError("Task cgroup must be empty before removal.")
-        try:
-            self.path.rmdir()
-        except OSError as error:
-            raise RuntimeError("Could not remove the empty task cgroup.") from error
+        with self._state_lock:
+            if self._removed:
+                raise RuntimeError("Task cgroup was already removed.")
+            if not self._empty:
+                raise RuntimeError("Task cgroup must be empty before removal.")
+            try:
+                self.path.rmdir()
+            except OSError as error:
+                raise RuntimeError("Could not remove the empty task cgroup.") from error
+            self._removed = True
 
 
 def validate_worker_cgroups() -> None:
@@ -467,11 +484,16 @@ class Sandbox:
             raise RuntimeError("Bubblewrap is required; refusing host execution")
         self._cgroups = CgroupRoot.for_current_service()
         self.task_id, self.workspace, self._workspace_fd = _create_task_workspace()
+        self._task_started = False
+        self._latest_task_cgroup = None
+        self._workspace_deleted = False
 
     def run(self, argv: list[str], *, timeout: int = 60, input: str | None = None, gpu: bool = False):
         if not _TASK_RUN_LOCK.acquire(blocking=False):
             raise RuntimeError("A Worker task is already running.")
         try:
+            if self._workspace_deleted or self._workspace_fd is None:
+                raise RuntimeError("Sandbox workspace is no longer available.")
             return self._run_task(argv, timeout=timeout, input=input, gpu=gpu)
         finally:
             _TASK_RUN_LOCK.release()
@@ -524,6 +546,9 @@ class Sandbox:
         selector = None
         process = None
         task = self._cgroups.create_task(self.task_id)
+        # A returned cgroup is the point at which the old no-live-task proof expires.
+        self._task_started = True
+        self._latest_task_cgroup = None
         try:
             process = _launch_in_cgroup(
                 [*command, "--", *argv], task, pass_fds=(self._workspace_fd,),
@@ -610,13 +635,42 @@ class Sandbox:
                         if stream and not stream.closed:
                             stream.close()
             finally:
-                _cleanup_task_cgroup(task, process)
+                try:
+                    _cleanup_task_cgroup(task, process)
+                finally:
+                    if task.empty and task.removed and task.workspace_id == self.task_id:
+                        self._latest_task_cgroup = task
+
+    def delete_workspace(self) -> None:
+        """Delete this workspace only after its latest task cgroup was removed."""
+        if not _TASK_RUN_LOCK.acquire(blocking=False):
+            raise RuntimeError("Cannot delete a workspace while a Worker task is running.")
+        try:
+            if self._workspace_deleted:
+                raise RuntimeError("Sandbox workspace was already deleted.")
+            if self._task_started:
+                task = self._latest_task_cgroup
+                if (not isinstance(task, TaskCgroup) or task.workspace_id != self.task_id or
+                        not task.empty or not task.removed):
+                    raise RuntimeError("Workspace deletion requires its latest removed task cgroup.")
+            if self._workspace_fd is not None:
+                os.close(self._workspace_fd)
+                self._workspace_fd = None
+            _delete_task_workspace(self.task_id)
+            self._workspace_deleted = True
+        finally:
+            _TASK_RUN_LOCK.release()
 
     def close(self):
-        if self._workspace_fd is not None:
-            os.close(self._workspace_fd)
-            self._workspace_fd = None
-        # Retain the task workspace for result inspection; never clean up by HOME.
+        if not _TASK_RUN_LOCK.acquire(blocking=False):
+            raise RuntimeError("Cannot close a workspace while a Worker task is running.")
+        try:
+            if self._workspace_fd is not None:
+                os.close(self._workspace_fd)
+                self._workspace_fd = None
+            # Retain the task workspace for result inspection; never clean up by HOME.
+        finally:
+            _TASK_RUN_LOCK.release()
 
     def __enter__(self):
         return self
