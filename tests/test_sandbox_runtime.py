@@ -12,7 +12,8 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from app import sandbox_runtime
 from app.sandbox_runtime import CgroupRoot, Sandbox, TASK_LIMITS, TaskCgroup
@@ -62,6 +63,14 @@ class FakeCgroupRoot:
 
 
 class CgroupV2Tests(unittest.TestCase):
+    def _current_service(self, proc_cgroup, cgroup_mount, *, euid=None, service_uid=None):
+        actual_uid = os.geteuid()
+        euid = actual_uid if euid is None else euid
+        service_uid = euid if service_uid is None else service_uid
+        with patch.object(sandbox_runtime.os, "geteuid", return_value=euid), \
+             patch.object(sandbox_runtime.pwd, "getpwnam", return_value=SimpleNamespace(pw_uid=service_uid)):
+            return CgroupRoot.for_current_service(proc_cgroup, cgroup_mount)
+
     def _tree(self, temporary):
         base = Path(temporary)
         mount = base / "sys/fs/cgroup"
@@ -84,27 +93,41 @@ class CgroupV2Tests(unittest.TestCase):
     def test_service_cgroup_requires_unified_delegation_and_empty_parent(self):
         with tempfile.TemporaryDirectory() as temporary:
             proc_cgroup, mount, root = self._tree(temporary)
-            CgroupRoot.for_current_service(proc_cgroup, mount)
+            self._current_service(proc_cgroup, mount)
             proc_cgroup.write_text("5:cpu,cpuacct:/legacy\n", encoding="ascii")
             with self.assertRaisesRegex(RuntimeError, "Unified cgroup v2"):
-                CgroupRoot.for_current_service(proc_cgroup, mount)
+                self._current_service(proc_cgroup, mount)
             proc_cgroup.write_text(
                 "0::/system.slice/compute-relay-worker.service/manager\n", encoding="ascii",
             )
             (root / "cgroup.subtree_control").write_text("cpu pids\n", encoding="ascii")
             with self.assertRaisesRegex(RuntimeError, "did not delegate controllers: memory"):
-                CgroupRoot.for_current_service(proc_cgroup, mount)
+                self._current_service(proc_cgroup, mount)
             (root / "cgroup.subtree_control").write_text("cpu memory pids\n", encoding="ascii")
             (root / "cgroup.procs").write_text("123\n", encoding="ascii")
             with self.assertRaisesRegex(RuntimeError, "must be empty"):
-                CgroupRoot.for_current_service(proc_cgroup, mount)
+                self._current_service(proc_cgroup, mount)
+
+    def test_service_cgroup_requires_exact_membership_and_service_uid(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            proc_cgroup, mount, _root = self._tree(temporary)
+            proc_cgroup.write_text(
+                "0::/user.slice/compute-relay-worker.service/manager\n", encoding="ascii",
+            )
+            with self.assertRaisesRegex(RuntimeError, "fixed delegated manager subgroup"):
+                self._current_service(proc_cgroup, mount)
+            proc_cgroup.write_text(
+                "0::/system.slice/compute-relay-worker.service/manager\n", encoding="ascii",
+            )
+            with self.assertRaisesRegex(RuntimeError, "dedicated compute-relay account"):
+                self._current_service(proc_cgroup, mount, euid=1001, service_uid=1002)
 
     def test_service_cgroup_requires_cgroup_kill(self):
         with tempfile.TemporaryDirectory() as temporary:
             proc_cgroup, mount, _root = self._tree(temporary)
             (mount / "system.slice/compute-relay-worker.service/manager/cgroup.kill").unlink()
             with self.assertRaisesRegex(RuntimeError, "cgroup.kill support"):
-                CgroupRoot.for_current_service(proc_cgroup, mount)
+                self._current_service(proc_cgroup, mount)
 
     def test_task_cgroup_writes_fixed_cpu_memory_and_pid_limits(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -150,6 +173,16 @@ class CgroupV2Tests(unittest.TestCase):
             for stream in (process[0].stdin, process[0].stdout, process[0].stderr):
                 if stream and not stream.closed:
                     stream.close()
+
+    def test_trusted_launcher_disables_site_imports(self):
+        task = FakeTaskCgroup(FakeCgroupRoot())
+        process = Mock(pid=12345, poll=Mock(return_value=None))
+        with patch.object(sandbox_runtime.subprocess, "Popen", return_value=process) as popen, \
+             patch.object(sandbox_runtime.os, "write", return_value=1):
+            sandbox_runtime._launch_in_cgroup(
+                ["/usr/bin/bwrap", "--", "true"], task, pass_fds=(), env={"PATH": "/usr/bin"},
+            )
+        self.assertEqual(popen.call_args.args[0][1:5], ["-B", "-I", "-S", "-c"])
 
 
 @unittest.skipUnless(sys.platform == "linux" and shutil.which("bwrap"), "Linux Bubblewrap required")

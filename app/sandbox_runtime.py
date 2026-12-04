@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
+import pwd
 import selectors
 import signal
 import shutil
@@ -17,6 +18,7 @@ import uuid
 
 
 MANAGER_SUBGROUP = "manager"
+SERVICE_CGROUP = f"/system.slice/compute-relay-worker.service/{MANAGER_SUBGROUP}"
 CGROUP_CONTROLLERS = ("cpu", "memory", "pids")
 TASK_LIMITS = {
     "cpu.max": "200000 100000",  # 2 CPUs
@@ -54,13 +56,15 @@ class CgroupRoot:
             raise RuntimeError("Could not read the Worker cgroup membership.") from error
         if len(entries) != 1:
             raise RuntimeError("Unified cgroup v2 is required for Worker task limits.")
-        member = PurePosixPath(entries[0])
-        if (
-            not member.is_absolute() or len(member.parts) < 3 or member.name != MANAGER_SUBGROUP
-            or any(part in (".", "..") for part in member.parts)
-        ):
-            raise RuntimeError("Worker service is not running in its delegated manager subgroup.")
-        root = Path(cgroup_mount).joinpath(*member.parts[1:-1])
+        if entries[0] != SERVICE_CGROUP:
+            raise RuntimeError("Worker service is not running in its fixed delegated manager subgroup.")
+        try:
+            service_uid = pwd.getpwnam("compute-relay").pw_uid
+        except KeyError as error:
+            raise RuntimeError("The dedicated compute-relay service account is unavailable.") from error
+        if os.geteuid() != service_uid:
+            raise RuntimeError("Worker service must run as the dedicated compute-relay account.")
+        root = Path(cgroup_mount) / "system.slice/compute-relay-worker.service"
         result = cls(root, root / MANAGER_SUBGROUP)
         result.validate()
         return result
@@ -170,7 +174,7 @@ def _launch_in_cgroup(command: list[str], task: TaskCgroup, *, pass_fds: tuple[i
     process = None
     try:
         process = subprocess.Popen(
-            [sys.executable, "-B", "-I", "-c", _LAUNCHER_CODE, str(gate_read), *command],
+            [sys.executable, "-B", "-I", "-S", "-c", _LAUNCHER_CODE, str(gate_read), *command],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             close_fds=True, pass_fds=(*pass_fds, gate_read), env=env, start_new_session=True,
             bufsize=0,
