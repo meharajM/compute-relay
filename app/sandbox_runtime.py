@@ -492,8 +492,10 @@ class Sandbox:
         if not _TASK_RUN_LOCK.acquire(blocking=False):
             raise RuntimeError("A Worker task is already running.")
         try:
-            if self._workspace_deleted or self._workspace_fd is None:
-                raise RuntimeError("Sandbox workspace is no longer available.")
+            if self._workspace_deleted:
+                raise RuntimeError("Sandbox is closed because its workspace was deleted.")
+            if self._workspace_fd is None:
+                raise RuntimeError("Sandbox is closed.")
             return self._run_task(argv, timeout=timeout, input=input, gpu=gpu)
         finally:
             _TASK_RUN_LOCK.release()

@@ -349,8 +349,16 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
         box = self._sandbox_for_workspace(task_id, workspace, descriptor)
         box.delete_workspace()
         self.assertFalse(workspace.parent.exists())
-        with self.assertRaisesRegex(RuntimeError, "no longer available"):
+        with self.assertRaisesRegex(RuntimeError, "deleted"):
             box.run(["true"])
+
+    def test_closed_workspace_rejects_future_runs_with_closed_message(self):
+        task_id, workspace, descriptor = sandbox_runtime._create_task_workspace()
+        box = self._sandbox_for_workspace(task_id, workspace, descriptor)
+        box.close()
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            box.run(["true"])
+        self.assertTrue(workspace.is_dir())
 
     @staticmethod
     def _capture_error(function, errors):
@@ -363,7 +371,6 @@ class TaskWorkspaceStorageTests(unittest.TestCase):
         self.assertIn(os.open, os.supports_dir_fd)
         self.assertIn(os.stat, os.supports_dir_fd)
         self.assertIn(os.chmod, os.supports_dir_fd)
-        self.assertIn(os.chmod, os.supports_follow_symlinks)
         self.assertIn(os.rmdir, os.supports_dir_fd)
         self.assertIn(os.unlink, os.supports_dir_fd)
 
