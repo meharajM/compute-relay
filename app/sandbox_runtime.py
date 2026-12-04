@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import selectors
 import signal
 import shutil
@@ -11,7 +11,221 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import uuid
+
+
+MANAGER_SUBGROUP = "manager"
+CGROUP_CONTROLLERS = ("cpu", "memory", "pids")
+TASK_LIMITS = {
+    "cpu.max": "200000 100000",  # 2 CPUs
+    "memory.max": str(4 * 1024 * 1024 * 1024),
+    "memory.swap.max": "0",
+    "memory.oom.group": "1",
+    "pids.max": "256",
+}
+CGROUP_EMPTY_TIMEOUT = 5
+_LAUNCHER_CODE = (
+    "import os,sys; fd=int(sys.argv[1]); ready=os.read(fd,1); os.close(fd); "
+    "sys.exit(125) if ready != b'1' else os.execv(sys.argv[2],sys.argv[2:])"
+)
+_TASK_RUN_LOCK = threading.Lock()
+
+
+class CgroupRoot:
+    """The unit's delegated cgroup-v2 root; systemd owns its controller settings."""
+
+    def __init__(self, path: Path, manager: Path):
+        self.path = Path(path)
+        self.manager = Path(manager)
+
+    @classmethod
+    def for_current_service(
+        cls, proc_cgroup: Path = Path("/proc/self/cgroup"),
+        cgroup_mount: Path = Path("/sys/fs/cgroup"),
+    ) -> CgroupRoot:
+        try:
+            entries = [
+                line[3:] for line in proc_cgroup.read_text(encoding="utf-8").splitlines()
+                if line.startswith("0::")
+            ]
+        except OSError as error:
+            raise RuntimeError("Could not read the Worker cgroup membership.") from error
+        if len(entries) != 1:
+            raise RuntimeError("Unified cgroup v2 is required for Worker task limits.")
+        member = PurePosixPath(entries[0])
+        if (
+            not member.is_absolute() or len(member.parts) < 3 or member.name != MANAGER_SUBGROUP
+            or any(part in (".", "..") for part in member.parts)
+        ):
+            raise RuntimeError("Worker service is not running in its delegated manager subgroup.")
+        root = Path(cgroup_mount).joinpath(*member.parts[1:-1])
+        result = cls(root, root / MANAGER_SUBGROUP)
+        result.validate()
+        return result
+
+    def validate(self) -> None:
+        available = set(self._tokens(self.path / "cgroup.controllers"))
+        enabled = {item.removeprefix("+") for item in self._tokens(self.path / "cgroup.subtree_control")}
+        if missing := set(CGROUP_CONTROLLERS) - available:
+            raise RuntimeError(f"Required cgroup v2 controllers unavailable: {', '.join(sorted(missing))}.")
+        if missing := set(CGROUP_CONTROLLERS) - enabled:
+            raise RuntimeError(f"Worker systemd unit did not delegate controllers: {', '.join(sorted(missing))}.")
+        if self._tokens(self.path / "cgroup.procs"):
+            raise RuntimeError("Worker unit cgroup must be empty before task controllers are used.")
+        if str(os.getpid()) not in self._tokens(self.manager / "cgroup.procs"):
+            raise RuntimeError("Worker process is not in the delegated manager subgroup.")
+        kill_control = self.manager / "cgroup.kill"
+        if not kill_control.is_file() or not os.access(kill_control, os.W_OK):
+            raise RuntimeError("Kernel cgroup.kill support is required for task cleanup.")
+        for name in (*TASK_LIMITS, "cgroup.procs", "cgroup.events"):
+            control = self.manager / name
+            if not control.is_file():
+                raise RuntimeError(f"Delegated cgroup control is missing: {name}.")
+            if name in (*TASK_LIMITS, "cgroup.procs") and not os.access(control, os.W_OK):
+                raise RuntimeError(f"Delegated cgroup control is not writable: {name}.")
+        if (
+            not os.access(self.path, os.W_OK)
+            or not os.access(self.path / "cgroup.procs", os.W_OK)
+        ):
+            raise RuntimeError("Worker cannot create task cgroups in its delegated unit subtree.")
+
+    @staticmethod
+    def _tokens(path: Path) -> list[str]:
+        try:
+            return path.read_text(encoding="ascii").split()
+        except OSError as error:
+            raise RuntimeError(f"Could not read delegated cgroup control: {path.name}.") from error
+
+    def create_task(self) -> TaskCgroup:
+        path = self.path / f"task-{uuid.uuid4().hex}"
+        try:
+            path.mkdir(mode=0o700)
+            task = TaskCgroup(path)
+            task.configure()
+            return task
+        except Exception:
+            try:
+                path.rmdir()
+            except OSError:
+                pass
+            raise
+
+
+class TaskCgroup:
+    def __init__(self, path: Path):
+        self.path = Path(path)
+
+    def configure(self) -> None:
+        for name, value in TASK_LIMITS.items():
+            control = self.path / name
+            if not control.is_file() or not os.access(control, os.W_OK):
+                raise RuntimeError(f"Task cgroup limit is unavailable: {name}.")
+            try:
+                control.write_text(value + "\n", encoding="ascii")
+            except OSError as error:
+                raise RuntimeError(f"Could not set task cgroup limit: {name}.") from error
+
+    def add_process(self, pid: int) -> None:
+        try:
+            (self.path / "cgroup.procs").write_text(f"{pid}\n", encoding="ascii")
+        except OSError as error:
+            raise RuntimeError("Could not place the task launcher in its cgroup.") from error
+
+    def kill(self) -> None:
+        try:
+            (self.path / "cgroup.kill").write_text("1\n", encoding="ascii")
+        except OSError as error:
+            raise RuntimeError("Could not kill the task cgroup.") from error
+
+    def wait_empty(self) -> None:
+        deadline = time.monotonic() + CGROUP_EMPTY_TIMEOUT
+        events = self.path / "cgroup.events"
+        while True:
+            try:
+                values = dict(line.split() for line in events.read_text(encoding="ascii").splitlines())
+            except (OSError, ValueError) as error:
+                raise RuntimeError("Could not read task cgroup state.") from error
+            if values.get("populated") == "0":
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Task cgroup did not become empty after SIGKILL.")
+            time.sleep(0.01)
+
+    def remove(self) -> None:
+        try:
+            self.path.rmdir()
+        except OSError as error:
+            raise RuntimeError("Could not remove the empty task cgroup.") from error
+
+
+def validate_worker_cgroups() -> None:
+    """Fail readiness unless the fixed systemd unit delegated usable cgroup v2."""
+    CgroupRoot.for_current_service()
+
+
+def _launch_in_cgroup(command: list[str], task: TaskCgroup, *, pass_fds: tuple[int, ...], env: dict[str, str]):
+    gate_read, gate_write = os.pipe()
+    process = None
+    try:
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-I", "-c", _LAUNCHER_CODE, str(gate_read), *command],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            close_fds=True, pass_fds=(*pass_fds, gate_read), env=env, start_new_session=True,
+            bufsize=0,
+        )
+        os.close(gate_read)
+        gate_read = -1
+        task.add_process(process.pid)
+        if process.poll() is not None or os.write(gate_write, b"1") != 1:
+            raise RuntimeError("Trusted task launcher exited before entering its cgroup.")
+        return process
+    except Exception:
+        if process is not None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                process.kill()
+            try:
+                process.wait()
+            finally:
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    if stream and not stream.closed:
+                        stream.close()
+        raise
+    finally:
+        if gate_read >= 0:
+            os.close(gate_read)
+        os.close(gate_write)
+
+
+def _cleanup_task_cgroup(task: TaskCgroup, process: subprocess.Popen | None) -> None:
+    error = None
+    try:
+        task.kill()
+    except Exception as caught:
+        error = caught
+    if process is not None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError as caught:
+            error = error or caught
+        try:
+            process.wait(timeout=CGROUP_EMPTY_TIMEOUT)
+        except Exception as caught:
+            error = error or caught
+    try:
+        task.wait_empty()
+        task.remove()
+    except Exception as caught:
+        error = error or caught
+    if error is not None:
+        raise error
 
 
 class Sandbox:
@@ -22,10 +236,19 @@ class Sandbox:
             raise RuntimeError("This sandbox backend requires Linux")
         if not shutil.which("bwrap"):
             raise RuntimeError("Bubblewrap is required; refusing host execution")
+        self._cgroups = CgroupRoot.for_current_service()
         self.workspace = Path(tempfile.mkdtemp(prefix="compute-relay-task-")).resolve()
         self._workspace_fd = os.open(self.workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 
     def run(self, argv: list[str], *, timeout: int = 60, input: str | None = None, gpu: bool = False):
+        if not _TASK_RUN_LOCK.acquire(blocking=False):
+            raise RuntimeError("A Worker task is already running.")
+        try:
+            return self._run_task(argv, timeout=timeout, input=input, gpu=gpu)
+        finally:
+            _TASK_RUN_LOCK.release()
+
+    def _run_task(self, argv: list[str], *, timeout: int, input: str | None, gpu: bool):
         if self._workspace_fd is None:
             raise RuntimeError("Sandbox is closed")
         if not argv or any(not isinstance(item, str) or "\x00" in item for item in argv):
@@ -71,14 +294,14 @@ class Sandbox:
         truncated = {"stdout": False, "stderr": False}
         limit = 1024 * 1024
         selector = None
-        finished = False
-        process = subprocess.Popen(
-            [*command, "--", *argv], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, close_fds=True, pass_fds=(self._workspace_fd,),
-            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, start_new_session=True,
-            bufsize=0,
-        )
+        process = None
+        task = self._cgroups.create_task()
         try:
+            process = _launch_in_cgroup(
+                [*command, "--", *argv], task, pass_fds=(self._workspace_fd,),
+                env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+            )
+
             selector = selectors.DefaultSelector()
             streams = {process.stdout: "stdout", process.stderr: "stderr"}
             for stream, name in streams.items():
@@ -136,48 +359,30 @@ class Sandbox:
                     output.extend(chunk[:keep])
                     truncated[name] |= len(chunk) > keep
             if timed_out:
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                time.sleep(0.2)
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            returncode = process.wait()
-            if timed_out:
-                for key in list(selector.get_map().values()):
-                    selector.unregister(key.fileobj)
-                    key.fileobj.close()
-                finished = True
                 raise subprocess.TimeoutExpired(
                     [*command, "--", *argv], timeout,
                     output=bytes(captured["stdout"]).decode("utf-8", "replace"),
                     stderr=bytes(captured["stderr"]).decode("utf-8", "replace"),
                 )
             result = subprocess.CompletedProcess(
-                [*command, "--", *argv], returncode,
+                [*command, "--", *argv], process.wait(),
                 bytes(captured["stdout"]).decode("utf-8", "replace"),
                 bytes(captured["stderr"]).decode("utf-8", "replace"),
             )
             result.stdout_truncated = truncated["stdout"]
             result.stderr_truncated = truncated["stderr"]
             result.output_truncated = any(truncated.values())
-            finished = True
             return result
         finally:
-            if not finished:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.wait()
-            if selector is not None:
-                selector.close()
-            for stream in (process.stdin, process.stdout, process.stderr):
-                if stream and not stream.closed:
-                    stream.close()
+            try:
+                if selector is not None:
+                    selector.close()
+                if process is not None:
+                    for stream in (process.stdin, process.stdout, process.stderr):
+                        if stream and not stream.closed:
+                            stream.close()
+            finally:
+                _cleanup_task_cgroup(task, process)
 
     def close(self):
         if self._workspace_fd is not None:

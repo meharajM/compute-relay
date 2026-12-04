@@ -915,6 +915,8 @@ def service_unit(runtime, app):
         "Type=notify",
         "NotifyAccess=main",
         f"User={RELAY_USER}",
+        "Delegate=cpu memory pids",
+        "DelegateSubgroup=manager",
         f"WorkingDirectory={RELAY_STATE_DIR}",
         f"Environment=HOME={RELAY_STATE_DIR}",
         "StateDirectory=compute-relay-worker",

@@ -31,6 +31,7 @@ from app.discovery import HostScanner, WorkerBeacon, get_local_ip, get_ssh_finge
 from app.config_io import atomic_write_json, atomic_write_text, config_lock, read_json_object
 from app import lifecycle
 from app import pairing
+from app import sandbox_runtime
 from app import worker_credentials
 
 CONFIG_PATH = pathlib.Path.home() / ".config" / "compute-handoff" / "config.json"
@@ -1567,6 +1568,11 @@ def a2a_queue_loop() -> None:
 def worker_service_main() -> int:
     if platform.system() != "Linux":
         print("Worker mode is available only on Linux during the status-only cutover.", file=sys.stderr)
+        return 1
+    try:
+        sandbox_runtime.validate_worker_cgroups()
+    except (OSError, RuntimeError) as error:
+        print(f"Worker task cgroups are unavailable: {error}", file=sys.stderr)
         return 1
     if not lifecycle.ssh_server_ready(worker_ssh_port()):
         print("SSH service is not reachable on the configured local port.", file=sys.stderr)

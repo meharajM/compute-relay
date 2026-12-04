@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import shutil
 import socket
 import subprocess
@@ -13,11 +14,154 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from app.sandbox_runtime import Sandbox
+from app import sandbox_runtime
+from app.sandbox_runtime import CgroupRoot, Sandbox, TASK_LIMITS, TaskCgroup
+
+
+class FakeTaskCgroup:
+    """Models call order only; ordinary files cannot enforce cgroup semantics."""
+
+    def __init__(self, root):
+        self.root = root
+        self.pid = None
+
+    def add_process(self, pid):
+        self.pid = pid
+        self.root.events.append("move")
+        if self.root.block_move:
+            self.root.moved.set()
+            if not self.root.release.wait(5):
+                raise RuntimeError("test did not release launcher")
+
+    def kill(self):
+        self.root.events.append("kill")
+        if self.pid is not None:
+            try:
+                os.killpg(self.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def wait_empty(self):
+        self.root.events.append("empty")
+
+    def remove(self):
+        self.root.events.append("remove")
+
+
+class FakeCgroupRoot:
+    def __init__(self):
+        self.events = []
+        self.block_move = False
+        self.moved = threading.Event()
+        self.release = threading.Event()
+        self.task = None
+
+    def create_task(self):
+        self.task = FakeTaskCgroup(self)
+        return self.task
+
+
+class CgroupV2Tests(unittest.TestCase):
+    def _tree(self, temporary):
+        base = Path(temporary)
+        mount = base / "sys/fs/cgroup"
+        root = mount / "system.slice/compute-relay-worker.service"
+        manager = root / "manager"
+        manager.mkdir(parents=True)
+        (base / "proc-cgroup").write_text(
+            "0::/system.slice/compute-relay-worker.service/manager\n", encoding="ascii",
+        )
+        (root / "cgroup.controllers").write_text("cpu memory pids\n", encoding="ascii")
+        (root / "cgroup.subtree_control").write_text("cpu memory pids\n", encoding="ascii")
+        (root / "cgroup.procs").write_text("", encoding="ascii")
+        (manager / "cgroup.procs").write_text(f"{os.getpid()}\n", encoding="ascii")
+        (manager / "cgroup.kill").write_text("", encoding="ascii")
+        (manager / "cgroup.events").write_text("populated 1\nfrozen 0\n", encoding="ascii")
+        for name in TASK_LIMITS:
+            (manager / name).write_text("", encoding="ascii")
+        return base / "proc-cgroup", mount, root
+
+    def test_service_cgroup_requires_unified_delegation_and_empty_parent(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            proc_cgroup, mount, root = self._tree(temporary)
+            CgroupRoot.for_current_service(proc_cgroup, mount)
+            proc_cgroup.write_text("5:cpu,cpuacct:/legacy\n", encoding="ascii")
+            with self.assertRaisesRegex(RuntimeError, "Unified cgroup v2"):
+                CgroupRoot.for_current_service(proc_cgroup, mount)
+            proc_cgroup.write_text(
+                "0::/system.slice/compute-relay-worker.service/manager\n", encoding="ascii",
+            )
+            (root / "cgroup.subtree_control").write_text("cpu pids\n", encoding="ascii")
+            with self.assertRaisesRegex(RuntimeError, "did not delegate controllers: memory"):
+                CgroupRoot.for_current_service(proc_cgroup, mount)
+            (root / "cgroup.subtree_control").write_text("cpu memory pids\n", encoding="ascii")
+            (root / "cgroup.procs").write_text("123\n", encoding="ascii")
+            with self.assertRaisesRegex(RuntimeError, "must be empty"):
+                CgroupRoot.for_current_service(proc_cgroup, mount)
+
+    def test_service_cgroup_requires_cgroup_kill(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            proc_cgroup, mount, _root = self._tree(temporary)
+            (mount / "system.slice/compute-relay-worker.service/manager/cgroup.kill").unlink()
+            with self.assertRaisesRegex(RuntimeError, "cgroup.kill support"):
+                CgroupRoot.for_current_service(proc_cgroup, mount)
+
+    def test_task_cgroup_writes_fixed_cpu_memory_and_pid_limits(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "task"
+            path.mkdir()
+            for name in TASK_LIMITS:
+                (path / name).write_text("", encoding="ascii")
+            TaskCgroup(path).configure()
+            self.assertEqual({name: (path / name).read_text().strip() for name in TASK_LIMITS}, TASK_LIMITS)
+
+    def test_launcher_gate_precedes_payload_and_cleanup_waits_for_empty(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = Path(temporary) / "payload-ran"
+            root = FakeCgroupRoot()
+            root.block_move = True
+            task = root.create_task()
+            process, errors = [], []
+            code = f"import pathlib,time; pathlib.Path({str(marker)!r}).write_text('ran'); time.sleep(30)"
+
+            def launch():
+                try:
+                    process.append(sandbox_runtime._launch_in_cgroup(
+                        [sys.executable, "-c", code], task, pass_fds=(), env={"PATH": os.environ["PATH"]},
+                    ))
+                except Exception as error:
+                    errors.append(error)
+
+            runner = threading.Thread(target=launch)
+            runner.start()
+            self.assertTrue(root.moved.wait(3), "launcher was not moved to task cgroup")
+            self.assertFalse(marker.exists(), "payload ran before cgroup migration completed")
+            root.release.set()
+            runner.join(5)
+            self.assertFalse(runner.is_alive(), "gated launcher did not start")
+            self.assertFalse(errors, errors)
+            deadline = time.monotonic() + 3
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(marker.exists(), "payload did not start after gate release")
+            sandbox_runtime._cleanup_task_cgroup(task, process[0])
+            self.assertIsNotNone(process[0].returncode)
+            self.assertEqual(root.events, ["move", "kill", "empty", "remove"])
+            for stream in (process[0].stdin, process[0].stdout, process[0].stderr):
+                if stream and not stream.closed:
+                    stream.close()
 
 
 @unittest.skipUnless(sys.platform == "linux" and shutil.which("bwrap"), "Linux Bubblewrap required")
 class SandboxRuntimeTests(unittest.TestCase):
+    def setUp(self):
+        self.cgroups = FakeCgroupRoot()
+        self.cgroup_patcher = patch.object(CgroupRoot, "for_current_service", return_value=self.cgroups)
+        self.cgroup_patcher.start()
+
+    def tearDown(self):
+        self.cgroup_patcher.stop()
+
     def test_workspace_is_writable_but_owner_files_and_symlinks_are_hidden(self):
         with tempfile.TemporaryDirectory(prefix="relay-owner-probe-") as temporary, Sandbox() as box:
             sentinel = Path(temporary) / "sentinel"
@@ -165,6 +309,17 @@ else:
                     box.run(["python3", "-c", "import time; time.sleep(30)"])
         self.assertEqual(len(launched), 1)
         self.assertIsNotNone(launched[0].returncode)
+        self.assertEqual(self.cgroups.events, ["move", "kill", "empty", "remove"])
+
+    def test_only_one_fixed_limit_task_runs_at_a_time(self):
+        with Sandbox() as box, patch("app.sandbox_runtime.subprocess.Popen") as popen:
+            sandbox_runtime._TASK_RUN_LOCK.acquire()
+            try:
+                with self.assertRaisesRegex(RuntimeError, "already running"):
+                    box.run(["true"])
+            finally:
+                sandbox_runtime._TASK_RUN_LOCK.release()
+            popen.assert_not_called()
 
     def test_timeout_kills_bubblewrap_process_group_and_descendants(self):
         original_popen = subprocess.Popen
@@ -207,6 +362,35 @@ else:
             time.sleep(0.05)
         else:
             self.fail("Bubblewrap task descendants remained alive after timeout")
+
+    def test_launcher_is_moved_before_payload_gate_opens(self):
+        self.cgroups.block_move = True
+        result, errors = [], []
+        with Sandbox() as box:
+            marker = box.workspace / "launched"
+
+            def run():
+                try:
+                    result.append(box.run([
+                        "python3", "-c",
+                        "import pathlib; pathlib.Path('/workspace/launched').write_text('ran')",
+                    ]))
+                except Exception as error:
+                    errors.append(error)
+
+            runner = threading.Thread(target=run)
+            runner.start()
+            self.assertTrue(self.cgroups.moved.wait(3), "launcher was not moved to its task cgroup")
+            self.assertFalse(marker.exists(), "payload ran before cgroup migration completed")
+            self.cgroups.release.set()
+            runner.join(10)
+            self.assertFalse(runner.is_alive(), "task runner did not finish")
+            self.assertFalse(errors, errors)
+            self.assertEqual(result[0].returncode, 0, result[0].stderr)
+            self.assertEqual(marker.read_text(), "ran")
+        self.assertLess(self.cgroups.events.index("move"), self.cgroups.events.index("kill"))
+        self.assertLess(self.cgroups.events.index("kill"), self.cgroups.events.index("empty"))
+        self.assertLess(self.cgroups.events.index("empty"), self.cgroups.events.index("remove"))
 
 
 if __name__ == "__main__":

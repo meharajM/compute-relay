@@ -588,6 +588,8 @@ class LinuxWorkerHelperTests(unittest.TestCase):
     def test_system_service_uses_relay_identity_and_isolates_filesystem_and_network(self):
         unit = worker_helper.service_unit("/opt/Compute Relay/runtime/bin/python3", "/opt/Compute Relay/app/relay_app.py")
         self.assertIn("User=compute-relay", unit)
+        self.assertIn("Delegate=cpu memory pids", unit)
+        self.assertIn("DelegateSubgroup=manager", unit)
         self.assertIn("WorkingDirectory=/var/lib/compute-relay-worker", unit)
         self.assertIn("Environment=HOME=/var/lib/compute-relay-worker", unit)
         self.assertNotIn(f"WorkingDirectory={worker_helper.RELAY_HOME}\n", unit)
