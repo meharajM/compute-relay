@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import plistlib
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -42,7 +43,7 @@ class WorkerLifecycleTests(unittest.TestCase):
 
     def test_worker_stop_keeps_approved_status_credentials_until_explicit_revoke(self):
         with patch.object(lifecycle.platform, "system", return_value="Linux"), \
-             patch.object(lifecycle, "_set_worker_stopping"), \
+             patch.object(lifecycle, "_set_worker_stopping") as stopping, \
              patch.object(lifecycle, "_linux_helper", return_value=(True, "service stopped")), \
              patch.object(lifecycle, "_remove_managed_ssh_keys", return_value=(True, "")), \
              patch.object(lifecycle, "_linux_credential_helper") as credential_helper:
@@ -53,7 +54,45 @@ class WorkerLifecycleTests(unittest.TestCase):
         self.assertIn("remain authorized for worker.status", message)
         self.assertIn("explicitly revoked in the Worker credential screen", message)
         self.assertNotIn("job", message.lower())
+        stopping.assert_not_called()
         credential_helper.assert_not_called()
+
+    def test_linux_start_uses_service_status_without_owner_home_markers(self):
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.dict(os.environ, {"HOME": temporary}), \
+                patch.object(lifecycle.platform, "system", return_value="Linux"), \
+                patch.object(lifecycle, "_prepare_ssh_runtime", return_value=(True, "")), \
+                patch.object(lifecycle, "_linux_helper", return_value=(True, "started")) as helper, \
+                patch.object(lifecycle, "_wait_worker_active", return_value=True), \
+                patch.object(lifecycle, "_set_worker_stopping") as stopping:
+            self.assertEqual(lifecycle.start_worker(), (True, "started"))
+
+        helper.assert_called_once_with("start")
+        stopping.assert_not_called()
+        self.assertFalse((Path(temporary) / ".local").exists())
+
+    def test_linux_worker_status_uses_fixed_systemd_unit(self):
+        active = subprocess.CompletedProcess(
+            ["systemctl"], 0, "active\n", "",
+        )
+        with patch.object(lifecycle.platform, "system", return_value="Linux"), \
+                patch.object(lifecycle, "_worker_paths", side_effect=AssertionError("home marker read")), \
+                patch.object(lifecycle.subprocess, "run", return_value=active) as run:
+            self.assertTrue(lifecycle.worker_is_running())
+
+        run.assert_called_once_with(
+            ["/usr/bin/systemctl", "is-active", "compute-relay-worker.service"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+
+    def test_linux_activity_hook_does_not_create_owner_home_state(self):
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.dict(os.environ, {"HOME": temporary}), \
+                patch.object(lifecycle.platform, "system", return_value="Linux"):
+            self.assertEqual(lifecycle.set_worker_service_active(True), (True, ""))
+            self.assertEqual(lifecycle.set_worker_service_active(False), (True, ""))
+
+        self.assertFalse((Path(temporary) / ".local").exists())
 
     def test_linux_credential_helper_uses_fixed_pkexec_command_and_json(self):
         response = {"ok": True, "credential_id": "c2dc2b9f-8ae6-4ffc-a648-1a273bdc0f88",
@@ -184,27 +223,29 @@ class WorkerLifecycleTests(unittest.TestCase):
     def test_worker_gate_tracks_service_identity_and_stop_marker(self):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {"HOME": temporary}):
             state_dir = Path(temporary) / ".local" / "share" / "compute-relay"
-            ok, message = lifecycle.set_worker_service_active(True)
-            self.assertTrue(ok, message)
-            state = json.loads((state_dir / "worker-active.json").read_text(encoding="utf-8"))
-            self.assertEqual(state["pid"], os.getpid())
-            self.assertTrue(lifecycle.worker_service_active())
+            with patch.object(lifecycle.platform, "system", return_value="Darwin"):
+                ok, message = lifecycle.set_worker_service_active(True)
+                self.assertTrue(ok, message)
+                state = json.loads((state_dir / "worker-active.json").read_text(encoding="utf-8"))
+                self.assertEqual(state["pid"], os.getpid())
+                self.assertTrue(lifecycle.worker_service_active())
 
-            lifecycle._set_worker_stopping(True)
-            self.assertTrue((state_dir / "worker-stopping").is_file())
-            self.assertFalse(lifecycle.worker_service_active())
+                lifecycle._set_worker_stopping(True)
+                self.assertTrue((state_dir / "worker-stopping").is_file())
+                self.assertFalse(lifecycle.worker_service_active())
 
-            lifecycle._set_worker_stopping(False)
-            self.assertTrue(lifecycle.worker_service_active())
-            ok, message = lifecycle.set_worker_service_active(False)
-            self.assertTrue(ok, message)
-            self.assertFalse((state_dir / "worker-active.json").exists())
-            self.assertFalse(lifecycle.worker_service_active())
+                lifecycle._set_worker_stopping(False)
+                self.assertTrue(lifecycle.worker_service_active())
+                ok, message = lifecycle.set_worker_service_active(False)
+                self.assertTrue(ok, message)
+                self.assertFalse((state_dir / "worker-active.json").exists())
+                self.assertFalse(lifecycle.worker_service_active())
 
     def test_worker_lifecycle_uses_marker_files_without_importing_task_dispatcher(self):
         with tempfile.TemporaryDirectory() as temporary, \
                 patch.dict(os.environ, {"HOME": temporary}), \
-                patch.dict(sys.modules, {"compute_relay_worker": None}):
+                patch.dict(sys.modules, {"compute_relay_worker": None}), \
+                patch.object(lifecycle.platform, "system", return_value="Darwin"):
             ok, message = lifecycle.set_worker_service_active(True)
             self.assertTrue(ok, message)
             self.assertTrue(lifecycle.worker_service_active())

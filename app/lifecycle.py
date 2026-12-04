@@ -25,6 +25,7 @@ MAC_AGENT = pathlib.Path.home() / "Library" / "LaunchAgents" / f"{MAC_LABEL}.pli
 LINUX_HELPER = ROOT / "linux_worker_helper.py"
 PKEXEC = pathlib.Path("/usr/bin/pkexec")
 MAX_CREDENTIAL_HELPER_IO_BYTES = 16 * 1024
+LINUX_WORKER_UNIT = "compute-relay-worker.service"
 
 
 def _worker_paths() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
@@ -82,6 +83,16 @@ def process_start_ticks(pid: int) -> int | str | None:
 
 
 def worker_service_active() -> bool:
+    if platform.system() == "Linux":
+        try:
+            result = subprocess.run(
+                ["/usr/bin/systemctl", "is-active", LINUX_WORKER_UNIT],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            return result.returncode == 0 and result.stdout.strip() == "active"
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
     state_dir, _, active_file = _worker_paths()
     if _worker_stopping() or state_dir.is_symlink() or active_file.is_symlink():
         return False
@@ -100,6 +111,8 @@ def worker_service_active() -> bool:
 
 
 def set_worker_service_active(active: bool) -> tuple[bool, str]:
+    if platform.system() == "Linux":
+        return True, ""
     try:
         from app.config_io import atomic_write_json, read_json_object
 
@@ -477,13 +490,7 @@ def start_worker() -> tuple[bool, str]:
             return False, message
         started, message = _linux_helper("start")
         if started:
-            try:
-                _set_worker_stopping(False)
-            except (OSError, ValueError) as error:
-                _linux_helper("stop")
-                return False, f"Worker service started but could not be enabled safely: {error}"
             if not _wait_worker_active():
-                _set_worker_stopping(True)
                 _linux_helper("stop")
                 return False, "Worker service started but did not report readiness. Check the service log and retry."
         return (started, message)
@@ -509,10 +516,6 @@ def start_worker() -> tuple[bool, str]:
 
 
 def stop_worker() -> tuple[bool, str]:
-    try:
-        _set_worker_stopping(True)
-    except (OSError, ValueError) as error:
-        return False, f"Could not mark Worker as stopping: {error}"
     if platform.system() == "Linux":
         stopped, detail = _linux_helper("stop")
         if not stopped:
@@ -529,6 +532,10 @@ def stop_worker() -> tuple[bool, str]:
             "Any legacy owner-account Relay entries were cleaned up; OpenSSH and unrelated SSH sessions are unchanged."
         )
     if platform.system() == "Darwin":
+        try:
+            _set_worker_stopping(True)
+        except (OSError, ValueError) as error:
+            return False, f"Could not mark Worker as stopping: {error}"
         uid = os.getuid()
         if MAC_AGENT.is_symlink():
             return False, "Relay’s LaunchAgent path is a symlink and was left unchanged."
@@ -558,21 +565,10 @@ def stop_worker() -> tuple[bool, str]:
 
 
 def worker_is_running() -> bool:
+    if platform.system() == "Linux":
+        return worker_service_active()
     if not worker_service_active():
         return False
-    if platform.system() == "Linux":
-        try:
-            import getpass
-            user = getpass.getuser()
-            if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}\$?", user):
-                return False
-            result = subprocess.run(
-                ["/usr/bin/systemctl", "is-active", f"compute-relay-worker@{user}.service"],
-                capture_output=True, text=True, timeout=5, check=False,
-            )
-            return result.returncode == 0 and result.stdout.strip() == "active"
-        except (OSError, subprocess.TimeoutExpired):
-            return False
     if platform.system() == "Darwin":
         result = subprocess.run(["/bin/launchctl", "print", f"gui/{os.getuid()}/{MAC_LABEL}"], capture_output=True, text=True, timeout=5, check=False)
         return result.returncode == 0

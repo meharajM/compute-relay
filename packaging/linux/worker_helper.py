@@ -20,11 +20,11 @@ import json
 import time
 import types
 
-UNIT = pathlib.Path("/etc/systemd/system/compute-relay-worker@.service")
+UNIT = pathlib.Path("/etc/systemd/system/compute-relay-worker.service")
 MARKER = "# Compute Relay managed worker service"
-USERNAME_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}\$?\Z")
 RELAY_USER = "compute-relay"
 RELAY_HOME = "/var/lib/compute-relay"
+RELAY_STATE_DIR = "/var/lib/compute-relay-worker"
 SSHD = "/usr/sbin/sshd"
 SSHD_CONFIG = pathlib.Path("/etc/ssh/sshd_config")
 SSHD_CONFIG_TRUST_ROOT = pathlib.Path("/etc")
@@ -908,19 +908,30 @@ def service_unit(runtime, app):
     return "\n".join((
         MARKER,
         "[Unit]",
-        "Description=Compute Relay worker for %i",
+        "Description=Compute Relay status worker",
         "After=network-online.target ssh.service",
         "Wants=network-online.target",
         "[Service]",
         "Type=simple",
-        "User=%i",
-        "WorkingDirectory=~",
+        f"User={RELAY_USER}",
+        f"WorkingDirectory={RELAY_STATE_DIR}",
+        f"Environment=HOME={RELAY_STATE_DIR}",
+        "StateDirectory=compute-relay-worker",
+        "StateDirectoryMode=0700",
+        "RuntimeDirectory=compute-relay-worker",
+        "RuntimeDirectoryMode=0700",
         "Environment=PYTHONDONTWRITEBYTECODE=1",
         f"ExecStart={systemd_quote(str(runtime))} {systemd_quote(str(app))} --worker-service",
         "Restart=on-failure",
         "RestartSec=5s",
         "KillMode=control-group",
         "TimeoutStopSec=15s",
+        "NoNewPrivileges=yes",
+        "CapabilityBoundingSet=",
+        "PrivateTmp=yes",
+        "ProtectHome=yes",
+        "ProtectSystem=strict",
+        "RestrictAddressFamilies=AF_INET",
         "[Install]",
         "WantedBy=multi-user.target",
         "",
@@ -1083,12 +1094,7 @@ def main():
         return
     if action not in ("start", "stop"):
         raise RuntimeError("Unsupported worker setup action.")
-    uid = int(os.environ["PKEXEC_UID"])
-    account = pwd.getpwuid(uid)
-    user = account.pw_name
-    if not USERNAME_RE.fullmatch(user):
-        raise RuntimeError("This Linux account name cannot be represented safely in a service name.")
-    unit = f"compute-relay-worker@{user}.service"
+    unit = UNIT.name
     if action == "start":
         runtime, app = trusted_install()
         # apt post-install scripts may start sshd. If an old Relay account is
@@ -1097,6 +1103,9 @@ def main():
             ensure_relay_sshd_policy()
         install_packages()
         prepare_ssh()
+        runtime = validate_runtime(runtime)
+        dispatcher = validate_protocol_script(app)
+        ensure_relay_identity(runtime, dispatcher)
         install_unit(runtime, app)
         if not run(["/usr/bin/systemctl", "enable", unit]):
             raise RuntimeError("The Relay worker could not be enabled at boot.")

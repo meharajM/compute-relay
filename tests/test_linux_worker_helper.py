@@ -585,28 +585,78 @@ class LinuxWorkerHelperTests(unittest.TestCase):
             ["/usr/bin/apt-get", "install", "-y", "openssh-server"],
         ])
 
-    def test_system_service_uses_target_users_home(self):
+    def test_system_service_uses_relay_identity_and_isolates_filesystem_and_network(self):
         unit = worker_helper.service_unit("/opt/Compute Relay/runtime/bin/python3", "/opt/Compute Relay/app/relay_app.py")
-        self.assertIn("User=%i", unit)
-        self.assertIn("WorkingDirectory=~", unit)
+        self.assertIn("User=compute-relay", unit)
+        self.assertIn("WorkingDirectory=/var/lib/compute-relay-worker", unit)
+        self.assertIn("Environment=HOME=/var/lib/compute-relay-worker", unit)
+        self.assertNotIn(f"WorkingDirectory={worker_helper.RELAY_HOME}\n", unit)
+        self.assertNotIn(f"Environment=HOME={worker_helper.RELAY_HOME}\n", unit)
+        self.assertNotEqual(worker_helper.RELAY_STATE_DIR, worker_helper.RELAY_HOME)
+        self.assertIn("StateDirectory=compute-relay-worker", unit)
+        self.assertIn("StateDirectoryMode=0700", unit)
+        self.assertIn("RuntimeDirectory=compute-relay-worker", unit)
+        self.assertIn("RuntimeDirectoryMode=0700", unit)
         self.assertIn("Environment=PYTHONDONTWRITEBYTECODE=1", unit)
-        self.assertNotIn("Environment=HOME=", unit)
-        self.assertNotIn("WorkingDirectory=%h", unit)
+        self.assertIn("NoNewPrivileges=yes", unit)
+        self.assertIn("CapabilityBoundingSet=", unit)
+        self.assertIn("PrivateTmp=yes", unit)
+        self.assertIn("ProtectHome=yes", unit)
+        self.assertIn("ProtectSystem=strict", unit)
+        self.assertIn("RestrictAddressFamilies=AF_INET", unit)
+        self.assertNotIn("AF_INET6", unit)
+        self.assertNotIn("AF_UNIX", unit)
+        self.assertNotIn("%i", unit)
 
     def test_start_restarts_an_active_service_to_load_updated_worker_code(self):
         commands = []
+        calls = []
         completed = subprocess.CompletedProcess(["systemctl"], 0, "", "")
-        with patch.dict(os.environ, {"PKEXEC_UID": str(os.getuid())}), \
-                patch.object(worker_helper.sys, "argv", ["worker-helper", "start"]), \
+        with patch.object(worker_helper.sys, "argv", ["worker-helper", "start"]), \
                 patch.object(worker_helper.os, "geteuid", return_value=0), \
+                patch.object(worker_helper.pwd, "getpwnam", side_effect=KeyError), \
                 patch.object(worker_helper, "trusted_install", return_value=(Path("/runtime"), Path("/app"))), \
+                patch.object(worker_helper, "validate_runtime", return_value=Path("/runtime")), \
+                patch.object(worker_helper, "validate_protocol_script", return_value=Path("/dispatcher")), \
+                patch.object(worker_helper, "ensure_relay_identity", side_effect=lambda *_: calls.append("identity")), \
                 patch.object(worker_helper, "install_packages"), \
                 patch.object(worker_helper, "prepare_ssh"), \
-                patch.object(worker_helper, "install_unit"), \
+                patch.object(worker_helper, "install_unit", side_effect=lambda *_: calls.append("unit")), \
                 patch.object(worker_helper, "run", side_effect=lambda argv: commands.append(argv) or True), \
                 patch.object(worker_helper.subprocess, "run", return_value=completed):
             self.assertEqual(worker_helper.main(), None)
-        self.assertIn(["/usr/bin/systemctl", "restart", f"compute-relay-worker@{worker_helper.pwd.getpwuid(os.getuid()).pw_name}.service"], commands)
+        self.assertEqual(calls, ["identity", "unit"])
+        self.assertIn(["/usr/bin/systemctl", "restart", "compute-relay-worker.service"], commands)
+
+    def test_start_fails_closed_when_relay_identity_cannot_be_ensured(self):
+        with patch.object(worker_helper.sys, "argv", ["worker-helper", "start"]), \
+                patch.object(worker_helper.os, "geteuid", return_value=0), \
+                patch.object(worker_helper, "trusted_install", return_value=(Path("/runtime"), Path("/app"))), \
+                patch.object(worker_helper.pwd, "getpwnam", side_effect=KeyError), \
+                patch.object(worker_helper, "install_packages"), \
+                patch.object(worker_helper, "prepare_ssh"), \
+                patch.object(worker_helper, "validate_runtime", return_value=Path("/runtime")), \
+                patch.object(worker_helper, "validate_protocol_script", return_value=Path("/dispatcher")), \
+                patch.object(worker_helper, "ensure_relay_identity",
+                             side_effect=RuntimeError("identity validation failed")), \
+                patch.object(worker_helper, "install_unit") as install_unit, \
+                patch.object(worker_helper, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "identity validation failed"):
+                worker_helper.main()
+        install_unit.assert_not_called()
+        run.assert_not_called()
+
+    def test_stop_touches_only_the_fixed_relay_unit(self):
+        commands = []
+        with patch.object(worker_helper.sys, "argv", ["worker-helper", "stop"]), \
+                patch.object(worker_helper.os, "geteuid", return_value=0), \
+                patch.object(worker_helper, "run", side_effect=lambda argv: commands.append(argv) or True), \
+                patch.object(worker_helper.subprocess, "run"):
+            worker_helper.main()
+        self.assertEqual(commands, [
+            ["/usr/bin/systemctl", "is-active", "--quiet", "compute-relay-worker.service"],
+            ["/usr/bin/systemctl", "disable", "--now", "compute-relay-worker.service"],
+        ])
 
     def test_start_validates_existing_relay_identity_before_package_install(self):
         with patch.dict(os.environ, {"PKEXEC_UID": str(os.getuid())}), \
