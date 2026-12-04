@@ -5,6 +5,29 @@ on:
   pull_request:
 
 jobs:
+  sandbox-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install pinned Bubblewrap runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes bubblewrap
+          test "$(bwrap --version)" = "bubblewrap 0.9.0"
+      - name: Require Linux namespace execution
+        run: bwrap --unshare-all --unshare-user --die-with-parent --new-session --disable-userns --cap-drop ALL --ro-bind / / --proc /proc --dev /dev -- /usr/bin/true
+      - name: Run sandbox tests without skips
+        run: |
+          set -o pipefail
+          python3 -B -m unittest tests.test_sandbox_runtime -v 2>&1 | tee /tmp/sandbox-tests.log
+          if grep -q 'skipped=' /tmp/sandbox-tests.log; then
+            echo "Sandbox tests skipped in the required Linux isolation job." >&2
+            exit 1
+          fi
+
   unittest:
     strategy:
       matrix:
