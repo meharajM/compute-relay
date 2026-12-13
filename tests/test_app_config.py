@@ -92,7 +92,7 @@ class AgentConfigTests(unittest.TestCase):
                     patch.object(relay_app, "AGY_MCP_PATH", config):
                 ok, message = relay_app.integrate_agent("antigravity")
             self.assertTrue(ok, message)
-            self.assertIn("MCP server verified", message)
+            self.assertIn("Local MCP bridge verified (1 available)", message)
             saved = json.loads(config.read_text(encoding="utf-8"))
             self.assertIn("compute_relay", saved["mcpServers"])
             self.assertFalse((home / ".config" / "compute-handoff" / "config.json").exists())
@@ -109,7 +109,7 @@ class AgentConfigTests(unittest.TestCase):
             with patch.dict(os.environ, {"HOME": str(home)}), patch.object(relay_app, "CONFIG_PATH", relay_config), patch.object(relay_app, "AGY_MCP_PATH", config):
                 ok, message = relay_app.integrate_agent("antigravity")
             self.assertTrue(ok)
-            self.assertIn("MCP server verified", message)
+            self.assertIn("Local MCP bridge verified (1 available)", message)
             data = json.loads(config.read_text(encoding="utf-8"))
             entry = data["mcpServers"]["compute_relay"]
             self.assertEqual(entry["args"], ["-B", str(relay_app.ROOT / "compute_handoff.py"), "--config", str(relay_config), "mcp"])

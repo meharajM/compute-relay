@@ -14,6 +14,7 @@ import platform
 import re
 import secrets
 import select
+import signal
 import shutil
 import socket
 import subprocess
@@ -27,11 +28,15 @@ import webbrowser
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from app.discovery import HostScanner, WorkerBeacon, get_local_ip, get_ssh_fingerprint, worker_ssh_port
+from app.discovery import (
+    HostScanner, PairingAnnouncement, WorkerBeacon, get_local_ip, get_ssh_fingerprint,
+    list_pairing_requests, worker_ssh_port,
+)
 from app.config_io import atomic_write_json, atomic_write_text, config_lock, read_json_object
 from app import lifecycle
 from app import pairing
-from app.pairing_transfer import HostKeyShare, fetch_host_key
+from app import release_update
+from app.pairing_transfer import HostKeyShare, PairingReview, SHARE_TTL_SECONDS, fetch_host_key, review_host_request
 from app import sandbox_runtime
 from app import worker_credentials
 
@@ -48,8 +53,38 @@ STATE = {
 }
 BEACON = WorkerBeacon()
 SCANNER = HostScanner()
+PAIRING_ANNOUNCEMENT = PairingAnnouncement()
 HOST_KEY_SHARE = HostKeyShare()
+PAIRING_REVIEW_SHARE = HostKeyShare()
+PAIRING_REVIEW = None
+WORKER_PAIRING_REVIEW = None
 ROLE_OPERATION_LOCK = threading.Lock()
+PAIRING_OPERATION_LOCK = threading.Lock()
+WORKER_PAIRING_REVIEW_LOCK = threading.Lock()
+
+
+def stop_pairing_review() -> None:
+    global PAIRING_REVIEW
+    PAIRING_REVIEW = None
+    PAIRING_ANNOUNCEMENT.stop()
+    PAIRING_REVIEW_SHARE.stop()
+
+
+def start_pairing_review(result: dict) -> str:
+    global PAIRING_REVIEW
+    stop_pairing_review()
+    host, port = result["host"], result["ssh_port"]
+    review = PairingReview(host, result["fingerprint"], result["host_fingerprint"])
+    share = PAIRING_REVIEW_SHARE.start(
+        result["public_key"], result["host_fingerprint"], get_local_ip((host, port)), review=review,
+    )
+    try:
+        PAIRING_ANNOUNCEMENT.start(result["fingerprint"], result["public_key"], share["port"], review.commitment)
+    except BaseException:
+        PAIRING_REVIEW_SHARE.stop()
+        raise
+    PAIRING_REVIEW = review
+    return review.commitment
 
 
 def _unique_request_object(pairs: list[tuple[str, object]]) -> dict:
@@ -157,6 +192,7 @@ HTML = """<!doctype html>
   .pair-actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
   .pair-key { margin-top:12px; }
   .pair-key label { margin-top:0; }
+  .pair-code { font-size:1.6rem; font-weight:700; font-variant-numeric:tabular-nums; }
   .pair-status { margin-top:12px; }
   .pair-step details { margin-top:10px; }
   .pair-step summary { cursor:pointer; color:var(--accent-strong); font-size:14px; }
@@ -178,6 +214,13 @@ HTML = """<!doctype html>
     </div>
   </header>
 
+  <section class="card" id="appUpdates" aria-label="App updates" hidden>
+    <div class="pair-actions">
+      <span id="appUpdateStatus" role="status"></span>
+      <button type="button" id="appUpdateAction" onclick="runAppUpdate()">Check for updates</button>
+    </div>
+  </section>
+
   <section class="card role-card" aria-labelledby="roleHeading">
     <div>
       <div class="eyebrow">This computer</div>
@@ -196,7 +239,7 @@ HTML = """<!doctype html>
     <p class="muted" id="setupIntro">Choose a role for this computer, then start the other computer as a Worker.</p>
     <ol class="setup-steps" id="setupSteps">
       <li>Start Worker on the computer that will run your project.</li>
-      <li>Choose its LAN address, or enter its address over your VPN.</li>
+      <li>Select Pair Worker on the Host.</li>
       <li>Pair a Relay-only identity and verify the status-only connection. Task capabilities are unavailable.</li>
     </ol>
   </section>
@@ -207,41 +250,20 @@ HTML = """<!doctype html>
       <div id="activeWorker" class="muted"></div>
       <button type="button" id="changeWorkerButton" onclick="showWorkerPicker()" hidden>Change worker</button>
       <div id="workerPicker" hidden>
-      <p class="muted">Pair a Linux Worker with Host-key approval support. Relay uses its own dedicated key and never asks for a Worker account password. Workers that do not advertise pairing support can still be selected; check their screen for Host approval. Mac and Termux Workers are not supported in this status-only release.</p>
       <div class="pairing-flow" aria-label="Pair a Linux Worker">
-        <section class="pair-step" aria-labelledby="hostPairStep1Title">
-          <h3 id="hostPairStep1Title">1. Choose and confirm the Worker</h3>
-          <p class="muted">Select a compatible Worker below, or enter its address over your VPN. Compare its SSH fingerprint with the one shown on the Worker screen.</p>
-          <div id="workersList" class="muted">Scanning local network...</div>
-          <div class="pair-fields">
-            <div class="target-field"><label for="manualTarget">Worker hostname or IP</label><input id="manualTarget" name="manualTarget" autocomplete="off" spellcheck="false" placeholder="192.168.1.24" oninput="resetWorkerPairingReview()" /></div>
-            <div><label for="manualPort">SSH port</label><input id="manualPort" name="manualPort" type="number" min="1" max="65535" value="22" oninput="resetWorkerPairingReview()" /></div>
-            <div class="target-field"><label for="pairFingerprint">Worker SSH fingerprint</label><input id="pairFingerprint" autocomplete="off" spellcheck="false" placeholder="SHA256:…" oninput="resetWorkerPairingReview()" /></div>
-            <label class="pair-confirm"><input type="checkbox" id="pairConfirmation" />I compared this Worker fingerprint with its screen.</label>
-            <button type="button" class="primary" id="preparePairButton" onclick="prepareWorkerPairing()">Check fingerprint and prepare key</button>
-          </div>
-          <p class="setup-note">Confirm the Worker app shows “Pair with a Host” or “Approve a Host credential.” If neither appears, update and reopen the Linux Worker app.</p>
+        <div id="workersList" class="muted">Scanning local network...</div>
+        <section class="pair-step" id="workerPairingStep" aria-label="Pair with the Worker" hidden>
+          <pre id="selectedWorkerIdentity" class="pair-status"></pre>
+          <input id="manualTarget" type="hidden" />
+          <input id="manualPort" type="hidden" />
+          <input id="pairFingerprint" type="hidden" />
+          <button type="button" class="primary" id="preparePairButton" onclick="prepareWorkerPairing()">Send pairing request</button>
         </section>
-        <section class="pair-step" id="hostKeyShareStep" aria-labelledby="hostPairStep2Title" hidden>
-          <h3 id="hostPairStep2Title">2. Share this Host key</h3>
-          <p class="muted">Start Host above, then open a one-time share. On the Worker, enter the address, port, and code shown here. The share expires after two minutes.</p>
-          <pre id="hostKeyFingerprint" class="pair-status" role="status" aria-live="polite"></pre>
-          <div class="pair-actions">
-            <button type="button" class="primary" id="shareRelayPublicKeyButton" onclick="shareRelayPublicKey()" disabled>Open one-time share</button>
-          </div>
-          <pre id="relayKeyShareStatus" class="pair-status" role="status" aria-live="polite">Start Host before opening the share.</pre>
-          <details class="pair-key">
-            <summary>Manual fallback: copy the Host public key</summary>
-            <label for="relayPublicKey">Host public key</label>
-            <textarea id="relayPublicKey" rows="3" readonly autocomplete="off" spellcheck="false" placeholder="The Host public key appears after preparation."></textarea>
-            <button type="button" id="copyRelayPublicKeyButton" onclick="copyRelayPublicKey()" disabled>Copy public key</button>
-            <p class="muted">Paste it into the Worker’s manual key field, then compare the fingerprint before approval.</p>
-          </details>
-        </section>
-        <section class="pair-step" id="hostVerifyStep" aria-labelledby="hostPairStep3Title" hidden>
-          <h3 id="hostPairStep3Title">3. Approve on the Worker, then verify</h3>
-          <p class="muted">On the Worker, compare the Host key fingerprint with the value above and approve it locally. Approval grants only <code>worker.status</code>.</p>
-          <label class="pair-confirm"><input type="checkbox" id="workerApprovalConfirmation" onchange="updateWorkerApprovalState()" />The Worker shows this Host fingerprint and says the Host was approved.</label>
+        <section class="pair-step" id="hostVerifyStep" aria-label="Approve on the Worker" hidden>
+          <h3>Approve on the Worker</h3>
+          <p class="muted">Open the pairing request on the Worker and compare the five-digit code on both screens.</p>
+          <p id="hostPairingCode" class="pair-code" role="status">Waiting for the Worker to open the request…</p>
+          <label class="pair-confirm"><input type="checkbox" id="workerApprovalConfirmation" onchange="updateWorkerApprovalState()" />Both codes match and I approved this Host on the Worker.</label>
           <button type="button" class="primary" id="pairButton" onclick="verifyWorkerPairing()" disabled>Verify Worker status</button>
         </section>
         <pre id="pairingStatus" class="pair-status" role="status" aria-live="polite">Choose a Worker to begin. Pairing is complete only after status verification succeeds.</pre>
@@ -293,28 +315,13 @@ HTML = """<!doctype html>
     </div>
     <section class="card" id="workerCredentialsCard" aria-labelledby="workerCredentialsTitle" hidden>
       <h2 id="workerCredentialsTitle">Pair with a Host</h2>
-      <p class="muted">Keep the Host screen open. The Host must be running and sharing its key before you fetch it. If this section is missing, update and reopen the Linux Worker app.</p>
-      <section class="pair-step" aria-labelledby="workerPairStep1Title">
-        <h3 id="workerPairStep1Title">1. Fetch the Host key</h3>
-        <p class="muted">Enter the Host address, share port, and eight-digit code shown on the Host screen. The public key travels over unencrypted HTTP.</p>
-        <div class="pair-fields">
-          <div class="target-field"><label for="hostShareAddress">Host LAN/VPN IPv4 address</label><input id="hostShareAddress" autocomplete="off" spellcheck="false" placeholder="192.168.1.10" /></div>
-          <div><label for="hostSharePort">Share port</label><input id="hostSharePort" type="number" min="1" max="65535" /></div>
-          <div class="target-field"><label for="hostShareCode">Eight-digit code</label><input id="hostShareCode" inputmode="numeric" autocomplete="one-time-code" maxlength="8" pattern="[0-9]{8}" /></div>
-          <button type="button" id="fetchHostKeyButton" onclick="fetchHostPublicKey()">Fetch Host key</button>
-        </div>
-        <pre id="hostKeyFingerprintStatus" class="pair-status" role="status" aria-live="polite">No Host key fetched.</pre>
-        <details>
-          <summary>Manual fallback: paste a Host public key</summary>
-          <label for="hostPublicKey">Host public key</label>
-          <textarea id="hostPublicKey" rows="3" autocomplete="off" autocapitalize="off" spellcheck="false" oninput="resetHostKeyReview('Public key changed. Verify its fingerprint with the Host before approval.')" placeholder="ssh-ed25519 AAAA… host-label"></textarea>
-          <button type="button" id="inspectHostKeyButton" onclick="inspectManualHostKey()">Check fingerprint</button>
-        </details>
-      </section>
-      <section class="pair-step" id="workerKeyApprovalStep" aria-labelledby="workerPairStep2Title" hidden>
-        <h3 id="workerPairStep2Title">2. Compare and approve</h3>
-        <p class="muted">Compare this fingerprint with the Host screen. Do not approve if it differs. Approval grants only <code>worker.status</code>.</p>
-        <label class="pair-confirm"><input type="checkbox" id="hostKeyConfirmation" onchange="updateHostKeyApprovalState()" />I compared the Host fingerprint and approve this Host for worker.status.</label>
+      <p class="muted">Choose <strong>Pair Worker</strong> on the Host. Its request appears here.</p>
+      <div id="hostPairingRequests" role="status" aria-live="polite">Waiting for a Host pairing request…</div>
+      <section class="pair-step" id="workerKeyApprovalStep" aria-label="Compare and approve" hidden>
+        <h3>Compare and approve</h3>
+        <p class="muted">Check that the five-digit code matches the Host screen. Approval grants <code>worker.status</code>.</p>
+        <p id="workerPairingCode" class="pair-code" role="status"></p>
+        <label class="pair-confirm"><input type="checkbox" id="hostKeyConfirmation" onchange="updateHostKeyApprovalState()" />Both codes match. I approve this Host for Worker status.</label>
         <button type="button" class="primary" id="approveHostKeyButton" onclick="enrollWorkerCredential()" disabled>Approve Host</button>
       </section>
       <pre id="workerCredentialStatus" role="status" aria-live="polite" style="margin-top:10px;">No Host key has been approved.</pre>
@@ -328,6 +335,28 @@ HTML = """<!doctype html>
 
 <script>
 const sessionToken = '{{SESSION_TOKEN}}';
+let updateAction = 'check';
+let updateRequestPending = false;
+function showAppUpdate(update) {
+  document.getElementById('appUpdates').hidden = update.phase === 'unsupported';
+  const status = document.getElementById('appUpdateStatus');
+  if (status.textContent !== update.message) status.textContent = update.message;
+  const button = document.getElementById('appUpdateAction');
+  updateAction = update.phase === 'available' ? 'install' : 'check';
+  button.textContent = updateAction === 'install' ? 'Update' : 'Check for updates';
+  button.disabled = ['checking', 'installing', 'restarting'].includes(update.phase);
+}
+async function runAppUpdate(action = updateAction) {
+  if (!window.computeRelay?.update || updateRequestPending) return;
+  updateRequestPending = true;
+  try {
+    showAppUpdate(await window.computeRelay.update(action));
+  } catch (error) {
+    showAppUpdate({ phase: 'error', message: error.message });
+  } finally {
+    updateRequestPending = false;
+  }
+}
 async function api(path, opts) {
   const method = opts?.method || 'GET';
   const response = await window.computeRelay.request(path, {
@@ -357,7 +386,12 @@ function renderWorkerCredentials(records) {
     button.type = 'button';
     button.textContent = 'Revoke';
     button.addEventListener('click', () => revokeWorkerCredential(credential.credential_id, button));
-    row.append(detail, button);
+    const inference = document.createElement('button');
+    inference.type = 'button';
+    const enable = !credential.grants.includes('inference');
+    inference.textContent = enable ? 'Allow local inference' : 'Remove inference access';
+    inference.addEventListener('click', () => changeInferenceAccess(credential, enable, inference));
+    row.append(detail, inference, button);
     list.append(row);
   }
 }
@@ -371,97 +405,88 @@ async function loadWorkerCredentials() {
   }
 }
 let hostKeyReviewed = false;
-function resetHostKeyReview(message = 'No Host key fetched.') {
+let hostKeyReviewBusy = false;
+let displayedRequests = '';
+let hostPairingCommitment = null;
+function resetHostKeyReview() {
+  hostPairingCommitment = null;
   document.getElementById('hostKeyConfirmation').checked = false;
   hostKeyReviewed = false;
-  document.getElementById('hostKeyFingerprintStatus').textContent = message;
   document.getElementById('workerKeyApprovalStep').hidden = true;
   updateHostKeyApprovalState();
 }
 function setHostKeyReviewBusy(busy) {
-  document.getElementById('fetchHostKeyButton').disabled = busy;
-  document.getElementById('inspectHostKeyButton').disabled = busy;
-  document.getElementById('hostPublicKey').readOnly = busy;
-  updateHostKeyApprovalState(busy);
+  hostKeyReviewBusy = busy;
+  updateHostKeyApprovalState();
 }
-function updateHostKeyApprovalState(busy = false) {
-  const hasKey = Boolean(document.getElementById('hostPublicKey').value.trim());
-  document.getElementById('hostKeyConfirmation').disabled = busy || !hasKey || !hostKeyReviewed;
-  document.getElementById('approveHostKeyButton').disabled =
-    busy || !hasKey || !hostKeyReviewed || !document.getElementById('hostKeyConfirmation').checked;
+function updateHostKeyApprovalState() {
+  const confirmation = document.getElementById('hostKeyConfirmation');
+  confirmation.disabled = hostKeyReviewBusy || !hostKeyReviewed;
+  document.getElementById('approveHostKeyButton').disabled = confirmation.disabled || !confirmation.checked;
 }
-async function inspectManualHostKey() {
-  const keyField = document.getElementById('hostPublicKey');
-  const status = document.getElementById('hostKeyFingerprintStatus');
-  if (!keyField.value.trim()) {
-    resetHostKeyReview('Paste the Host public key first.');
-    return;
-  }
+async function reviewHostRequest(request) {
+  if (hostKeyReviewBusy) return;
+  resetHostKeyReview();
   setHostKeyReviewBusy(true);
-  status.textContent = 'Checking the pasted Host key…';
+  const status = document.getElementById('workerCredentialStatus');
+  status.textContent = 'Getting the comparison code…';
   try {
-    const response = await api('/api/pair/inspect-host-key', {
-      method: 'POST', body: JSON.stringify({ public_key: keyField.value }),
+    const result = await api('/api/pair/review', {
+      method: 'POST', body: JSON.stringify({ commitment: request.commitment }),
     });
+    hostPairingCommitment = request.commitment;
+    document.getElementById('workerPairingCode').textContent = result.code;
     hostKeyReviewed = true;
-    status.textContent = `Host key fingerprint. Compare it with the Host screen before approval:\n${response.fingerprint}`;
     document.getElementById('workerKeyApprovalStep').hidden = false;
-    updateHostKeyApprovalState();
-  } catch (error) {
-    resetHostKeyReview(`Could not check this Host key: ${error.message}`);
-  } finally {
-    setHostKeyReviewBusy(false);
-  }
-}
-async function fetchHostPublicKey() {
-  if (document.getElementById('fetchHostKeyButton').disabled) return;
-  const keyField = document.getElementById('hostPublicKey');
-  const status = document.getElementById('hostKeyFingerprintStatus');
-  setHostKeyReviewBusy(true);
-  keyField.value = '';
-  resetHostKeyReview('Fetching the public key from the Host…');
-  try {
-    const response = await api('/api/pair/fetch-host-key', {
-      method: 'POST',
-      body: JSON.stringify({
-        host: document.getElementById('hostShareAddress').value.trim(),
-        port: Number(document.getElementById('hostSharePort').value),
-        code: document.getElementById('hostShareCode').value.trim(),
-      }),
-    });
-    keyField.value = response.public_key;
-    hostKeyReviewed = true;
-    status.textContent = `Host key fetched. Compare this fingerprint with the Host screen before approval:\n${response.fingerprint}`;
-    document.getElementById('workerKeyApprovalStep').hidden = false;
-    updateHostKeyApprovalState();
+    status.textContent = '';
   } catch (error) {
     status.textContent = error.message;
   } finally {
     setHostKeyReviewBusy(false);
   }
+  if (hostKeyReviewed) document.getElementById('hostKeyConfirmation').focus();
+}
+async function loadPairingRequests() {
+  const list = document.getElementById('hostPairingRequests');
+  try {
+    const {requests} = await api('/api/pair/requests');
+    const snapshot = JSON.stringify(requests);
+    if (snapshot === displayedRequests) return;
+    displayedRequests = snapshot;
+    list.replaceChildren();
+    if (!requests.length) list.textContent = 'Waiting for a Host pairing request…';
+    for (const request of requests) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = `Review Host request from ${request.target}`;
+      button.addEventListener('click', () => reviewHostRequest(request));
+      list.append(button);
+    }
+  } catch (error) {
+    displayedRequests = '';
+    list.textContent = error.message;
+  }
 }
 async function enrollWorkerCredential() {
-  const keyField = document.getElementById('hostPublicKey');
   const confirmation = document.getElementById('hostKeyConfirmation');
   const button = document.getElementById('approveHostKeyButton');
   const status = document.getElementById('workerCredentialStatus');
   if (button.disabled) return;
-  if (!keyField.value.trim()) {
-    status.textContent = 'Enter a Host public key before approval.';
+  if (!hostPairingCommitment) {
+    status.textContent = 'Review the Host request and compare its code before approval.';
     return;
   }
   if (!confirmation.checked) {
-    status.textContent = 'Check the approval box after verifying this Host key.';
+    status.textContent = 'Check the approval box after comparing both codes.';
     return;
   }
   setHostKeyReviewBusy(true);
   status.textContent = 'Requesting Linux authorization and adding this Host key…';
   try {
-    const response = await api('/api/worker-credentials/enroll', {
-      method: 'POST', body: JSON.stringify({ public_key: keyField.value, confirmed: true }),
+    const response = await api('/api/pair/approve', {
+      method: 'POST', body: JSON.stringify({ commitment: hostPairingCommitment, confirmed: true }),
     });
     const credential = response.credential;
-    keyField.value = '';
     resetHostKeyReview();
     status.textContent = `Host approved. Fingerprint: ${credential.fingerprint}\nCredential ID: ${credential.credential_id}\nHost ID: ${credential.host_id}\nGrants: ${credential.grants.join(', ')}`;
     await loadWorkerCredentials();
@@ -469,6 +494,25 @@ async function enrollWorkerCredential() {
     status.textContent = error.message;
   } finally {
     setHostKeyReviewBusy(false);
+  }
+}
+async function changeInferenceAccess(credential, enabled, button) {
+  const action = enabled
+    ? 'Allow this Host to list approved local models, send text, and use Worker compute for generation?'
+    : 'Remove local inference access and cancel this Host’s active generation?';
+  if (!window.confirm(action + '\\n' + credential.fingerprint)) return;
+  const status = document.getElementById('workerCredentialStatus');
+  button.disabled = true;
+  status.textContent = 'Requesting Linux authorization…';
+  try {
+    await api('/api/worker-credentials/inference', {
+      method: 'POST', body: JSON.stringify({credential_id: credential.credential_id, enabled, confirmed: true}),
+    });
+    status.textContent = enabled ? 'Inference access granted for approved local models.' : 'Inference access removed.';
+    await loadWorkerCredentials();
+  } catch (error) {
+    status.textContent = error.message;
+    button.disabled = false;
   }
 }
 async function revokeWorkerCredential(credentialId, button) {
@@ -523,27 +567,38 @@ async function toggleRole() {
 }
 let pairingDraftRevision = 0;
 let workerPickerOpen = false;
-function setPreparedWorkerKey(publicKey, fingerprint = '') {
-  const prepared = Boolean(publicKey);
-  document.getElementById('relayPublicKey').value = publicKey;
-  document.getElementById('hostKeyFingerprint').textContent = prepared ? `Host key fingerprint:\n${fingerprint}` : '';
-  document.getElementById('hostKeyShareStep').hidden = !prepared;
-  document.getElementById('hostVerifyStep').hidden = !prepared;
-  document.getElementById('copyRelayPublicKeyButton').disabled = !prepared;
-  document.getElementById('shareRelayPublicKeyButton').disabled = !prepared;
+let displayedWorkers = '';
+let pairingCommitment = null;
+let pairingCode = null;
+function setPairingRequest(commitment) {
+  pairingCommitment = commitment;
+  pairingCode = null;
+  document.getElementById('hostVerifyStep').hidden = !commitment;
+  document.getElementById('hostPairingCode').textContent = 'Waiting for the Worker to open the request…';
   updateWorkerApprovalState();
+}
+async function loadHostPairingCode() {
+  const pending = pairingCommitment;
+  if (!pending || pairingCode) return;
+  try {
+    const result = await api('/api/pair/review-code');
+    if (pairingCommitment !== pending || result.commitment !== pending || !result.code) return;
+    pairingCode = result.code;
+    document.getElementById('hostPairingCode').textContent = pairingCode;
+    updateWorkerApprovalState();
+  } catch (_error) {
+    // The next refresh can retry a transient local connection error.
+  }
 }
 function resetWorkerPairingReview() {
   pairingDraftRevision++;
-  document.getElementById('pairConfirmation').checked = false;
   document.getElementById('workerApprovalConfirmation').checked = false;
-  setPreparedWorkerKey('');
-  document.getElementById('relayKeyShareStatus').textContent = 'Share the public key to get a short code for the Worker.';
-  document.getElementById('pairingStatus').textContent = 'Worker details changed. Compare the fingerprint and prepare the key again.';
+  setPairingRequest(null);
+  document.getElementById('preparePairButton').textContent = 'Send pairing request';
 }
 function updateWorkerApprovalState() {
   document.getElementById('pairButton').disabled =
-    !document.getElementById('relayPublicKey').value || !document.getElementById('workerApprovalConfirmation').checked;
+    !pairingCode || !document.getElementById('workerApprovalConfirmation').checked;
 }
 async function prepareWorkerPairing() {
   const button = document.getElementById('preparePairButton');
@@ -551,62 +606,29 @@ async function prepareWorkerPairing() {
   const host = document.getElementById('manualTarget').value.trim();
   const port = Number(document.getElementById('manualPort').value);
   const fingerprint = document.getElementById('pairFingerprint').value.trim();
-  if (!document.getElementById('pairConfirmation').checked) {
-    status.textContent = 'Compare the Worker fingerprint with its screen, then check the confirmation box.';
-    return;
-  }
-  resetWorkerPairingReview();
+  document.getElementById('workerApprovalConfirmation').checked = false;
+  setPairingRequest(null);
   const revision = pairingDraftRevision;
   button.disabled = true;
-  status.textContent = 'Checking the Worker fingerprint and preparing the Host key…';
+  status.textContent = 'Checking the Worker fingerprint and sending the pairing request…';
   try {
-    const result = await api('/api/pair/prepare', {
+    const result = await api('/api/pair/request', {
       method: 'POST',
       body: JSON.stringify({ host, ssh_port: port, fingerprint, confirmed: true, worker_platform: 'Linux' }),
     });
     if (revision !== pairingDraftRevision) return;
-    setPreparedWorkerKey(result.public_key, result.host_fingerprint);
-    status.textContent = 'Worker fingerprint verified. Keep Host running, then open the one-time share in step 2.';
+    setPairingRequest(result.commitment);
+    loadHostPairingCode();
+    button.textContent = 'Resend pairing request';
+    status.textContent = 'Pairing request sent. Open Compute Relay on the Worker to review it.';
   } catch (error) {
     if (revision === pairingDraftRevision) status.textContent = `Could not prepare pairing: ${error.message}`;
   } finally {
     button.disabled = false;
   }
 }
-async function shareRelayPublicKey() {
-  const button = document.getElementById('shareRelayPublicKeyButton');
-  const status = document.getElementById('relayKeyShareStatus');
-  const revision = pairingDraftRevision;
-  button.disabled = true;
-  status.textContent = 'Opening a one-time share on this Host…';
-  try {
-    const result = await api('/api/pair/share-start', {
-      method: 'POST', body: JSON.stringify({ confirmed: true }),
-    });
-    if (revision === pairingDraftRevision) {
-      status.textContent = `On the Worker, enter:\nHost address: ${result.host}\nShare port: ${result.port}\nOne-time code: ${result.code}\n\nThen compare this Host fingerprint before approval:\n${result.fingerprint}\n\nShare expires in ${result.expires_in} seconds.`;
-    }
-  } catch (error) {
-    if (revision === pairingDraftRevision) status.textContent = error.message;
-  } finally {
-    if (revision === pairingDraftRevision) button.disabled = false;
-  }
-}
-async function copyRelayPublicKey() {
-  const key = document.getElementById('relayPublicKey');
-  const status = document.getElementById('pairingStatus');
-  if (!key.value) return;
-  key.focus();
-  key.select();
-  try {
-    await navigator.clipboard.writeText(key.value);
-    status.textContent = 'Host public key copied. Paste it into the Worker’s manual key field, then compare the full key.';
-  } catch (_error) {
-    document.execCommand('copy');
-    status.textContent = 'Host public key selected. Copy it into the Worker’s manual key field, then compare the full key.';
-  }
-}
-function preparePair(host, port, fingerprint, platform) {
+async function preparePair(host, port, fingerprint, platform, hostname) {
+  if (document.getElementById('preparePairButton').disabled) return;
   if (platform !== 'Linux') {
     document.getElementById('pairingStatus').textContent = 'Only Linux Workers are supported for this status-only pairing flow. Mac and Termux Workers are not available yet.';
     return;
@@ -615,25 +637,27 @@ function preparePair(host, port, fingerprint, platform) {
   document.getElementById('manualTarget').value = host;
   document.getElementById('manualPort').value = String(port);
   document.getElementById('pairFingerprint').value = /^SHA256:[A-Za-z0-9+/]{20,50}$/.test(fingerprint) ? fingerprint : '';
-  document.getElementById('pairingStatus').textContent = 'Worker selected. Compare the fingerprint above with the Worker screen.';
-  document.getElementById('pairConfirmation').focus();
+  document.getElementById('workerPairingStep').hidden = false;
+  document.getElementById('selectedWorkerIdentity').textContent = hostname;
+  await prepareWorkerPairing();
 }
 async function verifyWorkerPairing() {
   const button = document.getElementById('pairButton');
   const status = document.getElementById('pairingStatus');
   const revision = pairingDraftRevision;
-  if (!document.getElementById('workerApprovalConfirmation').checked) {
-    status.textContent = 'Confirm that the Worker approved the matching Host fingerprint first.';
+  if (!pairingCode || !document.getElementById('workerApprovalConfirmation').checked) {
+    status.textContent = 'Confirm that the codes match and the Worker approved this Host.';
     return;
   }
   button.disabled = true;
   status.textContent = 'Verifying the approved key by requesting worker.status…';
   try {
     const result = await api('/api/pair/verify', {
-      method: 'POST', body: JSON.stringify({ confirmed: true }),
+      method: 'POST', body: JSON.stringify({ confirmed: true, commitment: pairingCommitment }),
     });
     if (revision !== pairingDraftRevision) return;
     workerPickerOpen = false;
+    document.getElementById('workerPairingStep').hidden = true;
     resetWorkerPairingReview();
     await refresh();
     status.textContent = result.message || 'Worker status verified. Keep Compute Relay running in Host mode to use worker.status.';
@@ -682,7 +706,7 @@ function renderWorkerList(container, workers) {
   if (!workers.length) {
     const empty = document.createElement('p');
     empty.className = 'muted';
-    empty.textContent = 'No workers are broadcasting yet. Start Worker on the other macOS or Linux computer, or enter its address over your VPN.';
+    empty.textContent = 'No workers found. Start Compute Relay in Worker mode on the Linux computer.';
     container.append(empty);
     return;
   }
@@ -696,10 +720,10 @@ function renderWorkerList(container, workers) {
       subtitle: `${String(worker.platform || 'Linux')} · ${worker.ip} · SSH ${port}${linuxWorker && !pairingSupported ? ' · Pairing support not advertised; check Worker approval screen' : ''}`,
       fingerprint: String(worker.fingerprint || 'unknown'),
       onPair: linuxWorker
-        ? () => preparePair(worker.ip, port, String(worker.fingerprint || ''), worker.platform)
+        ? () => preparePair(worker.ip, port, String(worker.fingerprint || ''), worker.platform, worker.hostname)
         : null,
       unavailableText: linuxWorker
-        ? 'No pairing support advertised; update Worker or use a compatible manual address'
+        ? 'Update and reopen Compute Relay on the Worker'
         : 'Pairing requires a Linux Worker',
     });
   }
@@ -930,10 +954,10 @@ async function refresh() {
   const setupGuide = document.getElementById('setupGuide');
   document.getElementById('setupTitle').textContent = s.mode === 'host' ? 'Connect your computers' : 'Make this computer available';
   document.getElementById('setupIntro').textContent = s.mode === 'host'
-    ? 'Start Host and Worker, share the Host public key with a one-time code, then verify the pairing.'
+    ? 'Start Host and Worker, then choose Pair Worker on the Host.'
     : 'Relay prepares the existing SSH service and keeps its Worker service available after the app window closes.';
   document.getElementById('setupSteps').innerHTML = s.mode === 'host'
-    ? '<li>Start Host and Worker. Compare the Worker SSH fingerprint with the Host screen.</li><li>Prepare the Host key and share it with a one-time code. Compare the Host key fingerprint on the Worker before approving it.</li><li>Verify the pairing from the Host. Only worker.status is available.</li>'
+    ? '<li>Choose Pair Worker on the Host.</li><li>Open the request on the Worker and confirm that the five-digit codes match.</li><li>Verify the pairing from the Host. Only worker.status is available.</li>'
     : '<li>Start Worker and approve any operating system setup prompt.</li><li>Confirm that OpenSSH is reachable on this computer.</li><li>Use the Host app to verify SSH access.</li>';
   const roleStatus = document.getElementById('roleStatus');
   roleStatus.className = 'status' + (s.role_running ? (s.mode === 'worker' ? ' ready' : ' active') : '');
@@ -952,17 +976,15 @@ async function refresh() {
 
   if (s.mode === 'host') {
     if (s.pairing_pending_host && pairingDraftRevision === 0) {
-      try {
-        const identity = await api('/api/host-identity');
-        if (pairingDraftRevision === 0) {
-          pairingDraftRevision++;
-          document.getElementById('manualTarget').value = s.pairing_pending_host;
-          document.getElementById('manualPort').value = String(s.pairing_pending_port || 22);
-          document.getElementById('pairFingerprint').value = s.pairing_pending_fingerprint || '';
-          setPreparedWorkerKey(identity.public_key, identity.fingerprint);
-        }
-      } catch (_error) {
-        if (pairingDraftRevision === 0) setPreparedWorkerKey('');
+      const review = await api('/api/pair/review-code');
+      if (pairingDraftRevision === 0) {
+        pairingDraftRevision++;
+        document.getElementById('manualTarget').value = s.pairing_pending_host;
+        document.getElementById('manualPort').value = String(s.pairing_pending_port || 22);
+        document.getElementById('pairFingerprint').value = s.pairing_pending_fingerprint || '';
+        document.getElementById('workerPairingStep').hidden = false;
+        document.getElementById('selectedWorkerIdentity').textContent = s.pairing_pending_host;
+        setPairingRequest(review.commitment);
       }
     }
     const [st, w] = await Promise.all([api('/api/status'), api('/api/workers')]);
@@ -972,7 +994,7 @@ async function refresh() {
       document.getElementById('setupTitle').textContent = s.configured_target ? 'Worker connection check' : 'Connect your computers';
       document.getElementById('setupIntro').textContent = s.configured_target
         ? 'Relay could not verify its saved Worker identity. Check the Worker SSH service and Relay key approval.'
-        : 'Start the Linux Worker, compare its SSH fingerprint, and prepare a Relay public key for local approval.';
+        : 'Choose Pair Worker beside the discovered Linux Worker.';
     }
     document.getElementById('hostStatus').textContent = st.output || 'Not connected';
     const el = document.getElementById('workersList');
@@ -983,7 +1005,14 @@ async function refresh() {
     } else {
       renderActiveWorker('', target, false);
     }
-    if (!authenticated || workerPickerOpen) renderWorkerList(el, Array.isArray(w.workers) ? w.workers : []);
+    if (!authenticated || workerPickerOpen) {
+      const workers = Array.isArray(w.workers) ? w.workers : [];
+      const snapshot = JSON.stringify(workers.map(({last_seen, ...worker}) => worker));
+      if (snapshot !== displayedWorkers) {
+        displayedWorkers = snapshot;
+        renderWorkerList(el, workers);
+      }
+    }
     document.getElementById('taskOut').textContent = authenticated
       ? 'Relay identity authenticated. Tasks and process data are unavailable until scoped Worker brokers are integrated.'
       : 'Unavailable. Pair a Relay identity first; only worker.status will be enabled.';
@@ -997,7 +1026,7 @@ async function refresh() {
       `SSH Fingerprint: ${s.fingerprint}`;
     const credentialCard = document.getElementById('workerCredentialsCard');
     credentialCard.hidden = s.mode !== 'worker' || s.credential_enrollment_supported !== true;
-    if (!credentialCard.hidden) loadWorkerCredentials();
+    if (!credentialCard.hidden) await Promise.all([loadWorkerCredentials(), loadPairingRequests()]);
   }
   } finally {
     refreshing = false;
@@ -1005,6 +1034,10 @@ async function refresh() {
 }
 refresh();
 setInterval(refresh, 3000);
+setInterval(loadHostPairingCode, 1500);
+runAppUpdate('check');
+setInterval(() => runAppUpdate('check'), 6 * 60 * 60 * 1000);
+setInterval(() => runAppUpdate('state'), 2000);
 </script>
 </body>
 </html>
@@ -1060,13 +1093,13 @@ def _validate_worker_credential_metadata(value: object) -> dict:
         raise ValueError("Saved Worker credential fingerprint is malformed.") from error
     encoded_digest = fingerprint.removeprefix("SHA256:")
     if (len(digest) != 32 or base64.b64encode(digest).decode("ascii").rstrip("=") != encoded_digest or
-            value.get("grants") != ["worker.status"]):
+            value.get("grants") not in (worker_credentials.INITIAL_GRANTS, worker_credentials.INFERENCE_GRANTS)):
         raise ValueError("Saved Worker credential grants are invalid.")
     return {
         "credential_id": value["credential_id"],
         "host_id": value["host_id"],
         "fingerprint": fingerprint,
-        "grants": ["worker.status"],
+        "grants": list(value["grants"]),
     }
 
 
@@ -1145,6 +1178,8 @@ def _validate_add_helper_response(response: object, fingerprint: str) -> tuple[d
     metadata = _validate_worker_credential_metadata({
         key: response[key] for key in WORKER_CREDENTIAL_FIELDS
     })
+    if created and metadata["grants"] != worker_credentials.INITIAL_GRANTS:
+        raise ValueError("New credentials must grant status access only.")
     if metadata["fingerprint"] != fingerprint:
         raise ValueError("The Worker returned a fingerprint that does not match the pasted key.")
     return metadata, created
@@ -1173,6 +1208,62 @@ def _rollback_worker_credential(metadata: dict) -> tuple[bool, str]:
 def enroll_worker_credential(payload: dict) -> tuple[int, dict]:
     with ROLE_OPERATION_LOCK:
         return _enroll_worker_credential(payload)
+
+
+def prepare_worker_pairing_review(payload: dict) -> tuple[int, dict]:
+    global WORKER_PAIRING_REVIEW
+    if platform.system() != "Linux" or STATE["mode"] != "worker":
+        return 409, {"ok": False, "error": "Pairing review is available only in Linux Worker mode."}
+    commitment = payload.get("commitment")
+    if set(payload) != {"commitment"} or not isinstance(commitment, str) or not re.fullmatch(r"[0-9a-f]{64}", commitment):
+        return 400, {"ok": False, "error": "Choose a valid Host pairing request."}
+    with WORKER_PAIRING_REVIEW_LOCK:
+        WORKER_PAIRING_REVIEW = None
+        try:
+            worker = get_ssh_fingerprint()
+            request = next((item for item in list_pairing_requests(worker)
+                            if item["commitment"] == commitment), None)
+            if request is None:
+                raise ValueError("Pairing request expired. Send a fresh request from the Host.")
+            public_key, host_fingerprint = _normalize_host_public_key(request["public_key"])
+            if host_fingerprint != request["fingerprint"]:
+                raise ValueError("Host key fingerprint does not match its pairing request.")
+            remaining = min(SHARE_TTL_SECONDS, request["expires_at"] - time.time())
+            if remaining <= 0:
+                raise ValueError("Pairing request expired. Send a fresh request from the Host.")
+            expires_at = time.monotonic() + remaining
+            code = review_host_request(request["target"], request["port"], commitment, worker, host_fingerprint)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            return 409, {"ok": False, "error": str(error)}
+        WORKER_PAIRING_REVIEW = {
+            "commitment": commitment,
+            "public_key": public_key,
+            "fingerprint": host_fingerprint,
+            "expires_at": expires_at,
+        }
+        return 200, {"ok": True, "code": code}
+
+
+def approve_worker_pairing(payload: dict) -> tuple[int, dict]:
+    global WORKER_PAIRING_REVIEW
+    mode_error = _worker_credential_mode_error()
+    if mode_error:
+        return 409, {"ok": False, "error": mode_error}
+    commitment = payload.get("commitment")
+    if (set(payload) != {"commitment", "confirmed"} or payload.get("confirmed") is not True
+            or not isinstance(commitment, str) or not re.fullmatch(r"[0-9a-f]{64}", commitment)):
+        return 400, {"ok": False, "error": "Review a valid Host pairing request before approval."}
+    with WORKER_PAIRING_REVIEW_LOCK:
+        review = WORKER_PAIRING_REVIEW
+        if review is None or time.monotonic() >= review["expires_at"]:
+            WORKER_PAIRING_REVIEW = None
+            return 409, {"ok": False, "error": "Pairing review expired. Choose the Host request and compare a fresh code."}
+        if not secrets.compare_digest(commitment, review["commitment"]):
+            return 409, {"ok": False, "error": "The Host request changed. Review its current code before approval."}
+        status, response = enroll_worker_credential({"public_key": review["public_key"], "confirmed": True})
+        if status == 200:
+            WORKER_PAIRING_REVIEW = None
+        return status, response
 
 
 def _enroll_worker_credential(payload: dict) -> tuple[int, dict]:
@@ -1261,6 +1352,38 @@ def _enroll_worker_credential(payload: dict) -> tuple[int, dict]:
     return 200, {"ok": True, "credential": metadata, "created": created}
 
 
+def change_inference_access(payload: dict) -> tuple[int, dict]:
+    with ROLE_OPERATION_LOCK:
+        if (error := _worker_credential_mode_error()) is not None:
+            return 409, {"error": error}
+        credential_id = payload.get("credential_id")
+        enabled = payload.get("enabled")
+        if (set(payload) != {"credential_id", "enabled", "confirmed"} or not _is_server_uuid(credential_id)
+                or type(enabled) is not bool or payload["confirmed"] is not True):
+            return 400, {"error": "Select a saved Host and confirm its inference permission."}
+        try:
+            with config_lock(CONFIG_PATH):
+                config = read_json_object(CONFIG_PATH)
+                records = _worker_credentials_from_config(config)
+                record = next((item for item in records if item["credential_id"] == credential_id), None)
+                if record is None:
+                    return 404, {"error": "The selected Host is missing from Worker settings."}
+                request = {"action": "credential-inference", "credential_id": credential_id,
+                           "fingerprint": record["fingerprint"], "enabled": enabled}
+                ok, result = lifecycle._linux_credential_helper("credential-inference", request)
+                if not ok:
+                    return 409, {"error": str(result)[:1000]}
+                grants = worker_credentials.INFERENCE_GRANTS if enabled else worker_credentials.INITIAL_GRANTS
+                if result != {"ok": True, "credential_id": credential_id, "grants": grants}:
+                    return 502, {"error": "Could not confirm the permission change. Retry or revoke this Host."}
+                record["grants"] = list(grants)
+                config[WORKER_CREDENTIALS_KEY] = records
+                atomic_write_json(CONFIG_PATH, config, mode=0o600)
+        except (ValueError, TypeError, OSError) as error:
+            return 409, {"error": f"Worker settings could not be synchronized: {error}. Retry or revoke this Host."}
+        return 200, {"ok": True, "credential": record}
+
+
 def revoke_worker_credential(payload: dict) -> tuple[int, dict]:
     with ROLE_OPERATION_LOCK:
         return _revoke_worker_credential(payload)
@@ -1314,6 +1437,7 @@ def apply_mode(mode: str) -> tuple[bool, str]:
             return False, f"Role preference was not saved: {error}"
         if STATE["mode"] != mode:
             HOST_KEY_SHARE.stop()
+            stop_pairing_review()
         STATE.update(mode=mode, running=running)
         return True, f"Selected {mode.title()} mode."
 
@@ -1374,6 +1498,7 @@ def _stop_role() -> tuple[bool, str]:
             return False, message
     else:
         SCANNER.stop()
+        stop_pairing_review()
         HOST_KEY_SHARE.stop()
     try:
         persist_role_state(mode, False)
@@ -1458,6 +1583,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = urllib.parse.urlparse(self.path).path
+        # The native macOS updater only needs public, read-only release metadata.
+        if path == "/api/update/mac-feed" and self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}":
+            update = getattr(self.server, "desktop_update", None)
+            if platform.system() == "Darwin" and update:
+                self._send_json(update)
+            else:
+                self.send_response(204)
+                self.end_headers()
+            return
         if not self._trusted_request():
             self._send_json({"error": "Unauthorized local app request"}, status=403)
             return
@@ -1471,6 +1605,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+
+        if path == "/api/update/check":
+            target = {"Darwin": "mac", "Linux": "linux"}.get(platform.system())
+            version = os.environ.get("COMPUTE_RELAY_APP_VERSION", "")
+            try:
+                if not target or not version:
+                    raise RuntimeError("Updates require an installed desktop app.")
+                update = release_update.latest_update(version, target)
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError) as error:
+                self._send_json({"error": f"Could not check for updates. {error}"}, status=503)
+                return
+            self.server.desktop_update = update
+            self._send_json({"version": update["version"] if update else None})
             return
 
         if path == "/api/state":
@@ -1523,6 +1671,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_json({"workers": SCANNER.list_workers()})
             return
 
+        if path == "/api/pair/requests":
+            if platform.system() != "Linux" or STATE["mode"] != "worker":
+                self._send_json({"error": "Pairing requests are available only in Linux Worker mode."}, status=409)
+                return
+            try:
+                fingerprint = get_ssh_fingerprint()
+                requests = list_pairing_requests(fingerprint) if WORKER_CREDENTIAL_FINGERPRINT_RE.fullmatch(fingerprint) else []
+            except (OSError, subprocess.SubprocessError) as error:
+                self._send_json({"error": f"Local network discovery is unavailable: {error}"}, status=409)
+                return
+            self._send_json({"requests": [
+                {"target": item["target"], "commitment": item["commitment"]}
+                for item in requests
+            ]})
+            return
+
+        if path == "/api/pair/review-code":
+            if STATE["mode"] != "host":
+                self._send_json({"error": "The comparison code is available in Host mode."}, status=409)
+                return
+            review = PAIRING_REVIEW
+            self._send_json({"commitment": review.commitment if review else None, "code": review.code if review else None})
+            return
+
         if path == "/api/worker-credentials":
             try:
                 self._send_json({"credentials": worker_credential_list()})
@@ -1567,9 +1739,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             credential_routes = {
                 "/api/worker-credentials/enroll", "/api/worker-credentials/revoke",
-                "/api/pair/fetch-host-key", "/api/pair/inspect-host-key",
+                "/api/worker-credentials/inference",
+                "/api/pair/approve", "/api/pair/fetch-host-key", "/api/pair/inspect-host-key",
             }
-            pair_routes = {"/api/pair/prepare", "/api/pair/verify", "/api/pair/share-start"}
+            pair_routes = {"/api/pair/prepare", "/api/pair/request", "/api/pair/review", "/api/pair/verify", "/api/pair/share-start"}
             max_length = 16 * 1024 if path in credential_routes | pair_routes else 65536
             if length < 0 or length > max_length:
                 raise ValueError("Request is too large")
@@ -1582,13 +1755,38 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": str(error)}, status=400)
             return
 
+        if path == "/api/pair/approve":
+            status, response = approve_worker_pairing(payload)
+            self._send_json(response, status=status)
+            return
+
         if path == "/api/worker-credentials/enroll":
             status, response = enroll_worker_credential(payload)
             self._send_json(response, status=status)
             return
 
+        if path == "/api/update/install":
+            update = getattr(self.server, "desktop_update", None)
+            if platform.system() != "Linux" or payload or not update:
+                self._send_json({"error": "Check for a Linux update before installing."}, status=409)
+                return
+            with ROLE_OPERATION_LOCK:
+                ok, message = lifecycle.install_desktop_update(update["version"])
+            self._send_json({"message": message}, status=200 if ok else 409)
+            return
+
+        if path == "/api/worker-credentials/inference":
+            status, response = change_inference_access(payload)
+            self._send_json(response, status=status)
+            return
+
         if path == "/api/worker-credentials/revoke":
             status, response = revoke_worker_credential(payload)
+            self._send_json(response, status=status)
+            return
+
+        if path == "/api/pair/review":
+            status, response = prepare_worker_pairing_review(payload)
             self._send_json(response, status=status)
             return
 
@@ -1650,18 +1848,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
             return
 
-        if path == "/api/pair/prepare":
+        if path in ("/api/pair/prepare", "/api/pair/request"):
             if STATE["mode"] != "host":
                 self._send_json({"ok": False, "error": "Pairing can be prepared only in Host mode."}, status=409)
+                return
+            if path == "/api/pair/request" and not STATE["running"]:
+                self._send_json({"ok": False, "error": "Start Host before sending a pairing request."}, status=409)
                 return
             if set(payload) != {"host", "ssh_port", "fingerprint", "confirmed", "worker_platform"}:
                 self._send_json({"ok": False, "error": "Only host, ssh_port, fingerprint, Worker platform, and explicit confirmation are accepted."}, status=400)
                 return
-            ok, result = pairing.prepare_worker_pairing(
-                payload.get("host"), payload.get("ssh_port"), payload.get("fingerprint"), payload.get("confirmed"),
-                payload.get("worker_platform"),
-                config_path=CONFIG_PATH,
-            )
+            with PAIRING_OPERATION_LOCK:
+                stop_pairing_review()
+                ok, result = pairing.prepare_worker_pairing(
+                    payload.get("host"), payload.get("ssh_port"), payload.get("fingerprint"), payload.get("confirmed"),
+                    payload.get("worker_platform"),
+                    config_path=CONFIG_PATH,
+                )
+                if path == "/api/pair/request" and ok:
+                    try:
+                        with ROLE_OPERATION_LOCK:
+                            if STATE["mode"] != "host" or not STATE["running"]:
+                                raise ValueError("Start Host before sending a pairing request.")
+                            result["commitment"] = start_pairing_review(result)
+                    except (OSError, ValueError, worker_credentials.CredentialError) as error:
+                        self._send_json({"ok": False, "error": f"Could not send the pairing request: {error}"}, status=409)
+                        return
             self._send_json({"ok": ok, **(result if isinstance(result, dict) else {"error": result})},
                             status=200 if ok else 400)
             return
@@ -1675,12 +1887,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if STATE["mode"] != "host":
                 self._send_json({"ok": False, "error": "Pairing can be verified only in Host mode."}, status=409)
                 return
-            if set(payload) != {"confirmed"}:
-                self._send_json({"ok": False, "error": "Only explicit Worker approval confirmation is accepted."}, status=400)
-                return
-            ok, message = pairing.verify_worker_pairing(payload.get("confirmed"), config_path=CONFIG_PATH)
-            if ok:
-                HOST_KEY_SHARE.stop()
+            with PAIRING_OPERATION_LOCK:
+                review = PAIRING_REVIEW
+                if set(payload) != ({"confirmed", "commitment"} if review else {"confirmed"}):
+                    self._send_json({"ok": False, "error": "Confirm the current pairing review and Worker approval."}, status=400)
+                    return
+                if review is not None and (not review.code or payload["commitment"] != review.commitment):
+                    self._send_json({"ok": False, "error": "Compare the code for the current pairing request first."}, status=409)
+                    return
+                ok, message = pairing.verify_worker_pairing(payload.get("confirmed"), config_path=CONFIG_PATH)
+                if ok:
+                    stop_pairing_review()
+                    HOST_KEY_SHARE.stop()
             self._send_json({"ok": ok, "message": message, "error": None if ok else message},
                             status=200 if ok else 409)
             return
@@ -1861,7 +2079,6 @@ def worker_service_main() -> int:
         print(message, file=sys.stderr)
         return 1
     stopped = threading.Event()
-    import signal
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stopped.set())
     try:
@@ -1991,7 +2208,7 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
                 not isinstance(listed.get("ttlMs"), (int, float)) or
                 listed.get("cacheScope") not in ("public", "private")):
             return False, "MCP server did not complete initialization and return a valid tool list."
-        return True, f"MCP server verified with {len(tools)} tools."
+        return True, f"Local MCP bridge verified ({len(tools)} available)."
 
     if agent not in ("antigravity", "codex", "claude", "vscode", "opencode"):
         return False, f"Unknown agent: {agent}"
@@ -2212,6 +2429,10 @@ def main() -> int:
         print(f"Compute Relay App ({args.mode} mode) running at {url}")
     if not args.no_browser:
         webbrowser.open(url)
+    def request_shutdown(_signum, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, request_shutdown)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -2219,6 +2440,7 @@ def main() -> int:
     finally:
         BEACON.stop()
         SCANNER.stop()
+        stop_pairing_review()
         HOST_KEY_SHARE.stop()
         server.server_close()
     return 0

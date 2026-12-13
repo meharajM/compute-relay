@@ -118,16 +118,13 @@ class A2AHostTests(unittest.TestCase):
             compute_handoff.default_config(), {"op": "a2a_card"})["code"], "capability_unavailable")
         popen.assert_not_called()
 
-    def test_mcp_tools_are_strict_and_annotated(self):
-        tools = {tool["name"]: tool for tool in compute_handoff.MCP_TOOLS}
-        for name in ("remote_a2a_card", "remote_a2a_tasks", "remote_a2a_task", "remote_a2a_decide", "remote_a2a_run"):
-            self.assertIn(name, tools)
-            self.assertFalse(tools[name]["inputSchema"]["additionalProperties"])
-        self.assertTrue(tools["remote_a2a_card"]["annotations"]["readOnlyHint"])
-        self.assertTrue(tools["remote_a2a_tasks"]["annotations"]["readOnlyHint"])
-        self.assertTrue(tools["remote_a2a_task"]["annotations"]["readOnlyHint"])
-        self.assertFalse(tools["remote_a2a_decide"]["annotations"]["readOnlyHint"])
-        self.assertTrue(tools["remote_a2a_run"]["annotations"]["destructiveHint"])
+    def test_advertised_status_tool_is_read_only_and_takes_no_arguments(self):
+        status, = compute_handoff.MCP_TOOLS
+        self.assertEqual(status["name"], "remote_status")
+        self.assertEqual(status["inputSchema"], {"type": "object", "properties": {}, "additionalProperties": False})
+        self.assertTrue(status["annotations"]["readOnlyHint"])
+        self.assertFalse(status["annotations"]["destructiveHint"])
+
 
 if __name__ == "__main__":
     unittest.main()

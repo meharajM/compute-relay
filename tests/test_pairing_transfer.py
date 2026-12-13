@@ -18,6 +18,33 @@ def host_public_key(seed=b"k" * 32):
 
 
 class PairingTransferTests(unittest.TestCase):
+    def test_short_code_matches_and_review_cannot_be_reused(self):
+        key, pin = validate_ed25519_public_key(" ".join(host_public_key().split()[:2]))
+        worker_pin = "SHA256:" + "A" * 43
+        share = pairing_transfer.HostKeyShare(ttl_seconds=10)
+        self.addCleanup(share.stop)
+        with patch.object(pairing_transfer, "_local_transfer_address", return_value="127.0.0.1"):
+            review = pairing_transfer.PairingReview("127.0.0.1", worker_pin, pin)
+            data = share.start(key, pin, "127.0.0.1", review=review)
+            code = pairing_transfer.review_host_request("127.0.0.1", data["port"], review.commitment, worker_pin, pin)
+            self.assertRegex(code, r"^\d{5}$")
+            self.assertEqual(code, review.code)
+            with self.assertRaises(ValueError):
+                pairing_transfer.review_host_request("127.0.0.1", data["port"], review.commitment, worker_pin, pin)
+
+    def test_review_rejects_a_substituted_identity(self):
+        key, pin = validate_ed25519_public_key(" ".join(host_public_key().split()[:2]))
+        worker_pin = "SHA256:" + "A" * 43
+        share = pairing_transfer.HostKeyShare(ttl_seconds=10)
+        self.addCleanup(share.stop)
+        with patch.object(pairing_transfer, "_local_transfer_address", return_value="127.0.0.1"):
+            review = pairing_transfer.PairingReview("127.0.0.1", worker_pin, pin)
+            data = share.start(key, pin, "127.0.0.1", review=review)
+            with self.assertRaisesRegex(ValueError, "changed"):
+                pairing_transfer.review_host_request(
+                    "127.0.0.1", data["port"], review.commitment, worker_pin, "SHA256:" + "B" * 43,
+                )
+
     def _start_local_share(self):
         public_key, fingerprint = validate_ed25519_public_key(" ".join(host_public_key().split()[:2]))
         share = pairing_transfer.HostKeyShare(ttl_seconds=30)

@@ -31,6 +31,30 @@ class WorkerAgentFailureTests(unittest.TestCase):
     def run_agent(self):
         return worker.agent_execute(self.request, str(self.root), {})
 
+    def run_research(self, reply):
+        with patch.object(worker, "ollama_chat", side_effect=reply if callable(reply) or isinstance(reply, Exception) else None,
+                          return_value=reply if isinstance(reply, str) else None):
+            return worker.local_research(self.request, {})
+
+    def test_local_research_reports_only_final_summaries_as_success(self):
+        for reply in ('{"action":"final","summary":""}', '{"action":"unknown"}'):
+            with self.subTest(reply=reply):
+                result = self.run_research(reply)
+                self.assertFalse(result["ok"])
+                self.assertTrue(result["error"])
+        result = self.run_research(RuntimeError("model disconnected"))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "model disconnected")
+        self.assertTrue(self.run_research('{"action":"final","summary":"done"}')["ok"])
+
+    def test_local_research_cancellation_is_failure(self):
+        def cancel_before_reply(*_):
+            self.marker.touch()
+            return '{"action":"final","summary":"done"}'
+        result = self.run_research(cancel_before_reply)
+        self.assertFalse(result["ok"])
+        self.assertIn("cancelled", result["error"])
+
     def test_model_error_and_timeout_are_failure_with_worktree(self):
         for error in (RuntimeError("model crashed"), TimeoutError("model timed out"), ValueError("invalid JSON")):
             with self.subTest(error=error), patch.object(worker, "ollama_chat", side_effect=error):

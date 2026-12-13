@@ -7,14 +7,20 @@ import ipaddress
 import json
 import os
 import platform
+import secrets
+import shlex
 import shutil
 import socket
 import subprocess
 import threading
 import time
 
+from app.pairing_transfer import SHARE_TTL_SECONDS, _COMMITMENT_RE, _local_transfer_address
+from app.worker_credentials import CredentialError, validate_ed25519_public_key
+
 DISCOVERY_PORT = 45454
 MAGIC = "compute-relay-v1"
+PAIRING_SERVICE = "_relay-code._tcp"
 CREDENTIAL_ENROLLMENT_PROTOCOL = 1
 
 
@@ -93,6 +99,95 @@ def parse_worker_datagram(data: bytes, source_ip: str) -> dict | None:
         "credential_enrollment_protocol": enrollment_protocol,
         "last_seen": time.time(),
     }
+
+
+class PairingAnnouncement:
+    """Advertise one pending Host public key through the system LAN discovery service."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._process = None
+        self._timer = None
+
+    def start(self, worker: str, public_key: str, port: int, commitment: str) -> None:
+        key, _ = validate_ed25519_public_key(" ".join(public_key.split()[:2]))
+        args = [
+            f"Compute Relay {secrets.token_hex(6)}", PAIRING_SERVICE, str(port),
+            f"worker={worker}", f"key={key.split()[1]}", f"expires={int(time.time()) + SHARE_TTL_SECONDS}",
+            f"commit={commitment}",
+        ]
+        if platform.system() == "Darwin":
+            args[2:2] = ["local"]
+            command = ["dns-sd", "-R", *args]
+        else:
+            command = ["avahi-publish-service", *args]
+        with self._lock:
+            self.stop()
+            process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                process.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                pass
+            else:
+                raise OSError("The local network discovery service could not publish the request.")
+            self._process = process
+            self._timer = threading.Timer(SHARE_TTL_SECONDS, self.stop, args=(process,))
+            self._timer.daemon = True
+            self._timer.start()
+
+    def stop(self, expected_process=None) -> None:
+        with self._lock:
+            if expected_process is not None and expected_process is not self._process:
+                return
+            process, timer = self._process, self._timer
+            self._process = self._timer = None
+            if timer is not None:
+                timer.cancel()
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
+def parse_pairing_record(line: str, worker: str, now: int) -> dict | None:
+    fields = line.split(";", 9)
+    if len(line) > 1024 or len(fields) != 10 or fields[0] != "=" or fields[4] != PAIRING_SERVICE:
+        return None
+    try:
+        host = _local_transfer_address(fields[7])
+        port = int(fields[8])
+        values = dict(item.split("=", 1) for item in shlex.split(fields[9]))
+        expires = int(values["expires"])
+        commitment = values["commit"]
+        if (values["worker"] != worker or not now <= expires <= now + SHARE_TTL_SECONDS + 60
+                or not 1 <= port <= 65535 or not _COMMITMENT_RE.fullmatch(commitment)):
+            return None
+        key, fingerprint = validate_ed25519_public_key(f"ssh-ed25519 {values['key']}")
+    except (CredentialError, KeyError, ValueError):
+        return None
+    return {
+        "target": host, "public_key": key, "fingerprint": fingerprint,
+        "port": port, "commitment": commitment, "expires_at": expires,
+    }
+
+
+def list_pairing_requests(worker: str) -> list[dict]:
+    result = subprocess.run(
+        ["avahi-browse", "--resolve", "--terminate", "--parsable", PAIRING_SERVICE],
+        capture_output=True, text=True, errors="replace", timeout=4, check=True,
+    )
+    now = int(time.time())
+    requests = {}
+    for line in result.stdout.splitlines():
+        request = parse_pairing_record(line, worker, now)
+        if request is not None:
+            requests[(request["target"], request["commitment"])] = request
+            if len(requests) == 64:
+                break
+    return list(requests.values())
 
 
 def get_local_ip(peer: tuple[str, int] | None = None) -> str:

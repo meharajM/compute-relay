@@ -1,0 +1,82 @@
+name: Desktop package smoke
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: mac
+            arch: arm64
+          - runner: ubuntu-24.04
+            target: linux
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: desktop-app
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned build dependencies
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          python -m pip install "uv==$(cat uv-build-version)"
+          npm ci
+      - name: Build preview packages
+        env:
+          PACKAGE_TARGET: ${{ matrix.target }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npm run "build:$PACKAGE_TARGET" -- --publish never
+      - name: Verify macOS artifacts
+        if: matrix.target == 'mac'
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          app="dist/mac-arm64/Compute Relay.app"
+          dmg="dist/Compute Relay-$version-arm64.dmg"
+          zip="dist/Compute Relay-$version-arm64-mac.zip"
+          hdiutil verify "$dmg"
+          unzip -tq "$zip"
+          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$version"
+          (cd dist && shasum -a 256 "${dmg#dist/}" "${zip#dist/}" > SHA256SUMS)
+      - name: Verify Linux artifact
+        if: matrix.target == 'linux'
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          deb="dist/compute-relay-desktop_${version}_amd64.deb"
+          test "$(dpkg-deb -f "$deb" Package)" = compute-relay-desktop
+          test "$(dpkg-deb -f "$deb" Version)" = "$version"
+          test "$(dpkg-deb -f "$deb" Architecture)" = amd64
+          extracted=$(mktemp -d)
+          trap 'rm -rf -- "$extracted"' EXIT
+          dpkg-deb -x "$deb" "$extracted"
+          relay="$extracted/opt/Compute Relay/resources/relay"
+          test "$(stat -c %a "$relay/linux_worker_helper.py")" = 644
+          "$relay/runtime/bin/python3" -B "$relay/app/relay_app.py" --help
+          (cd dist && sha256sum "${deb#dist/}" > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-preview-${{ matrix.target }}-${{ github.sha }}
+          path: |
+            desktop-app/dist/*.dmg
+            desktop-app/dist/*-mac.zip
+            desktop-app/dist/*.deb
+            desktop-app/dist/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0

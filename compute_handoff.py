@@ -370,210 +370,7 @@ MCP_TOOLS = [
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     },
-    {
-        "name": "remote_list_directory",
-        "description": "List a directory on Linux. Relative paths resolve from the configured remote workspace. Returns at most 500 entries.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"path": {"type": "string", "description": "Absolute, home-relative, or workspace-relative Linux path. Defaults to the configured workspace."}},
-            "additionalProperties": False,
-        },
-        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-    },
-    {
-        "name": "remote_read_file",
-        "description": "Read a UTF-8 text file from Linux, up to 1 MiB. Relative paths resolve from the configured remote workspace.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"path": {"type": "string", "description": "Absolute, home-relative, or workspace-relative Linux file path."}},
-            "required": ["path"],
-            "additionalProperties": False,
-        },
-        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-    },
-    {
-        "name": "remote_write_file",
-        "description": "Atomically create or replace a UTF-8 text file on Linux. Parent directories are created, new files default to mode 0600, and content is limited to 2 MiB.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Absolute, home-relative, or workspace-relative Linux file path."},
-                "content": {"type": "string", "description": "Complete UTF-8 text to write."},
-            },
-            "required": ["path", "content"],
-            "additionalProperties": False,
-        },
-        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
-    },
-    {
-        "name": "remote_project_setup",
-        "description": "Clone a Git repository into the configured Linux workspace if missing, or verify the existing checkout. Existing checkouts with a mismatched origin, branch, or local changes are left untouched. Does not fetch or sync an existing checkout; a clean checkout may be behind its remote. Uses Git credentials configured on Linux.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "repo_url": {"type": "string", "description": "Credential-free HTTPS or SSH Git URL reachable from Linux."},
-                "branch": {"type": "string", "description": "Optional branch to clone or verify."},
-                "path": {"type": "string", "description": "Optional project directory under the configured Linux workspace. Defaults to repository name."},
-            },
-            "required": ["repo_url"],
-            "additionalProperties": False,
-        },
-        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": True},
-    },
-    {
-        "name": "remote_worktree_create",
-        "description": "Create a new isolated, detached Git worktree on Linux for one delegated task. Starts at a committed revision, never copies uncommitted changes, and leaves the source checkout untouched.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "project_path": {"type": "string", "description": "Root of a Git checkout inside the Linux workspace."},
-                "task_name": {"type": "string", "description": "Short task name using letters, digits, dots, underscores or hyphens."},
-                "base_commit": {"type": "string", "description": "Optional full commit hash already present on Linux; defaults to checkout HEAD."},
-            },
-            "required": ["project_path", "task_name"],
-            "additionalProperties": False,
-        },
-        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
-    },
-    {
-        "name": "remote_desktop",
-        "description": "Inspect or control the Linux desktop using AT-SPI accessibility. List applications, inspect a bounded tree, perform a verified named action, read or set non-password text, or take a screenshot. Password entry is left to the user. Actions affect the Linux SSH user's GUI session.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "op": {"type": "string", "enum": ["applications", "tree", "action", "read_text", "set_text", "screenshot"]},
-                "pid": {"type": "integer", "description": "Application PID from applications."},
-                "path": {"type": "array", "items": {"type": "integer"}, "description": "Accessibility path from tree."},
-                "expected_name": {"type": "string", "description": "Exact current node name from tree."},
-                "expected_role": {"type": "string", "description": "Exact current node role from tree."},
-                "action": {"type": "string", "description": "Exact action name from tree."},
-                "text": {"type": "string", "description": "Replacement non-password text for set_text."},
-                "max_depth": {"type": "integer", "minimum": 0, "maximum": 10},
-                "max_nodes": {"type": "integer", "minimum": 1, "maximum": 500},
-                "max_width": {"type": "integer", "minimum": 256, "maximum": 1600}
-            },
-            "required": ["op"],
-            "additionalProperties": False
-        },
-        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False}
-    },
-    {
-        "name": "remote_local_agent",
-        "description": "Delegate one coding task to the Worker's local Ollama model. The Worker creates a fresh branch and worktree, runs the task, commits completed changes to that branch, then the host fetches the Git branch over SSH and creates a separate local worktree when local_project_path is provided. No central Git remote is pushed to.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "project_path": {"type": "string", "description": "Root of a Git checkout inside the Linux workspace."},
-                "local_project_path": {"type": "string", "description": "Optional root of the matching Git checkout on this host. When provided, fetches the completed Worker branch over SSH and creates a separate local worktree beside this checkout."},
-                "task_name": {"type": "string", "description": "Short task name using letters, digits, dots, underscores or hyphens."},
-                "prompt": {"type": "string", "description": "The task for the worker's local model (maximum 8000 characters)."},
-                "model": {"type": "string", "description": "Installed Ollama model name on Linux. Defaults to qwen2.5-coder:3b."},
-                "max_steps": {"type": "integer", "minimum": 1, "maximum": 40, "default": 12, "description": "Maximum model/tool turns."},
-                "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 7200, "default": 1800, "description": "Wall-clock budget for the whole task."},
-            },
-            "required": ["project_path", "task_name", "prompt"],
-            "additionalProperties": False,
-        },
-        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
-    },
-    {
-        "name": "remote_local_research",
-        "description": "Delegate a non-workspace research task to the Worker's local Ollama model. It gets public search result snippets and URLs over HTTPS, not full page contents, and has no project-file, shell, or write tools. Search terms leave the Worker; do not include private or workspace content.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "prompt": {"type": "string", "description": "Research question or task (maximum 8000 characters). Keep private or workspace details out."},
-                "model": {"type": "string", "description": "Installed Ollama model name on Linux. Defaults to qwen2.5-coder:3b."},
-                "max_steps": {"type": "integer", "minimum": 1, "maximum": 40, "default": 8},
-                "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 7200, "default": 900},
-            },
-            "required": ["prompt"],
-            "additionalProperties": False,
-        },
-        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
-    },
-    {
-        "name": "remote_exec",
-        "description": "Run an arbitrary Bash login-shell command on Linux as the configured SSH user. Defaults to the remote workspace, checks and monitors RAM and disk reserves, applies nice +10 and ionice idle priority when available, stops the command process group on timeout or cancellation, and returns at most the last 1 MiB of each output stream. It can read or change anything that SSH user can access.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "command": {"type": "string", "description": "Shell command to execute on Linux."},
-                "cwd": {"type": "string", "description": "Optional absolute, home-relative, or workspace-relative working directory."},
-                "stdin": {"type": "string", "description": "Optional text to send to the command's standard input (maximum 1 MiB)."},
-                "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 86400, "default": 3600},
-            },
-            "required": ["command"],
-            "additionalProperties": False,
-        },
-        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
-    },
-    {
-        "name": "remote_a2a_card",
-        "description": "Read the active Linux Worker's A2A card: hostname, CPU, RAM, workspace, installed models, GPUs, and limits. This uses SSH stdio; the optional HTTP endpoint is loopback-only. Check this before deciding who should run a task.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-    },
-    {
-        "name": "remote_a2a_tasks",
-        "description": "List A2A tasks waiting for or handled by the active Linux Worker, newest first. This uses SSH stdio. An unavailable Worker returns an error; it does not mean the task history is empty.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "state": {"type": "string", "description": "Optional exact task state, for example TASK_STATE_SUBMITTED."},
-                "assigned_to": {"type": "string", "description": "Optional assigned executor filter, for example worker or host."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum tasks to return."},
-            },
-            "additionalProperties": False,
-        },
-        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-    },
-    {
-        "name": "remote_a2a_task",
-        "description": "Read one A2A task with its status, metadata, result artifacts, and diff.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"task_id": {"type": "string", "description": "A2A task id."}},
-            "required": ["task_id"],
-            "additionalProperties": False,
-        },
-        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-    },
-    {
-        "name": "remote_a2a_decide",
-        "description": "Record who runs an A2A task: worker, host, or reject. Optionally pin the worker model and record a reason. Appends the decision to the local delegation ledger.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "task_id": {"type": "string", "description": "A2A task id."},
-                "executor": {"type": "string", "enum": ["worker", "host", "reject"]},
-                "model": {"type": "string", "description": "Optional installed Ollama model name on the worker."},
-                "reason": {"type": "string", "description": "Short reason for the routing decision."},
-            },
-            "required": ["task_id", "executor"],
-            "additionalProperties": False,
-        },
-        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-    },
-    {
-        "name": "remote_a2a_run",
-        "description": "Run an A2A task with the Worker's local model in a fresh branch and worktree. Completed changes are committed on the Worker only; no central remote is pushed to and nothing is merged. Verify the returned diff.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"task_id": {"type": "string", "description": "A2A task id previously assigned to worker."}},
-            "required": ["task_id"],
-            "additionalProperties": False,
-        },
-        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
-    },
 ]
-
-for _tool in MCP_TOOLS:
-    if _tool["name"] != "remote_status":
-        _tool["description"] = (
-            "Unavailable during the status-only protocol cutover. Calling returns capability_unavailable locally; "
-            "no remote operation runs."
-        )
 
 
 def is_a2a_agent_card(response: Any) -> bool:
@@ -638,7 +435,6 @@ def mcp_server(config: dict[str, Any], config_path: Path | None = None) -> int:
     active: dict[str, dict[str, Any]] = {}
     cancelled: set[str] = set()
     calls = ThreadPoolExecutor(max_workers=8, thread_name_prefix="compute-relay-call")
-    cancellations = ThreadPoolExecutor(max_workers=8, thread_name_prefix="compute-relay-cancel")
     monitor_stop = threading.Event()
 
     def send(message: dict[str, Any]) -> None:
@@ -650,13 +446,6 @@ def mcp_server(config: dict[str, Any], config_path: Path | None = None) -> int:
         if isinstance(value, bool) or not isinstance(value, (str, int)):
             return None
         return json.dumps(value, ensure_ascii=False)
-
-    def cancel_remote(token: str) -> None:
-        try:
-            request_worker(config, {"op": "cancel", "job_token": token})
-        except SystemExit:
-            # The original SSH worker also watches for a disconnected controller.
-            return
 
     def finish_tool(key: str, request_id: Any, result: dict[str, Any]) -> None:
         with state_lock:
@@ -671,39 +460,13 @@ def mcp_server(config: dict[str, Any], config_path: Path | None = None) -> int:
         request_id: Any,
         name: str,
         arguments: dict[str, Any],
-        token: str | None,
-        progress_token: str | int | None,
         cancel_event: threading.Event,
     ) -> None:
-        progress_count = 0
-
-        def report_progress(event: dict[str, Any]) -> None:
-            nonlocal progress_count
-            if progress_token is None:
-                return
-            with state_lock:
-                state = active.get(key)
-                if state is None or state.get("cancelled"):
-                    return
-                progress_count += 1
-                progress = progress_count
-                if event.get("type") == "output":
-                    text = event.get("text", "")
-                    message = f"Linux {event.get('stream', 'command')} output ({event.get('bytes', 0)} bytes): {text}"
-                else:
-                    message = str(event.get("message", "Remote command is running on Linux"))
-                send({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/progress",
-                    "params": {"progressToken": progress_token, "progress": progress, "message": message[:2048]},
-                })
-
         try:
             tool_config = config
-            if name == "remote_status" and config_path is not None:
+            if config_path is not None:
                 tool_config = load_config(Path(config_path).expanduser())
-            result = mcp_tool_call(name, arguments, tool_config, job_token=token,
-                                   progress_callback=report_progress, cancel_event=cancel_event)
+            result = mcp_tool_call(name, arguments, tool_config, cancel_event=cancel_event)
         except SystemExit as error:
             result = {"content": [{"type": "text", "text": str(error)}], "isError": True}
         except Exception as error:
@@ -715,16 +478,11 @@ def mcp_server(config: dict[str, Any], config_path: Path | None = None) -> int:
             if host_role_ready(config_path):
                 continue
             with state_lock:
-                tokens = []
                 for state in active.values():
                     if state.get("host_stopped"):
                         continue
                     state["host_stopped"] = True
                     state["cancel_event"].set()
-                    if state.get("token"):
-                        tokens.append(state["token"])
-            for token in tokens:
-                cancellations.submit(cancel_remote, token)
 
     monitor = threading.Thread(target=monitor_host_role, name="compute-relay-host-gate", daemon=True)
     monitor.start()
@@ -750,16 +508,6 @@ def mcp_server(config: dict[str, Any], config_path: Path | None = None) -> int:
                         if state is not None:
                             state["cancelled"] = True
                             state["cancel_event"].set()
-                            token = state.get("token")
-                            if token:
-                                cancellations.submit(cancel_remote, token)
-                continue
-            if method == "tools/call" and not host_role_ready(config_path):
-                if request_id is not None:
-                    send({"jsonrpc": "2.0", "id": request_id, "result": {
-                        "content": [{"type": "text", "text": "MCP Worker status requires Host mode to be running. Start Host in the Compute Relay app before querying Worker status."}],
-                        "isError": True,
-                    }})
                 continue
             if method in ("notifications/initialized", "notifications/progress"):
                 continue
@@ -791,18 +539,23 @@ def mcp_server(config: dict[str, Any], config_path: Path | None = None) -> int:
                 if not isinstance(name, str) or not isinstance(arguments, dict):
                     send({"jsonrpc": "2.0", "id": request_id, "result": {"content": [{"type": "text", "text": "tools/call requires a tool name and object arguments"}], "isError": True}})
                     continue
-                token = uuid.uuid4().hex if name in ("remote_exec", "remote_project_setup", "remote_worktree_create", "remote_desktop", "remote_local_agent", "remote_local_research", "remote_a2a_run") else None
-                metadata = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
-                progress_token = metadata.get("progressToken")
-                if isinstance(progress_token, bool) or not isinstance(progress_token, (str, int)):
-                    progress_token = None
-                cancel_event = threading.Event()
                 with state_lock:
                     if key in active:
                         send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32600, "message": "Duplicate in-flight request id"}})
                         continue
-                    active[key] = {"token": token, "cancelled": False, "host_stopped": False, "cancel_event": cancel_event}
-                calls.submit(dispatch_tool, key, request_id, name, arguments, token, progress_token, cancel_event)
+                if name != "remote_status":
+                    send({"jsonrpc": "2.0", "id": request_id, "result": mcp_tool_call(name, arguments, config)})
+                    continue
+                if not host_role_ready(config_path):
+                    send({"jsonrpc": "2.0", "id": request_id, "result": {
+                        "content": [{"type": "text", "text": "MCP Worker status requires Host mode to be running. Start Host in the Compute Relay app before querying Worker status."}],
+                        "isError": True,
+                    }})
+                    continue
+                cancel_event = threading.Event()
+                with state_lock:
+                    active[key] = {"cancelled": False, "host_stopped": False, "cancel_event": cancel_event}
+                calls.submit(dispatch_tool, key, request_id, name, arguments, cancel_event)
                 continue
             elif request_id is not None:
                 send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "Method not found"}})
@@ -815,17 +568,11 @@ def mcp_server(config: dict[str, Any], config_path: Path | None = None) -> int:
         monitor_stop.set()
         monitor.join(timeout=1)
         with state_lock:
-            tokens = []
             for key, state in active.items():
                 state["cancelled"] = True
                 state["cancel_event"].set()
                 cancelled.add(key)
-                if state.get("token"):
-                    tokens.append(state["token"])
-        for token in tokens:
-            cancellations.submit(cancel_remote, token)
         calls.shutdown(wait=True)
-        cancellations.shutdown(wait=True)
     return 0
 
 
@@ -839,6 +586,7 @@ def format_status(status: dict[str, Any]) -> str:
         f"CPU: {status.get('cpu_count', '?')} cores; load avg 1/5/15m: {load_text}",
         f"RAM available: {status.get('memory_available_mib', '?')} MiB / {status.get('memory_total_mib', '?')} MiB; swap free: {status.get('swap_free_mib', '?')} MiB",
         f"Worker root filesystem free: {status.get('disk_free_gib', '?')} GiB",
+        f"Sampled at: {status.get('sampled_at', 'unknown')}",
         f"Battery: {battery_text}",
         "Process details: unavailable in the status-only protocol.",
     ]

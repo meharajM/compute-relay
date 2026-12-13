@@ -56,6 +56,21 @@ class DiscoveryValidationTests(unittest.TestCase):
         self.assertEqual(current_worker["credential_enrollment_protocol"], 1)
         self.assertIsNone(invalid_worker["credential_enrollment_protocol"])
 
+    def test_pairing_offer_contains_only_validated_public_identity(self):
+        encoded = "AAAAC3NzaC1lZDI1NTE5AAAAIGtra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tr"
+        worker_pin = "SHA256:" + "A" * 43
+        commitment = "a" * 64
+        record = (f'=;eth0;IPv4;Host;{discovery.PAIRING_SERVICE};local;host.local;192.168.1.2;45454;'
+                  f'"key={encoded}" "worker={worker_pin}" "expires=1120" "commit={commitment}"')
+        request = discovery.parse_pairing_record(record, worker_pin, 1000)
+        self.assertEqual(request["public_key"], f"ssh-ed25519 {encoded}")
+        self.assertEqual(request["target"], "192.168.1.2")
+        self.assertEqual(request["commitment"], commitment)
+        self.assertIsNone(discovery.parse_pairing_record(record, "another-worker", 1000))
+        self.assertIsNone(discovery.parse_pairing_record(record, worker_pin, 1121))
+        self.assertIsNone(discovery.parse_pairing_record(record.replace("192.168.1.2", "203.0.113.5"), worker_pin, 1000))
+        self.assertIsNone(discovery.parse_pairing_record(record.replace(encoded, "invalid-key"), worker_pin, 1000))
+
 
 class HostScannerLifecycleTests(unittest.TestCase):
     def test_bind_failure_is_reported_before_scanner_starts(self):

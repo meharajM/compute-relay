@@ -19,6 +19,7 @@ import tempfile
 import json
 import time
 import types
+import fcntl
 
 UNIT = pathlib.Path("/etc/systemd/system/compute-relay-worker.service")
 MARKER = "# Compute Relay managed worker service"
@@ -1197,6 +1198,8 @@ def credential_action(action):
     request = credentials_module.parse_helper_frame(raw)
     if request["action"] != action:
         raise RuntimeError("Credential request action does not match the fixed helper action.")
+    if action == "credential-inference" and request["enabled"]:
+        ensure_relay_sshd_policy()
     group = _relay_group(create=False)
     user = _relay_user(group, create=False)
     store = relay_store(group.gr_gid, dispatcher, credentials_module=credentials_module)
@@ -1204,15 +1207,63 @@ def credential_action(action):
     store.validate_layout()
     if action == "credential-add":
         result = store.add_credential(request["public_key"], runtime=str(runtime), dispatcher=str(dispatcher))
+    elif action == "credential-inference":
+        result = store.set_inference(request["credential_id"], request["fingerprint"], request["enabled"],
+                                     runtime=str(runtime), dispatcher=str(dispatcher))
     else:
         result = store.revoke_credential(request["credential_id"], runtime=str(runtime), dispatcher=str(dispatcher))
     print(json.dumps({"ok": True, **result}, separators=(",", ":")))
+
+
+def refresh_active_worker(runtime, app):
+    if not UNIT.is_file() or UNIT.is_symlink() or MARKER not in UNIT.read_text(encoding="utf-8"):
+        return
+    systemctl = ["/usr/bin/systemctl"]
+    active = subprocess.run([*systemctl, "is-active", "--quiet", UNIT.name], check=False)
+    if active.returncode != 0:
+        return
+    install_unit(runtime, app)
+    if not run([*systemctl, "try-restart", UNIT.name]):
+        raise RuntimeError("The update installed, but the Worker service could not restart.")
+
+
+def update_desktop():
+    _, app = trusted_install()
+    source = _validate_install_resource(app.parents[1], app.with_name("release_update.py"))
+    # Serialize across app sessions and keep the lock through the Worker refresh.
+    with open("/run/compute-relay-update.lock", "a", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError("Another Compute Relay update is in progress.") from error
+        namespace = {"__name__": "_compute_relay_release_update"}
+        exec(compile(source.read_bytes(), str(source), "exec"), namespace)
+        try:
+            version = sys.stdin.buffer.read(32).decode("ascii").strip()
+            installed = namespace["install_linux_update"](version)
+        except ValueError as error:
+            raise RuntimeError(str(error)) from error
+        if not installed:
+            return
+        # Run the replacement helper so a runtime or unit change takes effect now.
+        result = subprocess.run(
+            ["/usr/bin/python3", "-I", "-B", str(pathlib.Path(__file__)), "refresh-active-worker"],
+            stdin=subprocess.DEVNULL, check=False,
+        )
+        if result.returncode:
+            raise SystemExit(3)
 
 
 def main():
     if os.geteuid() != 0:
         raise RuntimeError("This helper must be opened through the Linux graphical authorization prompt.")
     action = sys.argv[1] if len(sys.argv) == 2 else ""
+    if action == "update":
+        update_desktop()
+        return
+    if action == "refresh-active-worker":
+        refresh_active_worker(*trusted_install())
+        return
     if action == "identity-ensure":
         runtime, app = trusted_install()
         validate_runtime(runtime)
@@ -1221,7 +1272,7 @@ def main():
         ensure_relay_identity(runtime, dispatcher)
         print(json.dumps({"ok": True, "identity_ready": True}, separators=(",", ":")))
         return
-    if action in ("credential-add", "credential-revoke"):
+    if action in ("credential-add", "credential-inference", "credential-revoke"):
         credential_action(action)
         return
     if action not in ("start", "stop"):

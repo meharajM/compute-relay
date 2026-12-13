@@ -31,6 +31,8 @@ MAX_CREDENTIALS_BYTES = 1024 * 1024
 MAX_PUBLIC_KEY_BYTES = 8192
 AUTHORIZED_KEYS_MODE = 0o640
 INITIAL_GRANTS = ["worker.status"]
+INFERENCE_GRANTS = [*INITIAL_GRANTS, "inference", "worker.capabilities", "models.list",
+                    "task.submit", "task.get", "task.cancel"]
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 _BASE64_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 
@@ -62,6 +64,12 @@ def parse_helper_frame(frame: bytes) -> dict[str, Any]:
         key = pairs["public_key"]
         if not isinstance(key, str) or _utf8_size(key) > MAX_PUBLIC_KEY_BYTES:
             raise CredentialError("Invalid public key size.")
+    elif pairs.get("action") == "credential-inference":
+        if (set(pairs) != {"action", "credential_id", "fingerprint", "enabled"} or
+                not canonical_uuid(pairs.get("credential_id")) or type(pairs.get("enabled")) is not bool or
+                not isinstance(pairs.get("fingerprint"), str) or
+                not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", pairs["fingerprint"])):
+            raise CredentialError("Invalid credential-inference fields.")
     elif pairs.get("action") == "credential-revoke":
         if set(pairs) != {"action", "credential_id"} or not canonical_uuid(pairs.get("credential_id")):
             raise CredentialError("Invalid credential-revoke fields.")
@@ -400,7 +408,7 @@ class CredentialStore:
                     not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", record["fingerprint"]) or
                     not isinstance(record.get("public_key"), str) or
                     not isinstance(record.get("grants"), list) or
-                    record["grants"] != INITIAL_GRANTS):
+                    record["grants"] not in (INITIAL_GRANTS, INFERENCE_GRANTS)):
                 raise CredentialError("Credential registry record is invalid.")
             normalized, fingerprint = validate_ed25519_public_key(record["public_key"])
             if normalized != record["public_key"] or fingerprint != record["fingerprint"]:
@@ -511,6 +519,24 @@ class CredentialStore:
         if len(data) > MAX_CREDENTIALS_BYTES:
             raise CredentialError("Credential registry exceeds its size limit.")
         return data
+
+    def set_inference(self, credential_id: str, fingerprint: str, enabled: bool, *,
+                      runtime: str, dispatcher: str) -> dict[str, Any]:
+        if not canonical_uuid(credential_id) or type(enabled) is not bool:
+            raise CredentialError("Invalid credential inference request.")
+        with self._mutation_lock():
+            registry = self._read_registry()
+            record = registry["credentials"].get(credential_id)
+            if record is None or record["fingerprint"] != fingerprint:
+                raise CredentialError("The selected Host credential does not match the Worker registry.")
+            if enabled:
+                self._assert_keys_match_registry(self._read_keys(), registry, runtime, dispatcher)
+            grants = INFERENCE_GRANTS if enabled else INITIAL_GRANTS
+            if record["grants"] != grants:
+                record["grants"] = list(grants)
+                self._atomic_write(self.credentials_file, self._registry_bytes(registry), gid=self.service_gid,
+                                   mode=0o640, parent_gid=self.service_gid, parent_mode=0o750)
+            return {"credential_id": credential_id, "grants": list(grants)}
 
     def revoke_credential(self, credential_id: str, *, runtime: str,
                           dispatcher: str) -> dict[str, Any]:

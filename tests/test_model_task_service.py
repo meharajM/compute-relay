@@ -1,0 +1,161 @@
+import json
+import socket
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+from concurrent.futures import CancelledError
+from pathlib import Path
+from unittest.mock import patch
+
+from app import task_socket
+from app.task_service import INFERENCE_OPERATIONS, TaskService
+from app.worker_protocol import ProtocolError, dispatch_request, parse_request_frame
+
+
+class FakeModel:
+    def __init__(self):
+        self.release = threading.Event()
+        self.emitted = threading.Event()
+        self.calls = 0
+
+    def models(self):
+        return ["small"]
+
+    def generate(self, model, text, max_tokens, cancel, emit):
+        self.calls += 1
+        emit("hello ")
+        self.emitted.set()
+        while not self.release.wait(0.01):
+            if cancel.is_set():
+                raise CancelledError()
+        emit("world")
+        return "hello world"
+
+
+class TaskServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.owner = str(uuid.uuid4())
+        self.other = str(uuid.uuid4())
+        self.grants = ["worker.status", "inference", *INFERENCE_OPERATIONS]
+        self.records = {owner: {"grants": list(self.grants)} for owner in [self.owner, self.other]}
+        self.model = FakeModel()
+        self.service = TaskService(self.records.get, self.model)
+        self.addCleanup(self.service.close)
+
+    def request(self, op, payload=None, task_id=None):
+        data = {"protocol_version": 1, "request_id": str(uuid.uuid4()), "operation": op, "payload": payload or {}}
+        if task_id:
+            data["task_id"] = task_id
+        return parse_request_frame(json.dumps(data).encode() + b"\n")
+
+    def submit(self):
+        return self.request("task.submit", {"kind": "generate", "model": "small", "text": "why?", "max_tokens": 12})
+
+    def wait_finished(self, task_id):
+        for _ in range(200):
+            result = self.service.handle(self.request("task.get", task_id=task_id), self.owner)
+            if result["cleanup_complete"]:
+                return result
+            time.sleep(0.01)
+        self.fail("Worker task did not complete")
+
+    def test_progress_retries_ownership_and_terminal_result(self):
+        request = self.submit()
+        first = self.service.handle(request, self.owner)
+        self.assertTrue(self.model.emitted.wait(1))
+        get = self.request("task.get", task_id=first["id"])
+        self.assertEqual(self.service.handle(get, self.owner)["text"], "hello ")
+        self.assertEqual(self.service.handle(request, self.owner)["id"], first["id"])
+        with self.assertRaisesRegex(ProtocolError, "unavailable"):
+            self.service.handle(get, self.other)
+        changed = {**request, "payload": {**request["payload"], "text": "replacement"}}
+        with self.assertRaisesRegex(ProtocolError, "different input"):
+            self.service.handle(changed, self.owner)
+        self.model.release.set()
+        self.assertEqual(self.wait_finished(first["id"])["result"], "hello world")
+        result = self.service.handle(self.request("task.get", {"after": 6}, first["id"]), self.owner)
+        self.assertEqual((result["text"], result["sequence"], result["state"]), ("world", 11, "succeeded"))
+        self.assertEqual(self.model.calls, 1)
+
+    def test_queue_bound_and_cross_host_cancel(self):
+        first = self.service.handle(self.submit(), self.owner)
+        self.assertTrue(self.model.emitted.wait(1))
+        for _ in range(8):
+            queued = self.service.handle(self.submit(), self.owner)
+        with self.assertRaisesRegex(ProtocolError, "capacity"):
+            self.service.handle(self.submit(), self.owner)
+        with self.assertRaisesRegex(ProtocolError, "unavailable"):
+            self.service.handle(self.request("task.cancel", task_id=first["id"]), self.other)
+        for task in [queued, first]:
+            cancel = self.request("task.cancel", task_id=task["id"])
+            self.service.handle(cancel, self.owner)
+            self.assertEqual(self.wait_finished(task["id"])["state"], "cancelled")
+
+    def test_active_revocation_and_status_only_grants(self):
+        request = self.submit()
+        first = self.service.handle(request, self.owner)
+        self.assertTrue(self.model.emitted.wait(1))
+        self.records[self.owner]["grants"].remove("task.submit")
+        result = self.wait_finished(first["id"])
+        self.assertEqual((result["state"], result["error"], result["result"]), ("failed", "unauthorized", None))
+        for op in INFERENCE_OPERATIONS:
+            data = self.request(op, task_id=first["id"] if op in ("task.get", "task.cancel") else None)
+            denied = dispatch_request(data, {"grants": ["worker.status"]}, credential_id=self.owner)
+            self.assertEqual(denied["error"]["code"], "unauthorized")
+
+    def test_deadline_truncation_and_missing_model(self):
+        request = self.submit()
+        request["payload"]["timeout"] = 1
+        first = self.service.handle(request, self.owner)
+        self.assertEqual(self.wait_finished(first["id"])["state"], "timed_out")
+        with patch.object(self.model, "generate", return_value=None):
+            second = self.service.handle(self.submit(), self.owner)
+            self.assertEqual(self.wait_finished(second["id"])["error"], "invalid_response")
+        request["payload"]["model"] = "missing"
+        with self.assertRaisesRegex(ProtocolError, "unavailable"):
+            self.service.handle(request, self.other)
+
+    def test_payload_limits_and_bounded_output(self):
+        for field, invalid in (("text", "✓" * 5500), ("max_tokens", True), ("timeout", 0),
+                               ("kind", "process"), ("model", "invalid\nname"), ("url", "http://localhost")):
+            request = self.submit()
+            request["payload"][field] = invalid
+            with self.subTest(field=field), self.assertRaises(ProtocolError):
+                self.service.handle(request, self.owner)
+        def overflow(model, text, tokens, cancel, emit):
+            emit("✓" * 11000)
+        with patch.object(self.model, "generate", side_effect=overflow):
+            task = self.service.handle(self.submit(), self.owner)
+            result = self.wait_finished(task["id"])
+        self.assertEqual((result["error"], result["text"]), ("output_limit", ""))
+
+    def test_capabilities_depend_on_backend_and_grants(self):
+        request = self.request("worker.capabilities")
+        self.assertEqual(self.service.handle(request, self.owner)["models"], ["small"])
+        self.records[self.owner]["grants"].remove("task.cancel")
+        self.assertEqual(self.service.handle(request, self.owner)["operations"], [])
+        with patch.object(self.model, "models", side_effect=ConnectionError()):
+            self.assertEqual(self.service.handle(request, self.other)["models"], [])
+
+    @unittest.skipUnless(hasattr(socket, "SO_PEERCRED"), "Linux peer credentials required")
+    def test_private_socket_reloads_credential_before_answer(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(task_socket, "SOCKET", Path(tmp) / "tasks.sock"), \
+                patch("app.sandbox_runtime.CgroupRoot.for_current_service"):
+            server = task_socket.TaskSocketServer(self.service)
+            server.start()
+            try:
+                for grants, expected in [(self.grants, True), (["worker.status"], False)]:
+                    self.records[self.owner]["grants"] = grants
+                    request = self.request("models.list")
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                        sock.settimeout(2)
+                        sock.connect(str(task_socket.SOCKET))
+                        sock.sendall(self.owner.encode() + b"\n" + task_socket._encode(request))
+                        sock.shutdown(socket.SHUT_WR)
+                        reply = json.loads(task_socket._receive(sock))
+                    self.assertEqual(reply["request_id"], request["request_id"])
+                    self.assertEqual(reply["ok"], expected)
+            finally:
+                server.close()

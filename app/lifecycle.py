@@ -15,6 +15,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 from app.discovery import worker_ssh_port
@@ -338,14 +339,37 @@ def _linux_helper(action: str, timeout: int = 300) -> tuple[bool, str]:
     return True, message or "Worker service is ready."
 
 
+def install_desktop_update(version: str) -> tuple[bool, str]:
+    if not _trusted_linux_helper() or not _trusted_pkexec():
+        return False, "The installed update helper or graphical authorization service is unavailable."
+    try:
+        with tempfile.TemporaryFile() as log:
+            result = subprocess.run(
+                [str(PKEXEC), "--disable-internal-agent", "/usr/bin/python3", "-I", "-B",
+                 str(LINUX_HELPER), "update"],
+                input=version + "\n", text=True, stdout=log, stderr=log, check=False,
+            )
+            if result.returncode == 0:
+                return True, ""
+            log.seek(max(0, log.tell() - 2000))
+            detail = log.read().decode("utf-8", errors="replace").strip()
+    except OSError as error:
+        return False, f"Could not open Linux update authorization: {error}"
+    if result.returncode == 3:
+        return True, "The update installed, but the Worker service could not restart. " + detail
+    return False, detail or "The update was canceled or failed. Try again from Compute Relay."
+
+
 def _linux_credential_helper(action: str, request: dict | None = None) -> tuple[bool, dict | str]:
     expected_request = {
         "credential-add": {"action", "public_key"},
+        "credential-inference": {"action", "credential_id", "fingerprint", "enabled"},
         "credential-revoke": {"action", "credential_id"},
     }
     expected_response = {
         "identity-ensure": {"ok", "identity_ready"},
         "credential-add": {"ok", "credential_id", "host_id", "fingerprint", "grants", "created"},
+        "credential-inference": {"ok", "credential_id", "grants"},
         "credential-revoke": {"ok", "credential_id", "revoked"},
     }
     if (not isinstance(action, str) or action not in expected_response or

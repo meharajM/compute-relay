@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed JSONL dispatcher for the Worker protocol v1 status cutover."""
+"""Validate Worker protocol frames and route credential-authorized operations."""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ MAX_ARRAY_ITEMS = 256
 MAX_TEXT_BYTES = 2 * 1024 * 1024
 
 OPERATIONS = {
+    "worker.capabilities",
     "worker.status",
     "models.list",
     "task.submit",
@@ -171,8 +172,16 @@ def parse_request_frame(frame: bytes) -> dict[str, Any]:
     operation = request["operation"]
     if not isinstance(operation, str) or operation not in OPERATIONS:
         raise ProtocolError("invalid_request", "Unknown protocol operation.")
-    if not isinstance(request["payload"], dict) or request["payload"]:
-        raise ProtocolError("invalid_request", "Operation payload is not enabled in this dispatcher.")
+    payload = request["payload"]
+    if not isinstance(payload, dict):
+        raise ProtocolError("invalid_request", "Invalid operation payload.")
+    if operation == "task.get":
+        if set(payload) - {"after"} or type(payload.get("after", 0)) is not int or payload.get("after", 0) < 0:
+            raise ProtocolError("invalid_request", "Invalid progress offset.")
+    elif operation != "task.submit" and payload:
+        raise ProtocolError("invalid_request", "Operation takes no payload.")
+    if operation != "worker.status" and len(frame) > 128 * 1024:
+        raise ProtocolError("request_too_large", "Task request exceeds size limit.")
 
     has_task_id = "task_id" in request
     if operation in TASK_ID_OPERATIONS:
@@ -188,8 +197,9 @@ def _unauthorized(request_id: str | None) -> dict[str, Any]:
     return _error_response("unauthorized", "Credential is unknown, revoked, or not authorized.", request_id)
 
 
-def dispatch_request(request: dict[str, Any], credential: dict[str, Any] | None) -> dict[str, Any]:
-    """Check root-managed grants and expose only aggregate Worker status."""
+def dispatch_request(request: dict[str, Any], credential: dict[str, Any] | None, *,
+                     credential_id: str | None = None) -> dict[str, Any]:
+    """Serve aggregate status locally and forward granted inference calls to the service."""
     grants = credential.get("grants") if isinstance(credential, dict) else None
     if not isinstance(grants, list) or request["operation"] not in grants:
         return _unauthorized(request["request_id"])
@@ -200,6 +210,13 @@ def dispatch_request(request: dict[str, Any], credential: dict[str, Any] | None)
             "ok": True,
             "result": {"status": _sample_worker_status()},
         }
+    if (_is_uuid4(credential_id) and "inference" in grants and
+            request["operation"] in {"worker.capabilities", "models.list", "task.submit", "task.get", "task.cancel"}):
+        try:
+            transport = _load_trusted_module(pathlib.Path(__file__).parent, "task_socket.py")
+            return transport.request_task_service(request, credential_id)
+        except (OSError, ImportError, KeyError, ValueError, RuntimeError):
+            return _error_response("capability_unavailable", "Worker task service is unavailable.", request["request_id"])
     return {
         "protocol_version": 1,
         "request_id": request["request_id"],
@@ -282,17 +299,21 @@ def _credential_id_from_argv(argv: list[str]) -> str | None:
 
 
 def _load_worker_credentials(app_dir: pathlib.Path, *, owner_uid: int = 0):
+    return _load_trusted_module(app_dir, "worker_credentials.py", owner_uid=owner_uid)
+
+
+def _load_trusted_module(app_dir: pathlib.Path, name: str, *, owner_uid: int = 0):
     app_dir = pathlib.Path(app_dir)
     install_root = app_dir.parent
     paths = ((install_root, True), (app_dir, True),
-             (app_dir / "worker_protocol.py", False), (app_dir / "worker_credentials.py", False))
+             (app_dir / "worker_protocol.py", False), (app_dir / name, False))
     for path, directory in paths:
         info = path.lstat()
         if (stat.S_ISLNK(info.st_mode) or info.st_uid != owner_uid or info.st_mode & 0o022 or
                 (directory and not stat.S_ISDIR(info.st_mode)) or
                 (not directory and not stat.S_ISREG(info.st_mode))):
             raise RuntimeError("Worker credential source is not trusted.")
-    source_path = app_dir / "worker_credentials.py"
+    source_path = app_dir / name
     fd = os.open(source_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
         info = os.fstat(fd)
@@ -306,7 +327,7 @@ def _load_worker_credentials(app_dir: pathlib.Path, *, owner_uid: int = 0):
             chunks.append(chunk)
     finally:
         os.close(fd)
-    module = types.ModuleType("_compute_relay_worker_credentials")
+    module = types.ModuleType("_compute_relay_" + source_path.stem)
     module.__file__ = str(source_path)
     module.__package__ = ""
     exec(compile(b"".join(chunks), str(source_path), "exec"), module.__dict__)
@@ -347,7 +368,7 @@ def main(stdin: BinaryIO | None = None, stdout: BinaryIO | None = None,
             credential_id = _credential_id_from_argv(sys.argv[1:])
         loader = credential_loader or _load_credential
         credential = loader(credential_id)
-        response = dispatch_request(request, credential)
+        response = dispatch_request(request, credential, credential_id=credential_id)
     except ProtocolError as error:
         response = _error_response(error.code, error.message)
         stderr.write("worker protocol request rejected\n")

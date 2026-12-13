@@ -7,4 +7,5 @@ contextBridge.exposeInMainWorld("computeRelay", {
     body: options?.body,
   }),
   retry: () => ipcRenderer.invoke("compute-relay:retry"),
+  update: (action) => ipcRenderer.invoke("compute-relay:update", action),
 });

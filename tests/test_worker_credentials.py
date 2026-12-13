@@ -503,6 +503,25 @@ class WorkerCredentialTests(unittest.TestCase):
         ensure_policy.assert_called_once_with()
         self.assertEqual(json.loads(output.getvalue()), {"ok": True, "identity_ready": True})
 
+    def test_inference_access_is_bound_to_one_existing_fingerprint_and_can_be_removed(self):
+        paths = {"runtime": "/runtime/python3", "dispatcher": "/app/worker_protocol.py"}
+        owner = self.store.add_credential(public_key(), **paths)
+        other = self.store.add_credential(public_key(b"x" * 32), **paths)
+        cid = owner["credential_id"]
+        before = self.store.authorized_keys.read_bytes()
+        with self.assertRaises(credentials.CredentialError):
+            self.store.set_inference(cid, other["fingerprint"], True, **paths)
+        for enabled in (True, True, False, False):
+            grants = credentials.INFERENCE_GRANTS if enabled else credentials.INITIAL_GRANTS
+            self.assertEqual(self.store.set_inference(cid, owner["fingerprint"], enabled, **paths),
+                             {"credential_id": cid, "grants": grants})
+            self.assertEqual(self.store.load_credential(cid)["grants"], grants)
+            self.assertEqual(self.store.load_credential(other["credential_id"])["grants"], ["worker.status"])
+        self.assertEqual(self.store.authorized_keys.read_bytes(), before)
+        self.store.revoke_credential(cid, **paths)
+        with self.assertRaises(credentials.CredentialError):
+            self.store.set_inference(cid, owner["fingerprint"], True, **paths)
+
     def test_protocol_authorization_uses_registry_grants_and_revocation(self):
         added = self.store.add_credential(
             public_key(), runtime="/runtime/python3", dispatcher="/app/worker_protocol.py",

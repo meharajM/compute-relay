@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import http.server
 import ipaddress
@@ -21,6 +22,8 @@ MAX_SHARE_RESPONSE_BYTES = 4096
 _MAX_SHARE_CONNECTIONS = 4
 _SHARE_CONNECTION_SECONDS = 4
 _CODE_RE = re.compile(r"^[0-9]{8}$")
+_NONCE_RE = re.compile(r"[0-9a-f]{32}")
+_COMMITMENT_RE = re.compile(r"[0-9a-f]{64}")
 _TRANSFER_NETWORKS = tuple(map(ipaddress.ip_network, (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
 )))
@@ -38,6 +41,26 @@ def _local_transfer_address(host: str) -> str:
     return str(address)
 
 
+def _review_digest(label: str, worker: str, host: str, *nonces: str) -> str:
+    transcript = json.dumps(["compute-relay-review-v1", label, worker, host, *nonces])
+    return hashlib.sha256(transcript.encode("ascii")).hexdigest()
+
+
+def _review_code(worker: str, host: str, host_nonce: str, worker_nonce: str) -> str:
+    value = _review_digest("code", worker, host, host_nonce, worker_nonce)
+    return f"{int(value, 16) % 100_000:05d}"
+
+
+class PairingReview:
+    def __init__(self, worker_address: str, worker: str, host: str):
+        self.worker_address = _local_transfer_address(worker_address)
+        self.worker = worker
+        self.host = host
+        self.nonce = secrets.token_hex(16)
+        self.commitment = _review_digest("commit", worker, host, self.nonce)
+        self.code = None
+
+
 class HostKeyShare:
     """Serve one public key once, for two minutes, after a short local code is entered."""
 
@@ -48,7 +71,8 @@ class HostKeyShare:
         self._thread = None
         self._timer = None
 
-    def start(self, public_key: str, fingerprint: str, host: str) -> dict[str, Any]:
+    def start(self, public_key: str, fingerprint: str, host: str,
+              *, review: PairingReview | None = None) -> dict[str, Any]:
         try:
             fields = public_key.strip().split()
             normalized_key, computed_fingerprint = validate_ed25519_public_key(" ".join(fields[:2]))
@@ -61,7 +85,7 @@ class HostKeyShare:
             self.stop()
             code = f"{secrets.randbelow(100_000_000):08d}"
             share = _ShareHTTPServer((bind_host, 0), normalized_key, fingerprint, code,
-                                     time.monotonic() + self._ttl_seconds, self)
+                                     time.monotonic() + self._ttl_seconds, self, review)
             thread = threading.Thread(target=share.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
             timer = threading.Timer(self._ttl_seconds, self.stop, args=(share,))
             timer.daemon = True
@@ -102,12 +126,13 @@ class _ShareHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = False
 
     def __init__(self, address, public_key: str, fingerprint: str, code: str,
-                 expires_at: float, owner: HostKeyShare):
+                 expires_at: float, owner: HostKeyShare, review: PairingReview | None = None):
         self.public_key = public_key
         self.fingerprint = fingerprint
         self.code = code
         self.expires_at = expires_at
         self.owner = owner
+        self.review = review
         self.attempts = 0
         self.used = False
         self.state_lock = threading.Lock()
@@ -165,7 +190,10 @@ class _ShareHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         share: _ShareHTTPServer = self.server
-        if self.path != "/key":
+        if self.path == "/review" and share.review is not None:
+            self._review()
+            return
+        if self.path != "/key" or share.review is not None:
             self._reply(404)
             return
         stop = False
@@ -191,34 +219,45 @@ class _ShareHandler(http.server.BaseHTTPRequestHandler):
             if stop:
                 share.owner.stop(share)
 
+    def _review(self) -> None:
+        share: _ShareHTTPServer = self.server
+        review = share.review
+        worker_nonce = self.headers.get("X-Compute-Relay-Nonce", "")
+        commitment = self.headers.get("X-Compute-Relay-Commitment", "")
+        with share.state_lock:
+            if share.used or time.monotonic() >= share.expires_at:
+                self._reply(410)
+                return
+            if (self.client_address[0] != review.worker_address or not _NONCE_RE.fullmatch(worker_nonce)
+                    or not _COMMITMENT_RE.fullmatch(commitment)
+                    or not secrets.compare_digest(commitment, review.commitment)):
+                self._reply(403)
+                return
+            # Reveal the Host nonce only after a single Worker nonce is fixed.
+            share.used = True
+            review.code = _review_code(review.worker, review.host, review.nonce, worker_nonce)
+            self._reply(200, json.dumps({"nonce": review.nonce}).encode("ascii"))
+
+
+def review_host_request(host: str, port: int, commitment: str, worker: str, fingerprint: str) -> str:
+    if not isinstance(commitment, str) or not _COMMITMENT_RE.fullmatch(commitment):
+        raise ValueError("The pairing request is invalid.")
+    worker_nonce = secrets.token_hex(16)
+    response = _fetch_json(host, port, "/review", {
+        "X-Compute-Relay-Nonce": worker_nonce,
+        "X-Compute-Relay-Commitment": commitment,
+    })
+    nonce = response.get("nonce")
+    if (not isinstance(nonce, str) or not _NONCE_RE.fullmatch(nonce)
+            or not secrets.compare_digest(commitment, _review_digest("commit", worker, fingerprint, nonce))):
+        raise ValueError("The Host pairing request changed. Send a fresh request from the Host.")
+    return _review_code(worker, fingerprint, nonce, worker_nonce)
+
 
 def fetch_host_key(host: str, port: int, code: str) -> dict[str, str]:
-    target = _local_transfer_address(host)
-    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
-        raise ValueError("Transfer port must be an integer from 1 to 65535.")
     if not isinstance(code, str) or not _CODE_RE.fullmatch(code):
         raise ValueError("Enter the eight-digit, one-time Host transfer code.")
-    connection = http.client.HTTPConnection(target, port, timeout=4)
-    try:
-        connection.request("GET", "/key", headers={
-            "Accept": "application/json",
-            "X-Compute-Relay-Code": code,
-        })
-        response = connection.getresponse()
-        if response.status != 200 or response.getheader("Content-Type", "").split(";", 1)[0] != "application/json":
-            response.read(MAX_SHARE_RESPONSE_BYTES)
-            raise ValueError("The Host transfer code is invalid, expired, or already used.")
-        body = response.read(MAX_SHARE_RESPONSE_BYTES + 1)
-        if len(body) > MAX_SHARE_RESPONSE_BYTES:
-            raise ValueError("Host key transfer response exceeds its size limit.")
-    except (OSError, http.client.HTTPException) as error:
-        raise ValueError("Could not reach the Host key transfer on this LAN or VPN.") from error
-    finally:
-        connection.close()
-    try:
-        data = json.loads(body.decode("utf-8", errors="strict"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise ValueError("Host key transfer response is invalid.") from error
+    data = _fetch_json(host, port, "/key", {"X-Compute-Relay-Code": code})
     if not isinstance(data, dict) or set(data) != {"public_key", "fingerprint"}:
         raise ValueError("Host key transfer response fields are invalid.")
     public_key, fingerprint = data["public_key"], data["fingerprint"]
@@ -232,3 +271,32 @@ def fetch_host_key(host: str, port: int, code: str) -> dict[str, str]:
     if computed_fingerprint != fingerprint:
         raise ValueError("Host key fingerprint does not match the transferred key.")
     return {"public_key": normalized_key, "fingerprint": computed_fingerprint}
+
+
+def _fetch_json(host: str, port: int, path: str, headers: dict[str, str]) -> dict:
+    target = _local_transfer_address(host)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("Transfer port must be an integer from 1 to 65535.")
+    connection = http.client.HTTPConnection(target, port, timeout=4)
+    try:
+        connection.request("GET", path, headers={"Accept": "application/json", **headers})
+        response = connection.getresponse()
+        if response.status != 200 or response.getheader("Content-Type", "").split(";", 1)[0] != "application/json":
+            response.read(MAX_SHARE_RESPONSE_BYTES)
+            if path == "/review":
+                raise ValueError("The Host pairing request expired, changed, or was already reviewed.")
+            raise ValueError("The Host transfer code is invalid, expired, or already used.")
+        body = response.read(MAX_SHARE_RESPONSE_BYTES + 1)
+        if len(body) > MAX_SHARE_RESPONSE_BYTES:
+            raise ValueError("Host key transfer response exceeds its size limit.")
+    except (OSError, http.client.HTTPException) as error:
+        raise ValueError("Could not reach the Host key transfer on this LAN or VPN.") from error
+    finally:
+        connection.close()
+    try:
+        data = json.loads(body.decode("utf-8", errors="strict"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("Host key transfer response is invalid.") from error
+    if not isinstance(data, dict):
+        raise ValueError("Host key transfer response fields are invalid.")
+    return data

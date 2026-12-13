@@ -16,6 +16,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from unittest.mock import call, patch
 
+from app import pairing_transfer
 from app import relay_app
 from app import worker_credentials
 
@@ -28,6 +29,8 @@ def host_public_key(seed=b"h" * 32):
 class DesktopBackendSecurityTests(unittest.TestCase):
     def setUp(self):
         self.token = "a" * 64
+        relay_app.WORKER_PAIRING_REVIEW = None
+        relay_app.PAIRING_REVIEW = None
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), relay_app.Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -91,6 +94,22 @@ class DesktopBackendSecurityTests(unittest.TestCase):
         self.assertIn("role_running", state)
         self.assertEqual(state["app_version"], "0.2.0")
 
+    def test_update_check_does_not_install_and_only_accepts_cached_release(self):
+        headers = {"X-Compute-Relay-Token": self.token}
+        release = {"version": "0.2.13"}
+        with patch.dict("os.environ", {"COMPUTE_RELAY_APP_VERSION": "0.2.12"}), \
+             patch.object(relay_app.platform, "system", return_value="Linux"), \
+             patch.object(relay_app.release_update, "latest_update", return_value=release), \
+             patch.object(relay_app.lifecycle, "install_desktop_update", return_value=(True, "")) as install:
+            self.assertEqual(self.post("/api/update/install", {}, headers)[0], 409)
+            self.assertEqual(self.request("/api/update/check")[0], 403)
+            self.assertEqual(self.request("/api/update/check", headers)[0], 200)
+            self.assertEqual(self.post("/api/update/install", {}, {})[0], 403)
+            self.assertEqual(self.post("/api/update/install", {"version": "0.2.14"}, headers)[0], 409)
+            install.assert_not_called()
+            self.assertEqual(self.post("/api/update/install", {}, headers)[0], 200)
+            install.assert_called_once_with("0.2.13")
+
     def test_unpaired_status_does_not_read_legacy_owner_ssh_configuration(self):
         with tempfile.TemporaryDirectory() as directory:
             config_path = pathlib.Path(directory) / "config.json"
@@ -108,29 +127,28 @@ class DesktopBackendSecurityTests(unittest.TestCase):
     def test_worker_credential_approval_is_visible_only_in_worker_mode_and_requires_checkbox(self):
         self.assertIn('id="workerCredentialsCard"', relay_app.HTML)
         self.assertIn('id="hostKeyConfirmation"', relay_app.HTML)
-        self.assertIn('id="inspectHostKeyButton"', relay_app.HTML)
-        self.assertIn("hostKeyReviewed || !document.getElementById('hostKeyConfirmation').checked", relay_app.HTML)
-        self.assertIn('oninput="resetHostKeyReview(', relay_app.HTML)
+        self.assertIn('id="hostPairingRequests"', relay_app.HTML)
+        self.assertIn("confirmation.disabled = hostKeyReviewBusy || !hostKeyReviewed", relay_app.HTML)
+        self.assertIn("confirmation.disabled || !confirmation.checked", relay_app.HTML)
         self.assertIn("credentialCard.hidden = s.mode !== 'worker' || s.credential_enrollment_supported !== true", relay_app.HTML)
         self.assertIn("worker.credential_enrollment_protocol === 1", relay_app.HTML)
         self.assertIn("Pairing unavailable for this Worker", relay_app.HTML)
-        self.assertIn("Check the approval box after verifying this Host key.", relay_app.HTML)
+        self.assertIn("Check the approval box after comparing both codes.", relay_app.HTML)
         self.assertIn("window.confirm(`Revoke Worker credential", relay_app.HTML)
         self.assertIn("worker_mode_supported", relay_app.HTML)
         self.assertIn("Worker mode is unavailable on this platform", relay_app.HTML)
         self.assertIn("approved Relay credentials remain authorized for worker.status until explicitly revoked here", relay_app.HTML)
-        self.assertIn('id="hostKeyShareStep"', relay_app.HTML)
         self.assertIn('id="hostVerifyStep"', relay_app.HTML)
-        self.assertIn("Open one-time share", relay_app.HTML)
-        self.assertIn("Eight-digit code", relay_app.HTML)
-        self.assertIn("Compare this fingerprint with the Host screen", relay_app.HTML)
+        self.assertIn("Send pairing request", relay_app.HTML)
+        self.assertNotIn("Eight-digit code", relay_app.HTML)
+        self.assertIn("Check that the five-digit code matches the Host screen", relay_app.HTML)
         self.assertIn('id="pairingStatus" class="pair-status" role="status" aria-live="polite"', relay_app.HTML)
-        self.assertIn("Worker details changed. Compare the fingerprint and prepare the key again.", relay_app.HTML)
+        self.assertIn("Open the pairing request on the Worker and compare the five-digit code", relay_app.HTML)
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for UI behavior checks")
-    def test_pairing_ui_accepts_older_worker_and_shows_host_fingerprint(self):
+    def test_pairing_ui_sends_request_and_waits_for_five_digit_code(self):
         script = relay_app.HTML.split("<script>", 1)[1].split("</script>", 1)[0]
-        setup = script[script.index("function setPreparedWorkerKey"):script.index("async function prepareWorkerPairing")]
+        setup = script[script.index("let pairingCommitment"):script.index("async function verifyWorkerPairing")]
         cards = script[script.index("function appendWorkerCard"):script.index("function showWorkerPicker")]
         check = r"""
 const assert = require('assert');
@@ -139,27 +157,166 @@ function element() {
   return {style: {}, children: [], value: '', checked: false,
     append(...items) { this.children.push(...items); },
     replaceChildren() { this.children = []; },
+    focus() {},
     addEventListener(name, callback) { this[name] = callback; }};
 }
 const document = {getElementById(id) { return elements[id] ||= element(); }, createElement: element};
 let pairingDraftRevision = 0;
-let selected = false;
-function preparePair() { selected = true; }
+const requests = [];
+async function api(path, options) {
+  if (path === '/api/pair/review-code') return {commitment: 'test-commit', code: '00421'};
+  requests.push([path, JSON.parse(options.body)]);
+  return {commitment: 'test-commit'};
+}
 """
         check += setup + cards + r"""
-setPreparedWorkerKey('public-key', 'SHA256:host-fingerprint');
-assert.match(elements.hostKeyFingerprint.textContent, /SHA256:host-fingerprint/);
-setPreparedWorkerKey('');
-assert.strictEqual(elements.hostKeyFingerprint.textContent, '');
+async function check() {
 const list = element();
-renderWorkerList(list, [{hostname: 'older', ip: '192.0.2.8', platform: 'Linux', ssh_port: 22}]);
+const fingerprint = 'SHA256:' + 'A'.repeat(43);
+renderWorkerList(list, [{hostname: 'older', ip: '192.168.1.8', platform: 'Linux', ssh_port: 22, fingerprint}]);
 const [details, actions] = list.children[0].children;
 assert.match(details.children[1].textContent, /Pairing support not advertised/);
 assert.strictEqual(actions.children[0].textContent, 'Pair Worker');
-actions.children[0].click();
-assert.strictEqual(selected, true);
+await actions.children[0].click();
+assert.strictEqual(elements.workerPairingStep.hidden, false);
+assert.match(elements.selectedWorkerIdentity.textContent, /older/);
+assert.deepStrictEqual(requests, [['/api/pair/request', {
+  host: '192.168.1.8', ssh_port: 22, fingerprint, confirmed: true, worker_platform: 'Linux',
+}]]);
+await loadHostPairingCode();
+assert.strictEqual(elements.hostPairingCode.textContent, '00421');
+assert.strictEqual(elements.pairButton.disabled, true);
+}
+check().catch(error => { console.error(error); process.exitCode = 1; });
 """
         subprocess.run([shutil.which("node"), "-e", check], check=True, capture_output=True, text=True)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for UI behavior checks")
+    def test_reviewed_worker_request_still_requires_explicit_approval(self):
+        script = relay_app.HTML.split("<script>", 1)[1].split("</script>", 1)[0]
+        review = script[script.index("let hostKeyReviewed"):script.index("async function revokeWorkerCredential")]
+        check = r"""
+const assert = require('assert');
+const elements = {};
+function element() {
+  return {style: {}, children: [], value: '', checked: false,
+    append(...items) { this.children.push(...items); },
+    replaceChildren() { this.children = []; }, focus() {},
+    addEventListener(name, callback) { this[name] = callback; }};
+}
+const document = {getElementById(id) { return elements[id] ||= element(); }, createElement: element};
+const requests = [];
+async function api(path, options) {
+  const body = JSON.parse(options.body);
+  requests.push([path, body]);
+  if (path === '/api/pair/review') return {code: '00421'};
+  if (path === '/api/pair/approve') return {credential: {fingerprint: 'fp', credential_id: 'id', host_id: 'host', grants: ['worker.status']}};
+  throw new Error(`unexpected route ${path}`);
+}
+async function loadWorkerCredentials() {}
+"""
+        check += review + r"""
+async function check() {
+await reviewHostRequest({commitment: 'first-key'});
+assert.strictEqual(elements.workerKeyApprovalStep.hidden, false);
+assert.strictEqual(elements.workerPairingCode.textContent, '00421');
+assert.strictEqual(elements.approveHostKeyButton.disabled, true);
+elements.hostKeyConfirmation.checked = true;
+updateHostKeyApprovalState();
+assert.strictEqual(elements.approveHostKeyButton.disabled, false);
+await enrollWorkerCredential();
+assert.deepStrictEqual(requests[1], ['/api/pair/approve', {commitment: 'first-key', confirmed: true}]);
+assert.strictEqual(elements.workerKeyApprovalStep.hidden, true);
+await reviewHostRequest({commitment: 'different-key'});
+assert.strictEqual(elements.hostKeyConfirmation.checked, false);
+assert.strictEqual(elements.approveHostKeyButton.disabled, true);
+}
+check().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        subprocess.run([shutil.which("node"), "-e", check], check=True, capture_output=True, text=True)
+
+    def test_pairing_request_sends_only_the_prepared_identity(self):
+        fingerprint = "SHA256:" + "A" * 43
+        prepare = {"host": "192.168.1.8", "ssh_port": 22, "fingerprint": fingerprint,
+                   "confirmed": True, "worker_platform": "Linux"}
+        headers = {"X-Compute-Relay-Token": self.token}
+        with patch.dict(relay_app.STATE, {"mode": "host", "running": True}), \
+             patch.object(relay_app.pairing, "prepare_worker_pairing", return_value=(
+                 True, {"host": prepare["host"], "fingerprint": fingerprint, "public_key": "host-public-key"},
+             )) as prepare_pairing, patch.object(relay_app, "start_pairing_review", return_value="a" * 64) as announce:
+            status, _ = self.post("/api/pair/request", prepare)
+            self.assertEqual(status, 403)
+            announce.assert_not_called()
+            status, _ = self.post("/api/pair/request", prepare, headers)
+            self.assertEqual(status, 200)
+            announce.assert_called_once_with({"host": prepare["host"], "fingerprint": fingerprint, "public_key": "host-public-key", "commitment": "a" * 64})
+            prepare_pairing.return_value = (False, "Worker fingerprint did not match.")
+            status, _ = self.post("/api/pair/request", prepare, headers)
+            self.assertEqual(status, 400)
+            self.assertEqual(announce.call_count, 1)
+
+    def test_worker_lists_only_requests_for_its_own_fingerprint_without_enrolling(self):
+        fingerprint = "SHA256:" + "A" * 43
+        request = {"target": "192.168.1.8", "commitment": "a" * 64,
+                   "public_key": "host-public-key", "fingerprint": "host-fingerprint"}
+        with patch.dict(relay_app.STATE, {"mode": "worker"}), \
+             patch.object(relay_app.platform, "system", return_value="Linux"), \
+             patch.object(relay_app, "get_ssh_fingerprint", return_value=fingerprint), \
+             patch.object(relay_app, "list_pairing_requests", return_value=[request]) as browse, \
+             patch.object(relay_app, "enroll_worker_credential") as enroll:
+            status, _, body = self.request("/api/pair/requests", {"X-Compute-Relay-Token": self.token})
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["requests"], [{"target": request["target"], "commitment": request["commitment"]}])
+            browse.assert_called_once_with(fingerprint)
+            enroll.assert_not_called()
+
+    def test_pairing_code_review_binds_worker_approval_to_the_reviewed_key(self):
+        worker_fingerprint = "SHA256:" + "A" * 43
+        public_key = host_public_key()
+        _, host_fingerprint = relay_app._normalize_host_public_key(public_key)
+        commitment = "b" * 64
+        host_share = pairing_transfer.HostKeyShare(ttl_seconds=10)
+        self.addCleanup(host_share.stop)
+        transfer_address = patch.object(pairing_transfer, "_local_transfer_address", return_value="127.0.0.1")
+        transfer_address.start()
+        self.addCleanup(transfer_address.stop)
+        host_review = pairing_transfer.PairingReview("127.0.0.1", worker_fingerprint, host_fingerprint)
+        transfer = host_share.start(public_key, host_fingerprint, "127.0.0.1", review=host_review)
+        request = {
+            "target": "127.0.0.1", "port": transfer["port"], "commitment": host_review.commitment,
+            "public_key": public_key, "fingerprint": host_fingerprint,
+            "expires_at": relay_app.time.time() + 60,
+        }
+        commitment = host_review.commitment
+        relay_app.PAIRING_REVIEW = host_review
+        headers = {"X-Compute-Relay-Token": self.token}
+        with patch.dict(relay_app.STATE, {"mode": "worker"}), \
+             patch.object(relay_app.platform, "system", return_value="Linux"), \
+             patch.object(relay_app, "get_ssh_fingerprint", return_value=worker_fingerprint), \
+             patch.object(relay_app, "list_pairing_requests", return_value=[request]), \
+             patch.object(relay_app, "enroll_worker_credential", return_value=(200, {"ok": True, "credential": {}})) as enroll:
+            status, body = self.post("/api/pair/review", {"commitment": commitment}, headers)
+            self.assertEqual(status, 200)
+            self.assertEqual(body, {"ok": True, "code": host_review.code})
+            self.assertRegex(body["code"], r"^\d{5}$")
+            self.assertNotIn("public_key", body)
+            self.assertEqual(relay_app.WORKER_PAIRING_REVIEW["public_key"], public_key)
+            with patch.dict(relay_app.STATE, {"mode": "host"}):
+                status, _, body = self.request("/api/pair/review-code", headers)
+                host_code = json.loads(body)
+                self.assertEqual(status, 200)
+                self.assertEqual(host_code, {"commitment": commitment, "code": host_review.code})
+
+            status, body = self.post("/api/pair/approve", {"commitment": "c" * 64, "confirmed": True}, headers)
+            self.assertEqual(status, 409)
+            enroll.assert_not_called()
+            status, body = self.post("/api/pair/approve", {"commitment": commitment, "confirmed": False}, headers)
+            self.assertEqual(status, 400)
+            enroll.assert_not_called()
+            status, body = self.post("/api/pair/approve", {"commitment": commitment, "confirmed": True}, headers)
+            self.assertEqual(status, 200)
+            enroll.assert_called_once_with({"public_key": public_key, "confirmed": True})
+            self.assertIsNone(relay_app.WORKER_PAIRING_REVIEW)
 
     def test_non_linux_platform_cannot_select_or_start_worker_mode(self):
         with patch.object(relay_app.platform, "system", return_value="Darwin"), \
@@ -669,6 +826,38 @@ assert.strictEqual(selected, true);
             self.assertEqual([item.args[0] for item in helper.call_args_list], [
                 "identity-ensure", "credential-add", "credential-revoke",
             ])
+
+    def test_worker_inference_approval_restricts_helper_action_and_syncs_local_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = pathlib.Path(directory) / "config.json"
+            cid = str(uuid.uuid4())
+            _, fingerprint = worker_credentials.validate_ed25519_public_key(host_public_key())
+            record = {"credential_id": cid, "host_id": str(uuid.uuid4()), "fingerprint": fingerprint,
+                      "grants": ["worker.status"]}
+            config.write_text(json.dumps({"relay_worker_credentials": [record]}))
+            config.chmod(0o600)
+            endpoint = "/api/worker-credentials/inference"
+            headers = {"X-Compute-Relay-Token": self.token}
+            request = {"credential_id": cid, "enabled": True, "confirmed": True}
+            with patch.object(relay_app, "CONFIG_PATH", config), patch.dict(relay_app.STATE, {"mode": "worker"}), \
+                 patch.object(relay_app.platform, "system", return_value="Linux"), \
+                 patch.object(relay_app.lifecycle, "_linux_credential_helper") as helper:
+                for invalid in ({**request, "confirmed": False}, {**request, "enabled": 1},
+                                {**request, "grants": ["arbitrary"]}):
+                    self.assertEqual(self.post(endpoint, invalid, headers)[0], 400)
+                self.assertEqual(self.post(endpoint, {**request, "credential_id": str(uuid.uuid4())}, headers)[0], 404)
+                helper.assert_not_called()
+                for enabled in (True, False):
+                    grants = worker_credentials.INFERENCE_GRANTS if enabled else ["worker.status"]
+                    helper.return_value = True, {"ok": True, "credential_id": cid, "grants": grants}
+                    code, body = self.post(endpoint, {**request, "enabled": enabled}, headers)
+                    self.assertEqual(code, 200, body)
+                    self.assertEqual(body["credential"], {**record, "grants": grants})
+                    self.assertEqual(relay_app.worker_credential_list(), [{**record, "grants": grants}])
+                    helper.assert_called_with("credential-inference", {
+                        "action": "credential-inference", "credential_id": cid,
+                        "fingerprint": fingerprint, "enabled": enabled,
+                    })
 
     def test_worker_credential_revoke_requires_saved_id_and_removes_metadata_after_helper_success(self):
         with tempfile.TemporaryDirectory() as temporary:

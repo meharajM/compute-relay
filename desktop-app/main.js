@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain } = require("electron");
+const { app, autoUpdater, BrowserWindow, dialog, ipcMain } = require("electron");
 const { spawn } = require("child_process");
 const crypto = require("crypto");
 const fs = require("fs");
@@ -11,6 +11,11 @@ let backendToken = null;
 let startupError = "";
 let stderrTail = "";
 let starting = null;
+const linuxUpdate = process.platform === "linux" && process.arch === "x64" &&
+  process.resourcesPath === "/opt/Compute Relay/resources";
+const macUpdate = process.platform === "darwin" && process.arch === "arm64";
+const updatesSupported = app.isPackaged && (linuxUpdate || macUpdate);
+let update = { phase: updatesSupported ? "idle" : "unsupported", message: "" };
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
@@ -26,7 +31,11 @@ if (!app.requestSingleInstanceLock()) {
   app.on("activate", () => {
     if (!mainWindow) createWindow();
   });
-  app.on("before-quit", () => {
+  app.on("before-quit", (event) => {
+    if (linuxUpdate && update.phase === "installing") {
+      event.preventDefault();
+      return;
+    }
     app.isQuitting = true;
     stopBackend();
   });
@@ -50,36 +59,106 @@ ipcMain.handle("compute-relay:retry", async () => {
 
 const API_ROUTES = new Map([
   ["GET /api/state", true], ["GET /api/workers", true], ["GET /api/status", true],
-  ["GET /api/worker-credentials", true],
+  ["GET /api/worker-credentials", true], ["GET /api/pair/requests", true], ["GET /api/pair/review-code", true],
   ["GET /api/host-identity", true],
   ["GET /api/processes", true], ["GET /api/tasks", true], ["GET /api/gpu", true], ["GET /api/local-models", true],
   ["POST /api/mode", true], ["POST /api/role/start", true], ["POST /api/role/stop", true],
-  ["POST /api/connect", true], ["POST /api/pair/prepare", true], ["POST /api/pair/share-start", true],
+  ["POST /api/connect", true], ["POST /api/pair/prepare", true], ["POST /api/pair/request", true], ["POST /api/pair/share-start", true],
   ["POST /api/pair/fetch-host-key", true], ["POST /api/pair/inspect-host-key", true],
-  ["POST /api/pair/verify", true],
+  ["POST /api/pair/review", true], ["POST /api/pair/approve", true], ["POST /api/pair/verify", true],
   ["POST /api/doctor", true], ["POST /api/integrate", true],
   ["POST /api/worker-credentials/enroll", true], ["POST /api/worker-credentials/revoke", true],
+  ["POST /api/worker-credentials/inference", true],
   ["POST /api/local-agent", true],
 ]);
 
-ipcMain.handle("compute-relay:api", async (event, request) => {
+function authorizeRelayDocument(event) {
   const pageUrl = `http://127.0.0.1:${backendPort}/`;
   if (!mainWindow || event.sender !== mainWindow.webContents ||
       event.senderFrame?.url !== pageUrl || mainWindow.webContents.getURL() !== pageUrl) {
     throw new Error("This app request is not authorized.");
   }
+}
+
+async function requestBackend(route, method, body) {
+  const response = await fetch(`http://127.0.0.1:${backendPort}${route}`, {
+    method,
+    headers: { "X-Compute-Relay-Token": backendToken, ...(method === "POST" ? { "Content-Type": "application/json" } : {}) },
+    ...(method === "POST" ? { body } : {}),
+  });
+  return { ok: response.ok, status: response.status, body: await response.json() };
+}
+
+ipcMain.handle("compute-relay:api", async (event, request) => {
+  authorizeRelayDocument(event);
   const method = request?.method === "POST" ? "POST" : "GET";
   const route = typeof request?.path === "string" ? request.path : "";
   if (!API_ROUTES.has(`${method} ${route}`)) throw new Error("This app action is not available.");
   if (method === "POST" && (typeof request.body !== "string" || Buffer.byteLength(request.body) > 65536)) {
     throw new Error("This app request is invalid or too large.");
   }
-  const response = await fetch(`http://127.0.0.1:${backendPort}${route}`, {
-    method,
-    headers: { "X-Compute-Relay-Token": backendToken, ...(method === "POST" ? { "Content-Type": "application/json" } : {}) },
-    ...(method === "POST" ? { body: request.body } : {}),
+  return requestBackend(route, method, request.body);
+});
+
+function updateFailed(error) {
+  update = { phase: "error", message: error.message };
+}
+
+if (updatesSupported && macUpdate) {
+  autoUpdater.on("error", updateFailed);
+  autoUpdater.on("update-not-available", () => {
+    update = { phase: "idle", message: "Compute Relay is up to date." };
   });
-  return { ok: response.ok, status: response.status, body: await response.json() };
+  autoUpdater.on("update-downloaded", () => {
+    update.message = "Installing update and reopening Compute Relay…";
+    try {
+      autoUpdater.quitAndInstall();
+    } catch (error) {
+      updateFailed(error);
+    }
+  });
+}
+
+async function checkForDesktopUpdate() {
+  const { ok, body } = await requestBackend("/api/update/check", "GET");
+  if (!ok) throw new Error(body.error);
+  update = body.version
+    ? { phase: "available", message: `Compute Relay ${body.version} is available.` }
+    : { phase: "idle", message: "Compute Relay is up to date." };
+}
+
+async function installDesktopUpdate() {
+  if (macUpdate) {
+    autoUpdater.setFeedURL({ url: `http://127.0.0.1:${backendPort}/api/update/mac-feed` });
+    autoUpdater.checkForUpdates();
+    return;
+  }
+  const { ok, body } = await requestBackend("/api/update/install", "POST", "{}");
+  if (!ok) throw new Error(body.message || body.error);
+  update = { phase: "restarting", message: "Reopening Compute Relay…" };
+  if (body.message) {
+    await dialog.showMessageBox({ type: "warning", title: "Compute Relay update", message: body.message });
+  }
+  app.relaunch();
+  app.quit();
+}
+
+ipcMain.handle("compute-relay:update", (event, action) => {
+  authorizeRelayDocument(event);
+  if (!updatesSupported || ["checking", "installing", "restarting"].includes(update.phase)) return update;
+  if (action === "check") {
+    update = { phase: "checking", message: "Checking for updates…" };
+    checkForDesktopUpdate().catch(updateFailed);
+  } else if (action === "install" && update.phase === "available") {
+    update = {
+      phase: "installing",
+      message: linuxUpdate
+        ? "Approve the system prompt to download and install the update. An active Worker will restart."
+        : "Downloading the update. Compute Relay will reopen after installation.",
+    };
+    installDesktopUpdate().catch(updateFailed);
+  }
+  return update;
 });
 
 function loadRelayDocument(port) {

@@ -108,8 +108,7 @@ class ComputeRelayTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         responses = [json.loads(line) for line in result.stdout.splitlines()]
         self.assertEqual(responses[0]["result"]["protocolVersion"], "2026-07-28")
-        self.assertIn("remote_project_setup", [tool["name"] for tool in responses[1]["result"]["tools"]])
-        self.assertIn("remote_worktree_create", [tool["name"] for tool in responses[1]["result"]["tools"]])
+        self.assertEqual([tool["name"] for tool in responses[1]["result"]["tools"]], ["remote_status"])
 
     def test_mcp_initializes_and_lists_tools_without_valid_pairing_config(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -129,10 +128,10 @@ class ComputeRelayTests(unittest.TestCase):
             responses = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual(responses[0]["id"], 1)
         self.assertEqual(responses[1]["id"], 2)
-        self.assertTrue(responses[1]["result"]["tools"])
+        self.assertEqual([tool["name"] for tool in responses[1]["result"]["tools"]], ["remote_status"])
         request.assert_not_called()
 
-    def test_mcp_reads_pairing_config_after_startup_for_status_call(self):
+    def test_mcp_reads_current_pairing_for_each_status_call(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
             response_written = threading.Event()
@@ -142,44 +141,54 @@ class ComputeRelayTests(unittest.TestCase):
                 "selected_role": "host", "role_running": True,
             }
 
+            replacement = {**paired, "ssh_host": "offline.example"}
+
             class PairingInput:
                 def __iter__(self):
                     yield json.dumps({
                         "jsonrpc": "2.0", "id": 1, "method": "initialize",
                         "params": {"protocolVersion": "2026-07-28"},
                     }) + "\n"
-                    path.write_text(json.dumps(paired), encoding="utf-8")
-                    yield json.dumps({
-                        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                        "params": {"name": "remote_status", "arguments": {}},
-                    }) + "\n"
-                    if not response_written.wait(2):
-                        raise AssertionError("MCP status response was not written")
+                    for request_id, config in ((2, paired), (3, replacement)):
+                        path.write_text(json.dumps(config), encoding="utf-8")
+                        response_written.clear()
+                        yield json.dumps({
+                            "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                            "params": {"name": "remote_status", "arguments": {}},
+                        }) + "\n"
+                        if not response_written.wait(2):
+                            raise AssertionError("MCP status response was not written")
                     yield json.dumps({"jsonrpc": "2.0", "method": "exit"}) + "\n"
 
             status = {
                 "platform": "Linux", "cpu_count": 2, "load": [0.1, 0.2, 0.3],
                 "memory_total_mib": 1024, "memory_available_mib": 512,
                 "swap_free_mib": 0, "disk_free_gib": 10.0, "battery": None,
+                "sampled_at": "2026-12-04T00:00:00Z",
             }
             class ResponseBuffer(io.StringIO):
                 def write(self, value):
                     written = super().write(value)
-                    if '"id": 2' in value:
+                    if json.loads(value).get("id") in (2, 3):
                         response_written.set()
                     return written
 
             output = ResponseBuffer()
             with patch.object(sys, "argv", ["compute-handoff", "--config", str(path), "mcp"]), \
                     patch("sys.stdin", PairingInput()), patch("sys.stdout", output), \
-                    patch.object(compute_handoff, "request_worker", return_value={"ok": True, "status": status}) as request, \
+                    patch.object(compute_handoff, "request_worker", side_effect=[
+                        {"ok": True, "status": status}, {"ok": False, "error": "Connection timed out"},
+                    ]) as request, \
                     redirect_stderr(io.StringIO()):
                 self.assertEqual(compute_handoff.main(), 0)
-            result = next(json.loads(line)["result"] for line in output.getvalue().splitlines()
-                          if json.loads(line).get("id") == 2)
-        self.assertFalse(result["isError"])
-        self.assertIn("Worker: worker.example", result["content"][0]["text"])
-        self.assertEqual(request.call_args.args, (paired, {"op": "status"}))
+            _, first, second = [json.loads(line)["result"] for line in output.getvalue().splitlines()]
+        self.assertFalse(first["isError"])
+        self.assertIn("Worker: worker.example", first["content"][0]["text"])
+        self.assertIn("Sampled at: 2026-12-04T00:00:00Z", first["content"][0]["text"])
+        self.assertTrue(second["isError"])
+        self.assertEqual(second["content"][0]["text"], "Connection timed out")
+        self.assertEqual([call.args for call in request.call_args_list],
+                         [(paired, {"op": "status"}), (replacement, {"op": "status"})])
 
     def test_status_cli_loads_minimal_pairing_config(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -407,7 +416,8 @@ class ComputeRelayTests(unittest.TestCase):
         source = io.StringIO("".join(json.dumps(message) + "\n" for message in messages))
         output = io.StringIO()
         config = {"remote_workdir": "~/compute-handoff-work", "limits": LIMITS}
-        with patch.object(compute_handoff, "request_worker") as request, patch("sys.stdin", source), patch("sys.stdout", output), redirect_stderr(io.StringIO()):
+        with patch.object(compute_handoff, "host_role_ready", return_value=False), \
+                patch.object(compute_handoff, "request_worker") as request, patch("sys.stdin", source), patch("sys.stdout", output), redirect_stderr(io.StringIO()):
             compute_handoff.mcp_server(config)
         responses = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual(responses[0]["result"]["protocolVersion"], "2026-07-28")

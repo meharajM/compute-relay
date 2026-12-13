@@ -90,6 +90,23 @@ class LinuxWorkerHelperTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "not root-owned trusted state"):
                 worker_helper.packaged_runtime(root, owner_uid=os.getuid())
 
+    def test_upgrade_refreshes_only_an_active_managed_worker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            unit = Path(directory) / "compute-relay-worker.service"
+            unit.write_text(worker_helper.MARKER, encoding="utf-8")
+            with patch.object(worker_helper, "UNIT", unit), \
+                 patch.object(worker_helper.subprocess, "run") as subprocess_run, \
+                 patch.object(worker_helper, "install_unit") as install_unit, \
+                 patch.object(worker_helper, "run", return_value=True) as systemctl:
+                subprocess_run.return_value.returncode = 3
+                worker_helper.refresh_active_worker("runtime", "app")
+                install_unit.assert_not_called()
+                systemctl.assert_not_called()
+                subprocess_run.return_value.returncode = 0
+                worker_helper.refresh_active_worker("runtime", "app")
+                install_unit.assert_called_once_with("runtime", "app")
+                systemctl.assert_called_once_with(["/usr/bin/systemctl", "try-restart", unit.name])
+
     def test_relay_sshd_policy_refuses_settings_after_its_managed_block(self):
         source = worker_helper.SSHD_POLICY + b"Port 2222\n"
         with self.assertRaisesRegex(RuntimeError, "not at the end"):
