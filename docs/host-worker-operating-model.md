@@ -141,3 +141,7 @@ The records below describe earlier builds and test runs. They are historical evi
 - Host MCP and SSH bridge: `compute_handoff.py`
 - Legacy Linux task worker module: `compute_relay_worker.py`; task and A2A execution are disconnected during the status-only cutover.
 - Remote operations and delegation rules: `skills/compute-handoff/SKILL.md`
+
+## Remote memory and RDMA
+
+RDMA moves data between registered buffers; it does not make Worker RAM a coherent extension of Host RAM. Distributed inference must shard model execution or fetch bounded blocks explicitly. Magnitude's GPU/RAM/SSD tiers belong to the machine running Magnitude; Relay can route a Host inference task to that Worker. Apple MLX/JACCL provides distributed execution for supported Mac clusters. These boundaries are verified against current upstream documentation; this repo's installed Worker inference and physical RDMA performance remain unverified. See [remote memory and RDMA research](research/compute-relay-remote-memory-rdma.md).
