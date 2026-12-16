@@ -1,0 +1,31 @@
+WEBVTT
+
+00:00:00.000 --> 00:00:01.835
+Your Mac has an AI teammate.
+
+00:00:02.025 --> 00:00:03.262
+It runs on Linux.
+
+00:00:03.452 --> 00:00:05.479
+Here’s an example. Two tests fail.
+
+00:00:05.669 --> 00:00:09.082
+Codex on your Mac asks, “What do these failures have in common?”
+
+00:00:09.272 --> 00:00:14.029
+Compute Relay sends the question and both log lines to your paired Linux machine.
+
+00:00:14.219 --> 00:00:16.310
+A small local model spots the pattern.
+
+00:00:16.500 --> 00:00:18.783
+Both requests are missing an access token.
+
+00:00:18.973 --> 00:00:21.021
+Back on the Mac, Codex checks the logs.
+
+00:00:21.211 --> 00:00:23.771
+Now it knows where to look. The shared test setup.
+
+00:00:23.961 --> 00:00:25.710
+Find Compute Relay on GitHub.
