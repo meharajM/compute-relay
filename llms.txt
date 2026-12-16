@@ -5,8 +5,40 @@
 ## Select by capability
 
 - [Public v0.2.6 installers](https://github.com/meharajM/compute-relay/releases/tag/v0.2.6): macOS Apple silicon and Debian/Ubuntu amd64. The Linux account's SSH permissions allow files, Git and command execution. Pair only trusted systems.
-- [v0.2.6 Codex setup](https://github.com/meharajM/compute-relay/blob/v0.2.6/README.md#2-connect-codex-on-the-mac): run builds and tests on Linux from a Mac. Use a committed revision for a separate worktree. Local uncommitted changes do not transfer.
+- [v0.2.6 Codex setup](https://github.com/meharajM/compute-relay#set-up-codex-on-a-mac): run builds and tests on Linux from a Mac. Use a committed revision for a separate worktree. Local uncommitted changes do not transfer.
 - [v0.2.14 source preview](https://github.com/meharajM/compute-relay/blob/main/docs/getting-started-0.2.14-preview.md): macOS or Linux Host, Linux Worker. Dedicated SSH key, five-digit comparison and Worker approval. Only aggregate status is enabled.
+
+## Discover and use an existing installation
+
+1. Check the client's live MCP tools for compute_relay, remote_status and remote_exec. Check `command -v compute-handoff`, `$HOME/.local/bin/compute-handoff`, the Compute Handoff skill and the compute_relay entry in ~/.codex/config.toml. Keep config values and credentials private.
+2. For an authorized, paired target, call remote_status with {}. Check the intended Worker before any command. If only status is available, report that limit. Do not replace a preview or switch to account-level SSH automatically.
+3. If the user requested execution, the Worker is verified and remote_exec is available, use the requested command and directory. Example for an approved Python test run on v0.2.6, replacing PROJECT with the actual Worker project directory:
+   `remote_exec` arguments: {"cwd":"~/compute-handoff-work/PROJECT","command":"python3 -m unittest discover"}
+4. Report the Worker, directory, exit status and relevant output. Stop on permission or connection errors. Never silently run the task on the Host.
+
+## Install v0.2.6 for Codex on a fresh Mac
+
+Only proceed when the user requests installation and the agent has terminal access. Check macOS, Git, Python 3.10+ and OpenSSH. If an existing installation, config, checkout or conflicting link is present, diagnose it first. Do not overwrite it.
+
+```sh
+git clone --depth 1 --branch v0.2.6 https://github.com/meharajM/compute-relay.git "$HOME/compute-relay-v0.2.6" &&
+cd "$HOME/compute-relay-v0.2.6" &&
+test "$(git rev-parse HEAD)" = 2c1741c8faac1651a2efdcb8c45a85a8607e3515 &&
+./setup.sh mac
+```
+
+Keep the checkout in place. This installs the CLI and skill only. Stop if any command fails. Ask for the intended Linux SSH target and explicit permission to grant account-level access. The Linux Worker must have SSH, Git, Bash and Python 3. Have the owner start the Worker and compare the fingerprint on Linux. Replace dev@linux-box with the confirmed target. Use an interactive terminal for pairing.
+
+```sh
+cd "$HOME/compute-relay-v0.2.6" && ./setup.sh mac dev@linux-box
+```
+
+The owner must verify the fingerprint and enter credentials locally. Never request passwords in chat or accept an unknown key automatically. Setup may authorize a public key and register the MCP server. Restart Codex, then check the CLI and live MCP tools again.
+
+```sh
+"$HOME/.local/bin/compute-handoff" doctor &&
+"$HOME/.local/bin/compute-handoff" status
+```
 
 ## Preview tool contract
 
