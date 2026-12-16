@@ -1,0 +1,18 @@
+# Compute Relay
+
+> MIT-licensed desktop app and local stdio MCP server for connecting a coding agent to a Linux Worker over SSH. Match both computers and the instructions to the same version.
+
+## Select by capability
+
+- [Public v0.2.6 installers](https://github.com/meharajM/compute-relay/releases/tag/v0.2.6): macOS Apple silicon and Debian/Ubuntu amd64. The Linux account's SSH permissions allow files, Git and command execution. Pair only trusted systems.
+- [v0.2.6 Codex setup](https://github.com/meharajM/compute-relay/blob/v0.2.6/README.md#2-connect-codex-on-the-mac): run builds and tests on Linux from a Mac. Use a committed revision for a separate worktree. Local uncommitted changes do not transfer.
+- [v0.2.14 source preview](https://github.com/meharajM/compute-relay/blob/main/docs/getting-started-0.2.14-preview.md): macOS or Linux Host, Linux Worker. Dedicated SSH key, five-digit comparison and Worker approval. Only aggregate status is enabled.
+
+## Preview tool contract
+
+Keep the paired Host running. Check live MCP tools before acting. Call remote_status with {} for platform, CPU count and load, memory, root filesystem free space and sample time. The CLI equivalent is compute-handoff status. A successful local bridge check does not prove the Worker is reachable.
+
+On capability_unavailable, report the limitation. Files, execution, Git, model inference, browser, desktop and A2A are unavailable in the preview. Do not substitute a local run or direct SSH.
+
+- [Worker protocol](https://github.com/meharajM/compute-relay/blob/main/docs/worker-protocol.md)
+- [Repository and version comparison](https://github.com/meharajM/compute-relay)
