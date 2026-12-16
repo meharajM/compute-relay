@@ -10,12 +10,13 @@ import threading
 import time
 import uuid
 
-from app.worker_protocol import ProtocolError, _load_credential
+from app.worker_protocol import ProtocolError, _load_credential, _text_size
 
 
 INFERENCE_OPERATIONS = ("worker.capabilities", "models.list", "task.submit", "task.get", "task.cancel")
 MAX_TEXT_BYTES = 16 * 1024
 MAX_OUTPUT_BYTES = 32 * 1024
+MAX_TASK_SECONDS = 300
 MAX_QUEUE = 8
 MAX_RECORDS = 64
 RETENTION_SECONDS = 300
@@ -46,8 +47,8 @@ class _Task:
 
 
 def _model_id(value):
-    return (isinstance(value, str) and 0 < len(value.encode("utf-8")) <= 256 and
-            value.isprintable() and value == value.strip())
+    return (isinstance(value, str) and value.isprintable() and value == value.strip() and
+            0 < len(value.encode("utf-8")) <= 256)
 
 
 def _submit_payload(payload):
@@ -55,12 +56,13 @@ def _submit_payload(payload):
         raise ProtocolError("invalid_request", "Expected a text generation task.")
     if not _model_id(payload.get("model")):
         raise ProtocolError("invalid_request", "Invalid local model ID.")
-    if not isinstance(payload.get("text"), str) or not 0 < len(payload["text"].encode("utf-8")) <= MAX_TEXT_BYTES:
+    if (not isinstance(payload.get("text"), str) or not payload["text"].strip() or
+            _text_size(payload["text"]) > MAX_TEXT_BYTES):
         raise ProtocolError("invalid_request", "Text must contain between 1 and 16384 UTF-8 bytes.")
     if type(payload.get("max_tokens")) is not int or not 1 <= payload["max_tokens"] <= 1024:
         raise ProtocolError("invalid_request", "Output budget must be between 1 and 1024 tokens.")
     timeout = payload.get("timeout", 120)
-    if type(timeout) is not int or not 1 <= timeout <= 300:
+    if type(timeout) is not int or not 1 <= timeout <= MAX_TASK_SECONDS:
         raise ProtocolError("invalid_request", "Timeout must be between 1 and 300 seconds.")
     return dict(payload, timeout=timeout)
 
@@ -82,43 +84,56 @@ class TaskService:
 
     def _grants(self, owner):
         record = self._load(owner)
-        return record.get("grants", []) if isinstance(record, dict) else []
+        grants = record.get("grants") if isinstance(record, dict) else None
+        return grants if isinstance(grants, list) else []
+
+    def _authorize(self, owner, op):
+        grants = self._grants(owner)
+        if op not in INFERENCE_OPERATIONS or "inference" not in grants or op not in grants:
+            raise ProtocolError("unauthorized", "Credential lacks this model operation.")
+        if op == "task.submit" and not all(name in grants for name in ("task.get", "task.cancel")):
+            raise ProtocolError("unauthorized", "Task controls require approval.")
+        return grants
 
     def _models(self):
         if self._backend is None:
-            return []
+            raise ProtocolError("runtime_unavailable", "The Worker model runtime is unavailable.")
         try:
             models = self._backend.models()
-        except (OSError, RuntimeError, ValueError):
-            return []
-        if not isinstance(models, list) or len(models) > 64 or not all(_model_id(m) for m in models):
-            return []
+        except (OSError, RuntimeError, ValueError) as error:
+            raise ProtocolError("runtime_unavailable", "Could not read the Worker model inventory.") from error
+        if (not isinstance(models, list) or len(models) > 64 or not all(_model_id(m) for m in models)
+                or len(set(models)) != len(models)):
+            raise ProtocolError("runtime_unavailable", "The Worker model inventory is invalid.")
         return models
 
     def handle(self, request, credential_id):
         op, payload = request["operation"], request["payload"]
-        grants = self._grants(credential_id)
-        if "inference" not in grants or op not in grants:
-            raise ProtocolError("unauthorized", "Credential lacks this model operation.")
+        self._authorize(credential_id, op)
         with self._changed:
             if self._closed:
                 raise ProtocolError("worker_stopped", "Worker task service has stopped.")
-        if op == "worker.capabilities":
+        if op in ("worker.capabilities", "models.list"):
             models = self._models()
+            grants = self._authorize(credential_id, op)
+            with self._changed:
+                if self._closed:
+                    raise ProtocolError("worker_stopped", "Worker task service has stopped.")
+            if op == "models.list":
+                return {"models": models}
             complete = all(name in grants for name in INFERENCE_OPERATIONS)
             return {"operations": list(INFERENCE_OPERATIONS) if models and complete else [], "models": models if complete else []}
-        if op == "models.list":
-            return {"models": self._models()}
         if op == "task.submit":
             validated = _submit_payload(payload)
-            if not all(name in grants for name in ("task.get", "task.cancel")):
-                raise ProtocolError("unauthorized", "Task controls require approval.")
+            deadline = time.monotonic() + validated["timeout"]
             digest = sha256(json.dumps(validated, sort_keys=True).encode()).digest()
             with self._changed:
                 existing = self._retry(credential_id, request["request_id"], digest)
                 if existing:
                     return existing.snapshot()
-            if validated["model"] not in self._models():
+            models = self._models()
+            self._authorize(credential_id, op)
+            if validated["model"] not in models:
                 raise ProtocolError("capability_unavailable", "Selected local model is unavailable.")
             with self._changed:
                 existing = self._retry(credential_id, request["request_id"], digest)
@@ -129,8 +144,7 @@ class TaskService:
                 if (len(self._pending) + int(self._active is not None) >= MAX_QUEUE + 1 or
                     len(self._tasks) >= MAX_RECORDS):
                     raise ProtocolError("queue_full", "Worker task capacity is full.")
-                task = _Task(credential_id, request["request_id"], digest, validated,
-                             time.monotonic() + validated["timeout"])
+                task = _Task(credential_id, request["request_id"], digest, validated, deadline)
                 self._tasks[task.id] = task
                 self._pending.append(task)
                 self._changed.notify()
@@ -161,8 +175,8 @@ class TaskService:
                 self._pending.remove(task)
                 self._finish(task)
 
-    def _finish(self, task):
-        code = task.stop_reason or task.error
+    def _finish(self, task, failure=None):
+        code = task.stop_reason or failure
         task.error = code
         task.state = {"cancelled": "cancelled", "timed_out": "timed_out"}.get(code, "failed" if code else "succeeded")
         task.finished = time.monotonic()
@@ -172,19 +186,20 @@ class TaskService:
         while not self._stop.wait(0.2):
             with self._changed:
                 tasks = list(self._tasks.values())
-            grants = {}
+            authorized = {}
             for task in tasks:
-                if task.finished is None and task.owner not in grants:
+                if task.finished is None and task.owner not in authorized:
                     try:
-                        grants[task.owner] = self._grants(task.owner)
+                        self._authorize(task.owner, "task.submit")
+                        authorized[task.owner] = True
                     except Exception:
-                        grants[task.owner] = []
+                        authorized[task.owner] = False
                 with self._changed:
                     now = time.monotonic()
                     if task.finished is not None:
                         if now - task.finished >= RETENTION_SECONDS:
                             self._tasks.pop(task.id, None)
-                    elif not all(g in grants[task.owner] for g in ("inference", "task.submit", "task.get", "task.cancel")):
+                    elif not authorized[task.owner]:
                         self._cancel(task, "unauthorized")
                     elif now >= task.deadline:
                         self._cancel(task, "timed_out")
@@ -210,10 +225,9 @@ class TaskService:
                     task.text += chunk
                     task.size += size
 
+            failure = None
             try:
-                grants = self._grants(task.owner)
-                if not all(g in grants for g in ("inference", "task.submit", "task.get", "task.cancel")):
-                    raise ProtocolError("unauthorized", "Model grant was revoked.")
+                self._authorize(task.owner, "task.submit")
                 with self._changed:
                     if task.stop_reason or task.cancel.is_set():
                         raise ProtocolError(task.stop_reason or "cancelled", "Generation stopped.")
@@ -223,17 +237,18 @@ class TaskService:
                         raise ProtocolError("timed_out", "Generation exceeded its time limit.")
                 final = self._backend.generate(task.payload["model"], task.payload["text"],
                                                task.payload["max_tokens"], task.cancel, emit)
+                self._authorize(task.owner, "task.submit")
                 if not isinstance(final, str) or not final.strip() or final != task.text:
                     raise ProtocolError("invalid_response", "Generation did not return a complete answer.")
             except ProtocolError as error:
-                task.error = error.code
+                failure = error.code
             except Exception:
-                task.error = "model_failed"
+                failure = "model_failed"
             finally:
                 with self._changed:
                     if time.monotonic() >= task.deadline and not task.stop_reason:
                         task.stop_reason = "timed_out"
-                    self._finish(task)
+                    self._finish(task, failure)
                     self._active = None
                     self._changed.notify_all()
 

@@ -137,12 +137,17 @@ class TaskServiceTests(unittest.TestCase):
         self.records[self.owner]["grants"].remove("task.cancel")
         self.assertEqual(self.service.handle(request, self.owner)["operations"], [])
         with patch.object(self.model, "models", side_effect=ConnectionError()):
-            self.assertEqual(self.service.handle(request, self.other)["models"], [])
+            with self.assertRaises(ProtocolError) as failure:
+                self.service.handle(request, self.other)
+            self.assertEqual(failure.exception.code, "runtime_unavailable")
 
     @unittest.skipUnless(hasattr(socket, "SO_PEERCRED"), "Linux peer credentials required")
     def test_private_socket_reloads_credential_before_answer(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(task_socket, "SOCKET", Path(tmp) / "tasks.sock"), \
                 patch("app.sandbox_runtime.CgroupRoot.for_current_service"):
+            stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            stale.bind(str(task_socket.SOCKET))
+            stale.close()
             server = task_socket.TaskSocketServer(self.service)
             server.start()
             try:

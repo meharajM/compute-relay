@@ -10,6 +10,11 @@ class WorkerServiceStatusOnlyTests(unittest.TestCase):
     def test_worker_service_does_not_start_an_a2a_listener_or_queue(self):
         events = []
 
+        class TaskServer:
+            def __init__(self, _service): pass
+            def start(self): events.append("task-start")
+            def close(self): events.append("task-stop")
+
         class StoppedEvent:
             @staticmethod
             def wait(_timeout):
@@ -30,6 +35,8 @@ class WorkerServiceStatusOnlyTests(unittest.TestCase):
                           side_effect=lambda: events.append("ready") or (True, "")) as notify, \
              patch.object(relay_app.BEACON, "start", side_effect=lambda: events.append("beacon-start")) as beacon_start, \
              patch.object(relay_app.BEACON, "stop", side_effect=lambda: events.append("beacon-stop")) as beacon_stop, \
+             patch("app.task_service.TaskService"), \
+             patch("app.task_socket.TaskSocketServer", TaskServer), \
              patch.object(relay_app, "a2a_queue_loop") as a2a_queue, \
              patch.object(relay_app.threading, "Event", return_value=StoppedEvent()), \
              patch("signal.signal", side_effect=lambda *_: events.append("signals")), \
@@ -40,8 +47,8 @@ class WorkerServiceStatusOnlyTests(unittest.TestCase):
         beacon_stop.assert_called_once_with()
         self.assertEqual(notify.call_count, 1)
         self.assertEqual(events, [
-            "sandbox", "ssh", "active", "signals", "signals", "beacon-start", "ready", "wait",
-            "beacon-stop", "inactive",
+            "sandbox", "ssh", "active", "signals", "signals", "task-start", "beacon-start", "ready", "wait",
+            "beacon-stop", "task-stop", "inactive",
         ])
         http_server.assert_not_called()
         a2a_queue.assert_not_called()
@@ -49,6 +56,11 @@ class WorkerServiceStatusOnlyTests(unittest.TestCase):
     def test_worker_service_fails_closed_when_systemd_readiness_notification_fails(self):
         events = []
         event = Mock()
+
+        class TaskServer:
+            def __init__(self, _service): pass
+            def start(self): events.append("task-start")
+            def close(self): events.append("task-stop")
 
         def service_state(active):
             events.append("active" if active else "inactive")
@@ -64,13 +76,15 @@ class WorkerServiceStatusOnlyTests(unittest.TestCase):
                           side_effect=lambda: events.append("ready") or (False, "notify unavailable")), \
              patch.object(relay_app.BEACON, "start", side_effect=lambda: events.append("beacon-start")), \
              patch.object(relay_app.BEACON, "stop", side_effect=lambda: events.append("beacon-stop")), \
+             patch("app.task_service.TaskService"), \
+             patch("app.task_socket.TaskSocketServer", TaskServer), \
              patch.object(relay_app.threading, "Event", return_value=event), \
              patch("signal.signal"), \
              patch("builtins.print"):
             self.assertEqual(relay_app.worker_service_main(), 1)
 
         event.wait.assert_not_called()
-        self.assertEqual(events, ["sandbox", "ssh", "active", "beacon-start", "ready", "beacon-stop", "inactive"])
+        self.assertEqual(events, ["sandbox", "ssh", "active", "task-start", "beacon-start", "ready", "beacon-stop", "task-stop", "inactive"])
 
     def test_worker_service_never_notifies_ready_before_ssh_preflight(self):
         with patch.object(relay_app.platform, "system", return_value="Linux"), \
@@ -105,6 +119,11 @@ class WorkerServiceStatusOnlyTests(unittest.TestCase):
         events = []
         event = Mock()
 
+        class TaskServer:
+            def __init__(self, _service): pass
+            def start(self): events.append("task-start")
+            def close(self): events.append("task-stop")
+
         def service_state(active):
             events.append("active" if active else "inactive")
             return True, ""
@@ -120,12 +139,14 @@ class WorkerServiceStatusOnlyTests(unittest.TestCase):
              patch.object(relay_app.lifecycle, "notify_systemd_ready") as notify, \
              patch.object(relay_app.BEACON, "start", side_effect=start_beacon), \
              patch.object(relay_app.BEACON, "stop", side_effect=lambda: events.append("beacon-stop")), \
+             patch("app.task_service.TaskService"), \
+             patch("app.task_socket.TaskSocketServer", TaskServer), \
              patch.object(relay_app.threading, "Event", return_value=event), \
              patch("signal.signal"), \
              patch("builtins.print"):
             self.assertEqual(relay_app.worker_service_main(), 1)
 
-        self.assertEqual(events, ["active", "socket-setup", "beacon-stop", "inactive"])
+        self.assertEqual(events, ["active", "task-start", "socket-setup", "beacon-stop", "task-stop", "inactive"])
         event.wait.assert_not_called()
         notify.assert_not_called()
 

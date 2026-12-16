@@ -1,6 +1,6 @@
 # Compute Relay Worker protocol v1
 
-**Status:** Installed and live-verified status-only Host transport on the physical Linux Worker, package `0.2.10` (SHA-256 `b67f5ad0c84f46ada5c74125f0a2811374c92092256dc530529a1a56d46db811`). The Host prepares a Relay-only ed25519 key, pins the Worker host fingerprint, requests Worker-local approval, then verifies the fixed `compute-relay@host` forced-command transport before saving active pairing. Pairing currently supports Linux Workers only; Mac and Termux Worker roles are unavailable. Host requests use bounded protocol-v1 JSONL and allow only `worker.status`; task, model, browser, desktop, Git, process, GPU, and A2A routes remain unavailable. A temporary Mac Host key received correlated status over LAN and lost access after Worker-side revocation. The test key was removed after verification.
+**Verified installed baseline:** the physical Linux Worker package `0.2.10` passed status-only Host transport checks (SHA-256 `b67f5ad0c84f46ada5c74125f0a2811374c92092256dc530529a1a56d46db811`). **Current source preview:** this checkout additionally implements credential-scoped text generation through a Worker-local Magnitude service, Host MCP/CLI operations, and desktop model/task controls. Source tests pass; the updated package, live model, and two-machine handoff have not been verified. The preview is Linux Worker only and does not enable project, shell, file, Git, browser, desktop, process, GPU, or A2A tasks. Installed v0.2.10 and later status-only packages remain status-only.
 
 This protocol replaces Host-supplied Python over SSH with a fixed Worker dispatcher. MCP, CLI, desktop HTTP, A2A, browser, file, command, and Git adapters must converge on this contract; none may retain an owner-shell or direct-file fallback.
 
@@ -31,7 +31,7 @@ This protocol replaces Host-supplied Python over SSH with a fixed Worker dispatc
 | Concurrency | At most one active task and eight queued tasks per Worker; control/status and cancellation requests remain serviceable while a task runs |
 | Time | Control calls: 15 seconds; task wall time: at most 7,200 seconds |
 
-The parser enforces bounds before dispatch. Invalid frames create no task and start no process. Text read/write limits remain 1 MiB and 2 MiB respectively. Larger source repositories and result bundles use the bounded artifact stream rather than inline JSON. The Host client only sends `worker.status`; non-status requests return local `capability_unavailable` without starting SSH. The source dispatcher returns a successful aggregate status containing platform, CPU count/load, memory totals/available memory, swap free, root filesystem free space, and sample time. It omits battery, process command lines, owner paths, and task results. Approved credentials can read this aggregate status while the Worker task service is stopped; `worker.status` does not report task-service readiness. Host pairing/argv/framing tests do not establish a live installed Linux forced-command path.
+The parser enforces bounds before dispatch. Invalid frames create no task and start no process. Text read/write limits remain 1 MiB and 2 MiB respectively. Larger source repositories and result bundles use the bounded artifact stream rather than inline JSON. The installed status-only baseline sends `worker.status`; in this source preview, approved Host operations add model inventory and bounded text `task.submit`, `task.get`, and `task.cancel` through the same pinned identity. The source request path checks the exact selected model against a fresh inventory. The source Worker task service rechecks grants and keeps text output in a private task store. Neither behavior has been verified with an updated installed package. Aggregate status still includes only platform, CPU count/load, memory totals/available memory, swap free, root filesystem free space, and sample time; it omits battery, process command lines, owner paths, and task results. Approved status credentials can read status while the Worker task service is stopped; `worker.status` does not report task-service readiness.
 
 ## Envelope
 
@@ -80,7 +80,7 @@ There is no `remote_exec`, arbitrary file-path, shell, Python-source, Git-comman
 
 **Target behavior:** the app's loopback HTTP API and A2A queue become adapters to the same Worker dispatcher and task store; they must not invoke a second worker interpreter. Browser/desktop and public-network requests use scoped capability brokers. Until each backing package is verified, the dispatcher returns `capability_unavailable` and creates no fallback task.
 
-**Current behavior:** only status transport is enabled. `/api/local-agent`, task/process/GPU/model routes, A2A HTTP, browser MCP, MCP non-status tools, and branch fetch fail closed with capability-unavailable responses or errors. The packaged Worker service starts no A2A listener or task queue. Task execution is intentionally unavailable until the scoped Worker brokers are integrated.
+**Installed behavior:** the released/previously installed Worker remains status-only. **Current source preview:** `remote_models`, `remote_model_submit`, `remote_task_status`, and `remote_task_cancel` are available when the Host runs, the Worker has the inference grant, the task service is ready, and a local model is listed. The desktop `/api/local-agent` endpoint accepts only those text operations and binds each request to the selected Worker fingerprint. The Worker service starts the private inference task socket; it does not start an A2A listener. Project task execution, process/GPU inspection, browser MCP, branch fetch, files, shell, and Git remain unavailable. Do not describe the source path as a released or live-verified capability.
 
 ## Capability gates
 
@@ -88,11 +88,11 @@ There is no `remote_exec`, arbitrary file-path, shell, Python-source, Git-comman
 |---|---|---|
 | Committed project import, task-relative files, branch/artifact export | B and C | Deny |
 | Sandboxed process/recipe execution and resource bounds | B | Deny |
-| Local model inference and selected CPU/GPU devices | D | Deny |
+| Local model inference and selected CPU/GPU devices | Source text-only path implemented; installed acceptance pending | Deny unless explicit Host grant and local model are present |
 | Public web research and dependency access | E | Deny |
 | Isolated browser and desktop session | F | Deny |
 
-The Host may request a capability but cannot grant it. The Worker validates the paired Host's stored grants and per-task policy before dispatch. The source helper currently grants `worker.status` only; the dispatcher rejects unknown/revoked IDs and any operation absent from the credential record with `unauthorized`. The source status backend returns only the bounded aggregate fields listed above. The Host route uses the approved Relay credential through the fixed transport. Missing policy, identity, namespace, or runtime blocks readiness.
+The Host may request a capability but cannot grant it. The Worker validates the paired Host's stored grants and per-task policy before dispatch. Existing credentials default to `worker.status`; the current source Worker UI lets its owner explicitly grant or revoke inference and its required task operations. The dispatcher rejects unknown/revoked IDs and any operation absent from the credential record with `unauthorized`. The status backend returns only the bounded aggregate fields listed above. The Host route uses the approved Relay credential through the fixed transport. Missing policy, identity, namespace, or runtime blocks readiness.
 
 ## Acceptance checks
 

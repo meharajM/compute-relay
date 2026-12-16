@@ -62,6 +62,7 @@ const API_ROUTES = new Map([
   ["GET /api/worker-credentials", true], ["GET /api/pair/requests", true], ["GET /api/pair/review-code", true],
   ["GET /api/host-identity", true],
   ["GET /api/processes", true], ["GET /api/tasks", true], ["GET /api/gpu", true], ["GET /api/local-models", true],
+  ["GET /api/worker-models", true],
   ["POST /api/mode", true], ["POST /api/role/start", true], ["POST /api/role/stop", true],
   ["POST /api/connect", true], ["POST /api/pair/prepare", true], ["POST /api/pair/request", true], ["POST /api/pair/share-start", true],
   ["POST /api/pair/fetch-host-key", true], ["POST /api/pair/inspect-host-key", true],
@@ -69,7 +70,7 @@ const API_ROUTES = new Map([
   ["POST /api/doctor", true], ["POST /api/integrate", true],
   ["POST /api/worker-credentials/enroll", true], ["POST /api/worker-credentials/revoke", true],
   ["POST /api/worker-credentials/inference", true],
-  ["POST /api/local-agent", true],
+  ["POST /api/local-agent", true], ["POST /api/worker-runtime/open", true],
 ]);
 
 function authorizeRelayDocument(event) {

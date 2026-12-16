@@ -12,11 +12,23 @@ import sys
 import tempfile
 import unittest
 import uuid
+from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 from app import worker_credentials as credentials
 from app import worker_protocol
+
+
+@contextmanager
+def protocol_request_stream(frame):
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, frame)
+    finally:
+        os.close(write_fd)
+    with os.fdopen(read_fd, "rb") as stream:
+        yield stream
 
 WORKER_HELPER_PATH = (
     pathlib.Path(__file__).resolve().parents[1] / "packaging" / "linux" / "worker_helper.py"
@@ -532,8 +544,9 @@ class WorkerCredentialTests(unittest.TestCase):
             "operation": "worker.status", "payload": {},
         }).encode() + b"\n"
         output = io.BytesIO()
-        worker_protocol.main(io.BytesIO(status), output, io.StringIO(), credential_id=credential_id,
-                             credential_loader=self.store.load_credential)
+        with protocol_request_stream(status) as source:
+            worker_protocol.main(source, output, io.StringIO(), credential_id=credential_id,
+                                 credential_loader=self.store.load_credential)
         status_response = json.loads(output.getvalue())
         self.assertTrue(status_response["ok"])
         self.assertIn("status", status_response["result"])
@@ -542,15 +555,17 @@ class WorkerCredentialTests(unittest.TestCase):
             "operation": "models.list", "payload": {},
         }).encode() + b"\n"
         output = io.BytesIO()
-        worker_protocol.main(io.BytesIO(models), output, io.StringIO(), credential_id=credential_id,
-                             credential_loader=self.store.load_credential)
+        with protocol_request_stream(models) as source:
+            worker_protocol.main(source, output, io.StringIO(), credential_id=credential_id,
+                                 credential_loader=self.store.load_credential)
         self.assertEqual(json.loads(output.getvalue())["error"]["code"], "unauthorized")
         self.store.revoke_credential(
             credential_id, runtime="/runtime/python3", dispatcher="/app/worker_protocol.py",
         )
         output = io.BytesIO()
-        worker_protocol.main(io.BytesIO(status), output, io.StringIO(), credential_id=credential_id,
-                             credential_loader=self.store.load_credential)
+        with protocol_request_stream(status) as source:
+            worker_protocol.main(source, output, io.StringIO(), credential_id=credential_id,
+                                 credential_loader=self.store.load_credential)
         self.assertEqual(json.loads(output.getvalue())["error"]["code"], "unauthorized")
 
 

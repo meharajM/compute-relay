@@ -1,5 +1,20 @@
 # Compute Relay no-terminal setup
 
+## Mac lead agent → Linux local model handoff — 2026-12-17
+
+- Implemented the source path across the paired Host and Linux Worker: Worker-local Magnitude inventory/streaming, credential-bound submit/status/cancel, Host MCP/CLI tools, and a fingerprint-bound desktop form. The lead sends only user-approved text; it remains responsible for reviewing model output. No project, shell, file, Git, browser, or desktop capability was added.
+- Added focused Host schema/discovery/preflight coverage and desktop Worker binding coverage. The full source suite passes: 350 tests, 27 platform skips; Python compilation, Electron JavaScript syntax, and `git diff --check` pass. Worker protocol tests use real file descriptors to exercise the preserved bounded request-read deadline; a zero-timeout regression test confirms typed timeout behavior.
+- The paired Worker still times out on SSH (`192.168.29.126:22`). Therefore installed packaging, real Magnitude inventory/generation, cancellation on hardware, latency measurements, and two-machine acceptance remain unverified. No matching installer or public inference release exists. The replacement video is not published as a live demo until these gates pass.
+- The old misleading Instagram Reel (`https://www.instagram.com/reel/DhBM5ueCCl1/`) cannot be deleted through the connected Upload-Post API; the authenticated native browser is disabled by Work Settings. Its project-site media was removed. Native Instagram deletion remains pending.
+- See the multi-agent implementation handoff and acceptance gates in [the compact-model plan](plans/compact-model-handoff.md) and [the release plan](plans/release-and-local-inference.md).
+- The new V4 explainer, cover and English captions are copied into the local site source and linked from README/site metadata, with the page describing it as an illustrated source-preview overview. Those site/repository edits are not deployed yet because the public branch does not contain the implementation plan or source changes.
+
+## Worker-side Magnitude integration — 2026-12-13
+
+- Added a standard-library Magnitude adapter that calls only `127.0.0.1:10100/inference/v1`, sanitizes `/models`, streams OpenAI-compatible chat output, and bounds response bytes. Worker Linux service now starts the existing credential-checked private task socket with this adapter and closes it during shutdown. Socket startup safely removes an owned stale socket, but refuses unexpected paths and a live listener.
+- Verification: focused adapter, Worker lifecycle, and task-service tests passed (16 tests, 1 platform skip); full source suite passed (340 tests, 27 skips); `git diff --check` passed. These are source tests only. No Magnitude server was running and no physical model generation was measured.
+- Remaining for a usable Host flow: installed Linux Worker acceptance, real local model discovery/generation and cancellation; Host MCP model discovery/submission/progress/cancel; owner-facing Magnitude setup/readiness/grant UX; package verification; B1/C1 hardware and latency measurements; non-Linux Worker service/security support; C2 two-machine acceptance and pilot. See [release plan](plans/release-and-local-inference.md).
+
 **Goal** — Deliver a macOS and Linux desktop app for individual developers to choose Host or Worker on either machine, set up packages and SSH through graphical authorization, pair over LAN/existing VPN, and start or stop work without terminal commands.
 
 **Current staged availability** — macOS and Linux Hosts with Linux Workers only. Mac and Android Termux Worker roles are unavailable until their credential and sandbox brokers exist. The broader product goal of both roles on both desktop OSes remains future work. System OpenSSH, existing keys/settings preserved, LAN/existing VPN, guided setup, and accessible desktop UI remain project goals.
@@ -10,7 +25,7 @@ The latest public installer was v0.2.6 while public main documented the status-o
 
 **Release A implementation underway.** The README now points to the public v0.2.6 release and its matching tagged instructions. A separate v0.2.14 preview guide describes the five-digit source pairing and recorded Gatekeeper limitation. A manual native packaging workflow checks macOS arm64 and Linux amd64 artifacts, package metadata, runtime startup, and hashes without publishing. The Host MCP list now advertises only `remote_status`; cached legacy calls remain unavailable, and integration setup says local MCP bridge verification. Focused verification passed: 59 Host/app tests (3 platform skips), 5 packaging/updater tests, and workflow YAML/link checks. The installed v0.2.14 Mac candidate still fails Gatekeeper. No signed/notarized candidate, Linux installation/upgrade, or physical Worker acceptance has passed.
 
-**Inference work begun.** Added a fixed, non-sensitive build-error fixture for consistent direct-versus-Relay measurements. The legacy research route now returns failure for cancellation, model errors, empty final answers and exhausted steps, with focused regression tests. A text-only Worker task service and private socket dispatcher are in review. A separate Worker-local inference-grant path is in progress. Existing approved credentials remain status-only. The review Mac runs arm64 macOS with Magnitude stopped; the physical Worker did not respond to the prior SSH status check, so model/backend eligibility and throughput remain unmeasured.
+**Inference work underway.** Added a fixed, non-sensitive build-error fixture for consistent direct-versus-Relay measurements. The legacy research route now returns failure for cancellation, model errors, empty final answers and exhausted steps, with focused regression tests. The text-only Worker task service/private socket and per-Host inference grants are implemented; the Linux Worker service now starts the task boundary with a loopback-only Magnitude adapter. Existing status-only credentials remain unchanged. Focused checks and the full source suite pass (340 tests, 27 skips). No Magnitude server was running and the physical Worker was unreachable at the last check, so actual model discovery, generation, hardware eligibility and throughput remain unverified. Host MCP submission and non-Linux Worker support are not implemented.
 
 ## Desktop updater — 2026-12-09
 
@@ -190,3 +205,15 @@ The latest public installer was v0.2.6 while public main documented the status-o
 - macOS build is signed with an Apple Development identity but not notarized; Gatekeeper may still warn on another machine.
 - If macOS Remote Login is off, Relay opens System Settings for the user to enable it. Pairing still depends on the Worker’s existing SSH account authentication; unrelated SSH policy and keys remain unchanged.
 - Generated `graphify-out/` was preserved outside the repo at `/private/tmp/compute-relay-graphify-out-backup-20261203` so the Mac workspace could safely switch to `main`; it is not part of project source.
+
+## Repository discovery — 2026-12-16
+
+The v0.2.6 tag declares 14 MCP tools. The inspected main revision (77c27f6) declares only `remote_status`. Check both inventories when updating release and preview examples, and verify runtime availability separately. The [discovery notes](docs/repository-discovery.md) record the GitHub traffic baseline and publishing steps. Local desktop and 375px renders, structured data parsing, README links and GitHub destinations passed. Published README and site sources on main at `5e6d181` and the static site on gh-pages at `47543f0`. GitHub enabled Pages automatically on the branch push. Confirmed the Pages source, successful deployment, HTTP 200 and byte-for-byte matches for the homepage and llms.txt. Verified About, homepage and 13 topics. Future site changes require updating gh-pages as well as main. Public indexing and traffic impact remain unverified.
+
+## Agent-assisted setup — 2026-12-16
+
+Published main `179fb12` and Pages `85860a6`. The tagged guide's unpinned clone now selects the status-only preview. Pin v0.2.6 and verify its commit for account-level SSH setup. With an isolated macOS HOME, targetless setup installed the CLI and skill but no MCP entry. The release bridge returned 14 tools via tools/list. Supplying the target runs the pairing and MCP registration path, which was not exercised against a real Worker. Verified the published README, homepage and llms.txt against local copies.
+
+## Compute Relay short — 2026-12-16
+
+Published the narrated vertical demo to YouTube (p929arEFUkw), main (1124808), and Pages (41d4d34). YouTube Studio confirmed publication. The live Pages HTML and MP4 matched the published files. HyperFrames checks passed with warnings, but its renderer reported insufficient temporary disk space. Chrome and FFmpeg streamed the final 720 × 1280 video directly to MP4. The video is 27 seconds with AAC narration. Source, captions and publishing metadata are in docs/video/compute-relay-short. Search performance remains unmeasured.

@@ -15,6 +15,7 @@ import tempfile
 import unittest
 import uuid
 import struct
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -30,6 +31,18 @@ def request_frame(**overrides) -> bytes:
     }
     request.update(overrides)
     return json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
+
+
+@contextmanager
+def request_stream(frame: bytes):
+    read_fd, write_fd = os.pipe()
+    try:
+        if frame:
+            os.write(write_fd, frame)
+    finally:
+        os.close(write_fd)
+    with os.fdopen(read_fd, "rb") as stream:
+        yield stream
 
 
 class WorkerProtocolTests(unittest.TestCase):
@@ -51,9 +64,10 @@ class WorkerProtocolTests(unittest.TestCase):
     def test_main_writes_exactly_one_response_line_for_valid_request(self):
         stdout, stderr = io.BytesIO(), io.StringIO()
         credential_id = str(uuid.uuid4())
-        result = protocol.main(io.BytesIO(request_frame()), stdout, stderr,
-                               credential_id=credential_id,
-                               credential_loader=lambda value: {"grants": ["worker.status"]})
+        with request_stream(request_frame()) as source:
+            result = protocol.main(source, stdout, stderr,
+                                   credential_id=credential_id,
+                                   credential_loader=lambda value: {"grants": ["worker.status"]})
         self.assertEqual(result, 0)
         lines = stdout.getvalue().splitlines()
         self.assertEqual(len(lines), 1)
@@ -155,8 +169,8 @@ class WorkerProtocolTests(unittest.TestCase):
         credential_id = str(uuid.uuid4())
         for loader in (lambda _: None, lambda _: {"grants": ["worker.status"]}):
             stdout, stderr = io.BytesIO(), io.StringIO()
-            protocol.main(io.BytesIO(request_frame(operation="models.list")), stdout, stderr,
-                          credential_id=credential_id, credential_loader=loader)
+            with request_stream(request_frame(operation="models.list")) as source:
+                protocol.main(source, stdout, stderr, credential_id=credential_id, credential_loader=loader)
             response = json.loads(stdout.getvalue())
             self.assertEqual(response["error"]["code"], "unauthorized")
             self.assertEqual(stderr.getvalue(), "")
@@ -243,10 +257,11 @@ class WorkerProtocolTests(unittest.TestCase):
                         self.assertNotIn("app", sys.modules)
                         self.assertNotIn("worker_credentials", sys.modules)
                         stdout, stderr = io.BytesIO(), io.StringIO()
-                        protocol.main(io.BytesIO(request_frame()), stdout, stderr,
-                                      credential_id=credential_id,
-                                      credential_loader=lambda value: protocol._load_credential(
-                                          value, owner_uid=os.getuid()))
+                        with request_stream(request_frame()) as source:
+                            protocol.main(source, stdout, stderr,
+                                          credential_id=credential_id,
+                                          credential_loader=lambda value: protocol._load_credential(
+                                              value, owner_uid=os.getuid()))
                         response = json.loads(stdout.getvalue())
                         self.assertTrue(response["ok"])
                         self.assertIn("status", response["result"])
@@ -260,12 +275,22 @@ class WorkerProtocolTests(unittest.TestCase):
 
     def test_malformed_request_returns_one_bounded_error_and_generic_stderr(self):
         stdout, stderr = io.BytesIO(), io.StringIO()
-        protocol.main(io.BytesIO(b"not-json\n"), stdout, stderr)
+        with request_stream(b"not-json\n") as source:
+            protocol.main(source, stdout, stderr)
         response = json.loads(stdout.getvalue())
         self.assertFalse(response["ok"])
         self.assertEqual(response["error"]["code"], "invalid_request")
         self.assertLessEqual(len(stdout.getvalue()), protocol.MAX_RESPONSE_BYTES)
         self.assertEqual(stdout.getvalue().count(b"\n"), 1)
+        self.assertEqual(stderr.getvalue(), "worker protocol request rejected\n")
+
+    def test_request_read_deadline_returns_typed_timeout(self):
+        read_fd, write_fd = os.pipe()
+        os.close(write_fd)
+        with os.fdopen(read_fd, "rb") as source, patch.object(protocol, "REQUEST_READ_TIMEOUT_SECONDS", 0):
+            stdout, stderr = io.BytesIO(), io.StringIO()
+            protocol.main(source, stdout, stderr)
+        self.assertEqual(json.loads(stdout.getvalue())["error"]["code"], "request_timeout")
         self.assertEqual(stderr.getvalue(), "worker protocol request rejected\n")
 
 

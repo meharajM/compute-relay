@@ -94,6 +94,75 @@ class DesktopBackendSecurityTests(unittest.TestCase):
         self.assertIn("role_running", state)
         self.assertEqual(state["app_version"], "0.2.0")
 
+    def test_worker_model_check_uses_local_runtime_only_in_worker_mode(self):
+        with patch.object(relay_app, "STATE", {"mode": "worker", "running": False}), \
+             patch.object(relay_app.platform, "system", return_value="Linux"), \
+             patch("app.magnitude_backend.MagnitudeBackend.models", return_value=["small-model"]):
+            status, _, body = self.request("/api/worker-models", {"X-Compute-Relay-Token": self.token})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"ok": True, "models": ["small-model"]})
+
+    def test_worker_model_check_reports_missing_local_runtime(self):
+        with patch.object(relay_app, "STATE", {"mode": "worker", "running": False}), \
+             patch.object(relay_app.platform, "system", return_value="Linux"), \
+             patch("app.magnitude_backend.MagnitudeBackend.models", side_effect=RuntimeError("not running")):
+            status, _, body = self.request("/api/worker-models", {"X-Compute-Relay-Token": self.token})
+        self.assertEqual(status, 503)
+        self.assertIn("Open Magnitude", json.loads(body)["error"])
+
+    def test_host_model_check_requires_running_verified_host_and_returns_model_ids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = {"managed_pairing": True, "selected_role": "host", "role_running": True,
+                      "worker_host_fingerprint": "SHA256:worker"}
+            path = pathlib.Path(directory) / "config.json"
+            path.write_text(json.dumps(config), encoding="utf-8")
+            with patch.object(relay_app, "CONFIG_PATH", path), \
+                 patch.object(relay_app, "STATE", {"mode": "host", "running": True}), \
+                 patch.object(relay_app, "_role_is_running", return_value=True), \
+                 patch("compute_handoff.request_worker", return_value={
+                     "ok": True, "models": ["small-model"], "operations": ["models.list"]}) as request_worker:
+                status, _, body = self.request("/api/local-models", {"X-Compute-Relay-Token": self.token})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["models"], ["small-model"])
+        self.assertEqual(json.loads(body)["worker_fingerprint"], "SHA256:worker")
+        request_worker.assert_called_once_with(config, {"op": "worker.capabilities"})
+
+    def test_host_model_check_does_not_connect_when_host_is_stopped(self):
+        with patch.object(relay_app, "STATE", {"mode": "host", "running": False}), \
+             patch.object(relay_app, "_role_is_running", return_value=False), \
+             patch("compute_handoff.request_worker") as request_worker:
+            status, _, body = self.request("/api/local-models", {"X-Compute-Relay-Token": self.token})
+        self.assertEqual(status, 409)
+        self.assertEqual(json.loads(body)["code"], "host_stopped")
+        request_worker.assert_not_called()
+
+    def test_host_model_task_requires_selected_paired_worker_fingerprint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = {"managed_pairing": True, "selected_role": "host", "role_running": True,
+                      "worker_host_fingerprint": "SHA256:worker"}
+            path = pathlib.Path(directory) / "config.json"
+            path.write_text(json.dumps(config), encoding="utf-8")
+            headers = {"X-Compute-Relay-Token": self.token}
+            with patch.object(relay_app, "CONFIG_PATH", path), \
+                 patch.object(relay_app, "STATE", {"mode": "host", "running": True}), \
+                 patch.object(relay_app, "_role_is_running", return_value=True), \
+                 patch("compute_handoff.request_worker", return_value={"ok": True, "id": "a" * 32}) as request_worker:
+                status, body = self.post("/api/local-agent", {
+                    "op": "task.get", "task_id": "a" * 32, "after": 0,
+                    "worker_fingerprint": "SHA256:other",
+                }, headers)
+                self.assertEqual(status, 409)
+                self.assertEqual(body["code"], "worker_changed")
+                request_worker.assert_not_called()
+
+                status, body = self.post("/api/local-agent", {
+                    "op": "task.get", "task_id": "a" * 32, "after": 0,
+                    "worker_fingerprint": "SHA256:worker",
+                }, headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["id"], "a" * 32)
+        request_worker.assert_called_once_with(config, {"op": "task.get", "task_id": "a" * 32, "after": 0})
+
     def test_update_check_does_not_install_and_only_accepts_cached_release(self):
         headers = {"X-Compute-Relay-Token": self.token}
         release = {"version": "0.2.13"}

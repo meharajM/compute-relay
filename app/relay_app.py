@@ -28,6 +28,7 @@ import webbrowser
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+import compute_handoff
 from app.discovery import (
     HostScanner, PairingAnnouncement, WorkerBeacon, get_local_ip, get_ssh_fingerprint,
     list_pairing_requests, worker_ssh_port,
@@ -238,9 +239,9 @@ HTML = """<!doctype html>
     <h2 id="setupTitle">First connection</h2>
     <p class="muted" id="setupIntro">Choose a role for this computer, then start the other computer as a Worker.</p>
     <ol class="setup-steps" id="setupSteps">
-      <li>Start Worker on the computer that will run your project.</li>
+      <li>Start Worker on your Linux computer.</li>
       <li>Select Pair Worker on the Host.</li>
-      <li>Pair a Relay-only identity and verify the status-only connection. Task capabilities are unavailable.</li>
+      <li>Verify the pairing. The Worker owner can then allow local inference.</li>
     </ol>
   </section>
 
@@ -270,22 +271,32 @@ HTML = """<!doctype html>
       </div>
       </div>
     </div>
-    <div class="grid">
-      <div class="card">
-        <h2>Host &amp; Worker Status</h2>
-        <pre id="hostStatus">Loading...</pre>
-      <p class="setup-note">This is a status-only transport cutover. Task capabilities remain unavailable until their scoped Worker brokers are integrated.</p>
-      </div>
-      <div class="card">
-        <h2>Worker Tasks &amp; Processes</h2>
-        <p class="muted" id="taskOut">Unavailable. Only worker.status is approved; scoped task brokers are not ready.</p>
-        <div id="procOut" class="process-list muted"></div>
-      </div>
-    </div>
     <div class="card">
-      <h2>Worker GPUs</h2>
-      <div id="gpuOut" class="muted">Unavailable. Only worker.status is approved.</div>
+      <h2>Worker status</h2>
+      <pre id="hostStatus">Loading...</pre>
     </div>
+    <section class="card" aria-labelledby="handoffTitle">
+      <h2 id="handoffTitle">Ask a model on Linux</h2>
+      <p class="muted">On the Worker, select Allow local inference for this Host. Then check which models your agent can use.</p>
+      <div class="pair-actions">
+        <button id="checkModels" type="button" onclick="loadModels()" disabled>Check models</button>
+        <span id="modelStatus" class="muted" role="status">Start Host and pair a Linux Worker.</span>
+      </div>
+      <div id="modelForm" hidden>
+        <label for="agentModel">Worker model</label>
+        <select id="agentModel"></select>
+        <label for="agentPrompt">Text to send</label>
+        <textarea id="agentPrompt" rows="4" aria-describedby="promptHint" placeholder="What do these two errors have in common?"></textarea>
+        <p id="promptHint" class="muted">Send up to 16 KiB of text. Remove secrets first. The Worker receives only this text and generation settings.</p>
+        <div class="pair-actions">
+          <button class="primary" type="button" id="agentSend" onclick="submitModelTask()">Send to Worker</button>
+          <button type="button" id="agentCancel" onclick="readModelTask(true)" hidden>Cancel task</button>
+          <button type="button" id="agentResume" onclick="readModelTask(false)" hidden>Check again</button>
+        </div>
+        <p class="muted" id="taskOut" role="status"></p>
+        <pre id="agentOut" tabindex="0" aria-label="Worker response" hidden></pre>
+      </div>
+    </section>
     <div class="card">
       <h2>AI Agent Integrations</h2>
       <div class="muted" style="margin-bottom:10px;">Apply Compute Relay settings to an AI platform. Existing platform settings are preserved.</div>
@@ -298,11 +309,6 @@ HTML = """<!doctype html>
       </div>
       <pre id="integrateStatus" role="status" aria-live="polite" style="margin-top:10px;">Choose an AI platform to apply Compute Relay settings.</pre>
     </div>
-    <div class="card">
-      <h2>Worker Local Model Agent</h2>
-      <p class="muted">Unavailable. Only worker.status is approved. Coding, model, browser, desktop, and Git capabilities remain disabled until scoped Worker brokers are integrated.</p>
-      <pre id="agentOut" style="margin-top:10px;">Worker task execution is unavailable.</pre>
-    </div>
   </div>
 
   <div id="workerView" style="display:none;">
@@ -313,13 +319,22 @@ HTML = """<!doctype html>
       <pre id="workerInfo">Loading...</pre>
       <p class="setup-note">Linux Worker setup uses the graphical authorization dialog for required packages and service setup. Mac and Termux Worker modes are unavailable during this cutover.</p>
     </div>
+    <section class="card" aria-labelledby="runtimeTitle">
+      <h2 id="runtimeTitle">Local models</h2>
+      <p class="muted">Choose the model on this Linux computer. Magnitude keeps inference local to the Worker. Network access can stay off.</p>
+      <div class="pair-actions">
+        <button type="button" class="primary" id="openMagnitude" onclick="openMagnitude()">Open Magnitude</button>
+        <button type="button" id="checkRuntime" onclick="checkRuntime()">Check local models</button>
+      </div>
+      <pre class="pair-status" id="runtimeStatus" role="status">After Magnitude opens, download a recommended text model and check that it appears here.</pre>
+    </section>
     <section class="card" id="workerCredentialsCard" aria-labelledby="workerCredentialsTitle" hidden>
       <h2 id="workerCredentialsTitle">Pair with a Host</h2>
       <p class="muted">Choose <strong>Pair Worker</strong> on the Host. Its request appears here.</p>
       <div id="hostPairingRequests" role="status" aria-live="polite">Waiting for a Host pairing request…</div>
       <section class="pair-step" id="workerKeyApprovalStep" aria-label="Compare and approve" hidden>
         <h3>Compare and approve</h3>
-        <p class="muted">Check that the five-digit code matches the Host screen. Approval grants <code>worker.status</code>.</p>
+        <p class="muted">Check that the five-digit code matches the Host screen. Approval gives the Host Worker status access.</p>
         <p id="workerPairingCode" class="pair-code" role="status"></p>
         <label class="pair-confirm"><input type="checkbox" id="hostKeyConfirmation" onchange="updateHostKeyApprovalState()" />Both codes match. I approve this Host for Worker status.</label>
         <button type="button" class="primary" id="approveHostKeyButton" onclick="enrollWorkerCredential()" disabled>Approve Host</button>
@@ -328,7 +343,7 @@ HTML = """<!doctype html>
       <h3>Approved Hosts</h3>
       <div class="muted">Revoke any Host credential from this Worker.</div>
       <div id="workerCredentialsList" aria-live="polite">Loading approved Hosts…</div>
-      <p class="muted" style="margin-top:12px;">The Host uses this approved Relay key for the fixed status-only transport. Task capabilities are not ready.</p>
+      <p class="muted" style="margin-top:12px;">Local inference lets a Host send text to any model Magnitude makes available, including models added later. Remove inference access to stop its active tasks and keep status access.</p>
     </section>
   </div>
 </div>
@@ -498,7 +513,7 @@ async function enrollWorkerCredential() {
 }
 async function changeInferenceAccess(credential, enabled, button) {
   const action = enabled
-    ? 'Allow this Host to list approved local models, send text, and use Worker compute for generation?'
+    ? 'Allow this Host to send text and use any model exposed by Magnitude, including models added later?'
     : 'Remove local inference access and cancel this Host’s active generation?';
   if (!window.confirm(action + '\\n' + credential.fingerprint)) return;
   const status = document.getElementById('workerCredentialStatus');
@@ -508,7 +523,7 @@ async function changeInferenceAccess(credential, enabled, button) {
     await api('/api/worker-credentials/inference', {
       method: 'POST', body: JSON.stringify({credential_id: credential.credential_id, enabled, confirmed: true}),
     });
-    status.textContent = enabled ? 'Inference access granted for approved local models.' : 'Inference access removed.';
+    status.textContent = enabled ? 'Inference allowed. Check models on the Host and reconnect the agent.' : 'Inference access removed.';
     await loadWorkerCredentials();
   } catch (error) {
     status.textContent = error.message;
@@ -630,7 +645,7 @@ async function prepareWorkerPairing() {
 async function preparePair(host, port, fingerprint, platform, hostname) {
   if (document.getElementById('preparePairButton').disabled) return;
   if (platform !== 'Linux') {
-    document.getElementById('pairingStatus').textContent = 'Only Linux Workers are supported for this status-only pairing flow. Mac and Termux Workers are not available yet.';
+    document.getElementById('pairingStatus').textContent = 'Choose a Linux Worker to pair with this Host.';
     return;
   }
   resetWorkerPairingReview();
@@ -736,7 +751,7 @@ function showWorkerPicker() {
 }
 function renderActiveWorker(host, target, connected) {
   document.getElementById('activeWorker').textContent = connected
-    ? `Relay paired · status received · ${host || target || 'Worker'} · worker.status only`
+    ? `Relay paired · status received · ${host || target || 'Worker'}`
     : `${target ? 'Pairing needs verification' : 'No Worker paired'} · ${target || 'Choose a Worker to pair'}`;
   document.getElementById('changeWorkerButton').hidden = !connected || workerPickerOpen;
   document.getElementById('workerPicker').hidden = connected && !workerPickerOpen;
@@ -794,48 +809,220 @@ async function integrateAgent(agent) {
     buttons.forEach(item => { item.disabled = false; });
   }
 }
-let modelsLoaded = false;
-async function loadModels(force) {
-  if (modelsLoaded && !force) return;
-  const out = document.getElementById('agentOut');
-  const select = document.getElementById('agentModel');
-  if (force) out.textContent = 'Loading worker models...';
-  const d = await api('/api/local-models');
-  let models = [];
-  if (d.ok) {
-    try { models = (JSON.parse(d.output).models || []); } catch (_) {}
+let modelWorkerFingerprint = '';
+let modelWorkerConnected = false;
+let modelTask = null;
+let modelPollBusy = false;
+let modelCheckBusy = false;
+let modelCancelRequested = false;
+let modelRequestId = '';
+let modelRequestKey = '';
+function modelTaskStorageKey(fingerprint) { return 'computeRelayTask:' + fingerprint; }
+function setModelWorker(fingerprint, connected) {
+  const next = typeof fingerprint === 'string' ? fingerprint : '';
+  const changed = next !== modelWorkerFingerprint;
+  const connectionChanged = Boolean(connected) !== modelWorkerConnected;
+  modelWorkerFingerprint = next;
+  modelWorkerConnected = Boolean(next && connected);
+  const ready = Boolean(next && connected);
+  document.getElementById('checkModels').disabled = !ready;
+  document.getElementById('modelForm').hidden = !ready ||
+    (!document.getElementById('agentModel').options.length && !modelTask);
+  if (changed) {
+    modelTask = null;
+    modelRequestId = '';
+    modelRequestKey = '';
+    modelCancelRequested = false;
+    document.getElementById('agentOut').textContent = '';
+    document.getElementById('agentOut').hidden = true;
+    document.getElementById('agentModel').replaceChildren();
+    document.getElementById('agentPrompt').disabled = false;
+    document.getElementById('agentSend').disabled = false;
+    document.getElementById('agentCancel').hidden = true;
+    document.getElementById('agentResume').hidden = true;
+    if (next) {
+      try {
+        const saved = JSON.parse(sessionStorage.getItem(modelTaskStorageKey(next)) || 'null');
+        if (saved && typeof saved.id === 'string') modelTask = {...saved, sequence: 0};
+      } catch (_) {}
+    }
+    if (modelTask) {
+      document.getElementById('modelStatus').textContent = 'Resuming task status with the paired Worker.';
+      document.getElementById('taskOut').textContent = 'Checking the active Worker task…';
+      document.getElementById('agentOut').hidden = false;
+      document.getElementById('agentSend').disabled = true;
+      document.getElementById('agentPrompt').disabled = true;
+      document.getElementById('modelForm').hidden = !ready;
+    }
   }
-  select.innerHTML = models.length
-    ? models.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('')
-    : '<option value="">No models installed</option>';
-  modelsLoaded = true;
-  if (force) out.textContent = models.length
-    ? 'Installed on worker: ' + models.join(', ')
-    : ('Could not load worker models: ' + (d.error || d.output || 'unknown error'));
+  if (!next) document.getElementById('modelStatus').textContent = 'Pair a Linux Worker while Host is running.';
+  else if (!connected) document.getElementById('modelStatus').textContent = 'Start Host and verify the paired Worker status.';
+  else if ((changed || connectionChanged) && !modelTask && !modelCheckBusy) document.getElementById('modelStatus').textContent = 'Worker status verified. Check models after the Worker owner approves local inference.';
+  if (ready && modelTask) readModelTask(false);
 }
-async function runLocalAgent() {
-  const out = document.getElementById('agentOut');
-  const body = {
-    project_path: document.getElementById('agentProject').value.trim(),
-    local_project_path: document.getElementById('agentLocalProject').value.trim(),
-    task_name: document.getElementById('agentTask').value.trim(),
-    model: document.getElementById('agentModel').value,
-    prompt: document.getElementById('agentPrompt').value
-  };
-  if (!body.project_path || !body.task_name || !body.prompt) {
-    out.textContent = 'Project path, task name, and prompt are required.';
+async function loadModels() {
+  const status = document.getElementById('modelStatus');
+  const button = document.getElementById('checkModels');
+  const fingerprint = modelWorkerFingerprint;
+  modelCheckBusy = true;
+  button.disabled = true;
+  status.textContent = 'Checking the Worker grant and local models…';
+  try {
+    const d = await api('/api/local-models');
+    if (fingerprint !== modelWorkerFingerprint || d.worker_fingerprint !== fingerprint) return;
+    if (!d.ok) throw new Error(d.error || 'Worker model discovery failed.');
+    const models = Array.isArray(d.models) ? d.models : [];
+    const select = document.getElementById('agentModel');
+    select.replaceChildren();
+    for (const model of models) {
+      const option = document.createElement('option');
+      option.value = model;
+      option.textContent = model;
+      select.append(option);
+    }
+    document.getElementById('modelForm').hidden = !models.length;
+    status.textContent = models.length
+      ? `Worker approved ${models.length} local model${models.length === 1 ? '' : 's'}.`
+      : 'No local model is available or this Host has not been approved for inference. Check Magnitude and Worker approval.';
+  } catch (error) {
+    if (fingerprint !== modelWorkerFingerprint) return;
+    document.getElementById('modelForm').hidden = true;
+    document.getElementById('agentModel').replaceChildren();
+    status.textContent = error.message;
+  } finally {
+    modelCheckBusy = false;
+    if (fingerprint === modelWorkerFingerprint) button.disabled = !modelWorkerConnected;
+  }
+}
+async function submitModelTask() {
+  const prompt = document.getElementById('agentPrompt').value;
+  const size = new TextEncoder().encode(prompt).length;
+  if (!prompt.trim() || size > 16 * 1024) {
+    document.getElementById('taskOut').textContent = size > 16 * 1024
+      ? 'Text exceeds the 16 KiB limit. Remove some text and try again.'
+      : 'Enter the text you want the Worker model to review.';
     return;
   }
-  out.textContent = 'Running on the worker... this can take several minutes.';
+  const button = document.getElementById('agentSend');
+  button.disabled = true;
+  document.getElementById('taskOut').textContent = 'Sending approved text to the Worker…';
+  document.getElementById('agentOut').textContent = '';
+  document.getElementById('agentOut').hidden = false;
+  const requestKey = JSON.stringify([document.getElementById('agentModel').value, prompt]);
+  if (requestKey !== modelRequestKey) {
+    modelRequestKey = requestKey;
+    modelRequestId = crypto.randomUUID();
+  }
+  const requestId = modelRequestId;
+  const fingerprint = modelWorkerFingerprint;
+  const model = document.getElementById('agentModel').value;
   try {
-    const d = await api('/api/local-agent', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
-    });
-    out.textContent = d.output || d.error || 'No output.';
+    const task = await api('/api/local-agent', {method: 'POST', body: JSON.stringify({
+      op: 'task.submit', worker_fingerprint: fingerprint, model,
+      text: prompt, max_tokens: 256, timeout: 180, request_id: requestId
+    })});
+    if (fingerprint !== modelWorkerFingerprint) {
+      if (task.ok && task.id) sessionStorage.setItem(modelTaskStorageKey(fingerprint),
+        JSON.stringify({id: task.id, sequence: 0}));
+      return;
+    }
+    if (!task.ok || !task.id) throw new Error(task.error || 'Worker task could not start.');
+    modelTask = {id: task.id, sequence: task.sequence};
+    modelRequestId = '';
+    modelRequestKey = '';
+    sessionStorage.setItem(modelTaskStorageKey(modelWorkerFingerprint), JSON.stringify(modelTask));
+    document.getElementById('taskOut').textContent = `Worker task ${task.state}. Model may take longer on its first run.`;
+    document.getElementById('agentCancel').hidden = false;
+    document.getElementById('agentResume').hidden = true;
+    document.getElementById('agentPrompt').disabled = true;
   } catch (error) {
-    out.textContent = 'The worker task could not start: ' + error.message;
+    document.getElementById('taskOut').textContent = error.message;
+    button.disabled = false;
+  }
+}
+async function readModelTask(cancel) {
+  if (!modelTask) return;
+  if (modelPollBusy) {
+    if (cancel) modelCancelRequested = true;
+    return;
+  }
+  modelPollBusy = true;
+  const fingerprint = modelWorkerFingerprint;
+  const taskId = modelTask.id;
+  const shouldCancel = cancel || modelCancelRequested;
+  const status = document.getElementById('taskOut');
+  try {
+    if (shouldCancel) {
+      const stopped = await api('/api/local-agent', {method: 'POST', body: JSON.stringify({
+        op: 'task.cancel', task_id: taskId, worker_fingerprint: fingerprint
+      })});
+      if (fingerprint !== modelWorkerFingerprint || modelTask?.id !== taskId) return;
+      if (!stopped.ok) throw new Error(stopped.error || 'Cancellation request failed.');
+      modelCancelRequested = false;
+      status.textContent = 'Cancellation requested. Waiting for the Worker to stop generation…';
+    }
+    const snapshot = await api('/api/local-agent', {method: 'POST', body: JSON.stringify({
+      op: 'task.get', task_id: taskId, after: modelTask.sequence, worker_fingerprint: fingerprint
+    })});
+    if (fingerprint !== modelWorkerFingerprint || modelTask?.id !== taskId) return;
+    if (!snapshot.ok) throw new Error(snapshot.error || 'Worker task status is unavailable.');
+    const output = document.getElementById('agentOut');
+    if (snapshot.text) output.textContent += snapshot.text;
+    modelTask.sequence = snapshot.sequence;
+    sessionStorage.setItem(modelTaskStorageKey(modelWorkerFingerprint), JSON.stringify(modelTask));
+    if (snapshot.state === 'succeeded') {
+      output.textContent = snapshot.result;
+      status.textContent = 'Worker finished. Review the answer before acting on it.';
+      finishModelTask();
+    } else if (snapshot.cleanup_complete) {
+      status.textContent = `Worker task ${snapshot.state}${snapshot.error ? ': ' + snapshot.error : ''}.`;
+      finishModelTask();
+    } else {
+      status.textContent = `Worker task ${snapshot.state}. Received ${snapshot.sequence} characters.`;
+      document.getElementById('agentCancel').hidden = false;
+      document.getElementById('agentResume').hidden = true;
+    }
+  } catch (error) {
+    if (fingerprint !== modelWorkerFingerprint || modelTask?.id !== taskId) return;
+    status.textContent = error.message + ' The task ID is kept so you can check again.';
+    document.getElementById('agentCancel').hidden = true;
+    document.getElementById('agentResume').hidden = false;
+  } finally {
+    modelPollBusy = false;
+  }
+}
+function finishModelTask() {
+  sessionStorage.removeItem(modelTaskStorageKey(modelWorkerFingerprint));
+  modelTask = null;
+  modelRequestId = '';
+  modelRequestKey = '';
+  modelCancelRequested = false;
+  document.getElementById('agentCancel').hidden = true;
+  document.getElementById('agentResume').hidden = true;
+  document.getElementById('agentSend').disabled = false;
+  document.getElementById('agentPrompt').disabled = false;
+}
+async function checkRuntime() {
+  const status = document.getElementById('runtimeStatus');
+  status.textContent = 'Checking the Worker’s local Magnitude service…';
+  try {
+    const d = await api('/api/worker-models');
+    status.textContent = d.ok
+      ? d.models.length ? `Magnitude is available with ${d.models.length} model${d.models.length === 1 ? '' : 's'}:\n${d.models.join('\n')}`
+        : 'Magnitude is available. No models are downloaded yet. Open Magnitude to choose a recommended text model.'
+      : d.error;
+  } catch (error) {
+    status.textContent = error.message;
+  }
+}
+async function openMagnitude() {
+  const status = document.getElementById('runtimeStatus');
+  status.textContent = 'Opening Magnitude…';
+  try {
+    const result = await api('/api/worker-runtime/open', {method: 'POST', body: '{}'});
+    status.textContent = result.message;
+  } catch (error) {
+    status.textContent = error.message;
   }
 }
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
@@ -934,6 +1121,7 @@ async function refresh() {
   try {
     s = await api('/api/state');
   } catch (error) {
+    setModelWorker('', false);
     document.getElementById('meta').textContent = 'Local app service needs attention';
     document.getElementById('roleIssue').textContent = error.message;
     return;
@@ -949,7 +1137,7 @@ async function refresh() {
   const roleName = s.mode === 'host' ? 'Host' : 'Worker';
   document.getElementById('roleHeading').textContent = roleName;
   document.getElementById('roleDescription').textContent = s.mode === 'host'
-    ? 'Pair with a Worker using a Relay-only key and verify its status-only transport.'
+    ? 'Pair with a Linux Worker to check status and delegate text tasks with approval.'
     : 'Make this computer available to a Host over your LAN or existing VPN.';
   const setupGuide = document.getElementById('setupGuide');
   document.getElementById('setupTitle').textContent = s.mode === 'host' ? 'Connect your computers' : 'Make this computer available';
@@ -957,7 +1145,7 @@ async function refresh() {
     ? 'Start Host and Worker, then choose Pair Worker on the Host.'
     : 'Relay prepares the existing SSH service and keeps its Worker service available after the app window closes.';
   document.getElementById('setupSteps').innerHTML = s.mode === 'host'
-    ? '<li>Choose Pair Worker on the Host.</li><li>Open the request on the Worker and confirm that the five-digit codes match.</li><li>Verify the pairing from the Host. Only worker.status is available.</li>'
+    ? '<li>Choose Pair Worker on the Host.</li><li>Open the request on the Worker and confirm that the five-digit codes match.</li><li>Verify the pairing. The Worker owner can then allow local inference.</li>'
     : '<li>Start Worker and approve any operating system setup prompt.</li><li>Confirm that OpenSSH is reachable on this computer.</li><li>Use the Host app to verify SSH access.</li>';
   const roleStatus = document.getElementById('roleStatus');
   roleStatus.className = 'status' + (s.role_running ? (s.mode === 'worker' ? ' ready' : ' active') : '');
@@ -973,7 +1161,6 @@ async function refresh() {
     : `OpenSSH is not reachable on port ${s.ssh_setup_port}`;
   document.getElementById('hostView').style.display = s.mode === 'host' ? 'block' : 'none';
   document.getElementById('workerView').style.display = s.mode === 'worker' ? 'block' : 'none';
-
   if (s.mode === 'host') {
     if (s.pairing_pending_host && pairingDraftRevision === 0) {
       const review = await api('/api/pair/review-code');
@@ -989,6 +1176,7 @@ async function refresh() {
     }
     const [st, w] = await Promise.all([api('/api/status'), api('/api/workers')]);
     const authenticated = st.ok;
+    setModelWorker(s.mode === 'host' && s.role_running ? s.worker_host_fingerprint : '', authenticated);
     setupGuide.hidden = authenticated;
     if (!authenticated) {
       document.getElementById('setupTitle').textContent = s.configured_target ? 'Worker connection check' : 'Connect your computers';
@@ -1013,12 +1201,8 @@ async function refresh() {
         renderWorkerList(el, workers);
       }
     }
-    document.getElementById('taskOut').textContent = authenticated
-      ? 'Relay identity authenticated. Tasks and process data are unavailable until scoped Worker brokers are integrated.'
-      : 'Unavailable. Pair a Relay identity first; only worker.status will be enabled.';
-    document.getElementById('gpuOut').textContent = 'GPU access is unavailable during the status-only cutover.';
-    document.getElementById('agentOut').textContent = 'Worker task execution is unavailable.';
   } else {
+    setModelWorker('', false);
     setupGuide.hidden = Boolean(s.role_running);
     document.getElementById('workerInfo').textContent =
       `Beacon: ${s.beacon_running ? 'Broadcasting on LAN (UDP 45454)' : 'Stopped'}\n` +
@@ -1035,6 +1219,7 @@ async function refresh() {
 refresh();
 setInterval(refresh, 3000);
 setInterval(loadHostPairingCode, 1500);
+setInterval(() => { if (modelTask && modelWorkerFingerprint && modelWorkerConnected) readModelTask(modelCancelRequested); }, 2500);
 runAppUpdate('check');
 setInterval(() => runAppUpdate('check'), 6 * 60 * 60 * 1000);
 setInterval(() => runAppUpdate('state'), 2000);
@@ -1556,7 +1741,7 @@ def connect_to_worker(target: str, ssh_port: int = 22) -> tuple[bool, str]:
         return False, str(error) or "Could not verify the Relay Worker identity."
     except (OSError, ValueError) as error:
         return False, f"Relay Worker verification failed: {error}"
-    return True, f"Relay identity verified with {target}. Aggregate worker.status is available; task capabilities are not ready. Keep the Compute Relay app running in Host mode to use MCP worker.status."
+    return True, f"Relay identity verified with {target}. Aggregate worker.status is available. Keep Host running. For text tasks, allow local inference on the Worker."
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -1652,7 +1837,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "pairing_pending_host": pending.get("host", ""),
                 "pairing_pending_port": pending.get("ssh_port", 22),
                 "pairing_pending_fingerprint": pending.get("fingerprint", ""),
-                "task_capabilities_ready": False,
+                "worker_host_fingerprint": cfg.get("worker_host_fingerprint", "") if cfg.get("managed_pairing") is True else "",
                 "ssh_port": worker_ssh_port(),
             })
             return
@@ -1721,10 +1906,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_json({"ok": ok, "output": out})
             return
 
-        if path in ("/api/tasks", "/api/processes", "/api/gpu", "/api/local-models"):
+        if path == "/api/local-models":
+            if STATE["mode"] != "host" or not _role_is_running("host"):
+                self._send_json({"ok": False, "code": "host_stopped", "error": "Start Host before checking Worker models."}, status=409)
+                return
+            config = _config()
+            result = compute_handoff.request_worker(config, {"op": "worker.capabilities"})
+            self._send_json({**result, "worker_fingerprint": config.get("worker_host_fingerprint")},
+                            status=200 if result.get("ok") else 409)
+            return
+
+        if path == "/api/worker-models":
+            if platform.system() != "Linux" or STATE["mode"] != "worker":
+                self._send_json({"ok": False, "error": "Local model checks are available on a Linux Worker."}, status=409)
+                return
+            try:
+                from app.magnitude_backend import MagnitudeBackend
+                self._send_json({"ok": True, "models": MagnitudeBackend().models()})
+            except (OSError, RuntimeError, ValueError) as error:
+                self._send_json({"ok": False, "error": f"Magnitude is not available on Worker loopback. Open Magnitude and keep its service running. {error}"}, status=503)
+            return
+
+        if path in ("/api/tasks", "/api/processes", "/api/gpu"):
             self._send_json({
                 "ok": False, "code": "capability_unavailable",
-                "error": "Only worker.status is enabled. Task, process, GPU, and model capabilities are not ready.",
+                "error": "This project operation is not enabled. Approved text generation remains available through the model task tools.",
             }, status=503)
             return
 
@@ -1918,10 +2124,43 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/local-agent":
-            self._send_json({
-                "ok": False, "code": "capability_unavailable",
-                "error": "Worker task execution is disabled. Only worker.status is available until scoped brokers are integrated.",
-            }, status=503)
+            if STATE["mode"] != "host" or not _role_is_running("host"):
+                self._send_json({"ok": False, "code": "host_stopped", "error": "Start Host before sending or checking a Worker task."}, status=409)
+                return
+            fingerprint = payload.pop("worker_fingerprint", None)
+            config = _config()
+            if (not isinstance(fingerprint, str) or
+                    not isinstance(config.get("worker_host_fingerprint"), str) or
+                    not hmac.compare_digest(fingerprint, config["worker_host_fingerprint"])):
+                self._send_json({"ok": False, "code": "worker_changed", "error": "The paired Worker changed. Check status and models again."}, status=409)
+                return
+            if payload.get("op") not in ("task.submit", "task.get", "task.cancel"):
+                self._send_json({"ok": False, "code": "invalid_request", "error": "Choose a Worker task action."}, status=400)
+                return
+            result = compute_handoff.request_worker(config, payload)
+            self._send_json(result, status=200 if result.get("ok") else 409)
+            return
+
+        if path == "/api/worker-runtime/open":
+            if platform.system() != "Linux" or STATE["mode"] != "worker" or payload:
+                self._send_json({"ok": False, "error": "Magnitude setup can only open from the Linux Worker screen."}, status=409)
+                return
+            magnitude = shutil.which("magnitude")
+            if not magnitude:
+                candidate = pathlib.Path("/usr/bin/magnitude")
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    magnitude = str(candidate)
+            if not magnitude:
+                self._send_json({"ok": False, "error": "Install the Magnitude desktop app on this Linux Worker, then reopen Compute Relay."}, status=503)
+                return
+            try:
+                subprocess.Popen([magnitude, "app", "open"], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+            except OSError as error:
+                self._send_json({"ok": False, "error": f"Could not open Magnitude: {error}"}, status=503)
+                return
+            self._send_json({"ok": True, "message": "Magnitude opened. Choose a recommended text model, then return and check local models."})
             return
 
         self._send_json({"error": "Not found"}, status=404)
@@ -2064,7 +2303,7 @@ def a2a_queue_loop() -> None:
 
 def worker_service_main() -> int:
     if platform.system() != "Linux":
-        print("Worker mode is available only on Linux during the status-only cutover.", file=sys.stderr)
+        print("Worker mode requires Linux.", file=sys.stderr)
         return 1
     try:
         sandbox_runtime.validate_worker_sandbox()
@@ -2078,10 +2317,16 @@ def worker_service_main() -> int:
     if not active:
         print(message, file=sys.stderr)
         return 1
+    from app.magnitude_backend import MagnitudeBackend
+    from app.task_service import TaskService
+    from app.task_socket import TaskSocketServer
+
+    task_server = TaskSocketServer(TaskService(model_backend=MagnitudeBackend()))
     stopped = threading.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stopped.set())
     try:
+        task_server.start()
         try:
             BEACON.start()
         except (OSError, RuntimeError) as error:
@@ -2095,6 +2340,7 @@ def worker_service_main() -> int:
             pass
     finally:
         BEACON.stop()
+        task_server.close()
         lifecycle.set_worker_service_active(False)
     return 0
 

@@ -52,6 +52,9 @@ def request_task_service(request, credential_id):
     import pwd
     uid = pwd.getpwnam("compute-relay").pw_uid
     _directory(SOCKET.parent, uid)
+    info = SOCKET.lstat()
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o600:
+        raise RuntimeError("Worker task socket has unexpected ownership, type or permissions.")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(TIMEOUT)
         sock.connect(str(SOCKET))
@@ -62,7 +65,8 @@ def request_task_service(request, credential_id):
         sock.shutdown(socket.SHUT_WR)
         response = json.loads(_receive(sock))
     if (not isinstance(response, dict) or response.get("request_id") != request["request_id"] or
-        response.get("protocol_version") != 1 or type(response.get("ok")) is not bool):
+        type(response.get("protocol_version")) is not int or response["protocol_version"] != 1 or
+        type(response.get("ok")) is not bool):
         raise ValueError("Invalid task service response.")
     return response
 
@@ -81,10 +85,33 @@ class TaskSocketServer:
         from app.sandbox_runtime import CgroupRoot
         CgroupRoot.for_current_service()
         _directory(SOCKET.parent, os.geteuid())
+        try:
+            stale = SOCKET.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISSOCK(stale.st_mode) or stale.st_uid != os.geteuid():
+                raise RuntimeError("Worker task socket path has unexpected ownership or type.")
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            probe.settimeout(0.2)
+            try:
+                probe.connect(str(SOCKET))
+            except ConnectionRefusedError:
+                pass
+            except OSError as error:
+                raise RuntimeError("Worker task socket is not safely replaceable.") from error
+            else:
+                raise RuntimeError("Worker task service is already listening.")
+            finally:
+                probe.close()
+            if not os.path.samestat(stale, SOCKET.lstat()):
+                raise RuntimeError("Worker task socket changed during startup.")
+            SOCKET.unlink()
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             listener.bind(str(SOCKET))
             os.chmod(SOCKET, 0o600)
+            self.socket_info = SOCKET.lstat()
             listener.listen(12)
             listener.settimeout(0.2)
         except BaseException:
@@ -144,7 +171,11 @@ class TaskSocketServer:
         if self.listener is not None:
             self.listener.close()
             self.thread.join()
-            SOCKET.unlink(missing_ok=True)
+            try:
+                if os.path.samestat(self.socket_info, SOCKET.lstat()):
+                    SOCKET.unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass
         self.service.close()
         with self.lock:
             clients = list(self.clients)

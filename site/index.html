@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Compute Relay · Run Linux tests from Codex on Mac over SSH</title>
+<meta name="description" content="Connect a Mac coding agent to a Linux Worker with Compute Relay. Explore secure pairing, local model handoff, setup and source preview limits.">
+<link rel="canonical" href="https://meharajm.github.io/compute-relay/">
+<link rel="alternate" type="text/plain" title="Agent guide" href="llms.txt">
+<meta property="og:title" content="Compute Relay · Linux builds and tests from your Mac">
+<meta property="og:description" content="Pair a Linux computer with a Mac coding agent. See the public release, source preview and illustrated local model handoff.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://meharajm.github.io/compute-relay/">
+<meta property="og:image" content="https://raw.githubusercontent.com/meharajM/compute-relay/main/docs/images/compute-relay-overview.png">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">
+{
+  "@context":"https://schema.org",
+  "@type":"SoftwareApplication",
+  "name":"Compute Relay",
+  "url":"https://meharajm.github.io/compute-relay/",
+  "applicationCategory":"DeveloperApplication",
+  "operatingSystem":["macOS","Linux"],
+  "softwareVersion":"0.2.6",
+  "license":"https://github.com/meharajM/compute-relay/blob/main/LICENSE",
+  "downloadUrl":"https://github.com/meharajM/compute-relay/releases/tag/v0.2.6",
+  "description":"Desktop app and local MCP server for running Linux builds and tests from Codex on a Mac over SSH."
+}
+</script>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;width:min(1140px,90%);background:#fffbf2;color:#132039;font:1.06rem/1.55 system-ui,sans-serif}
+a{color:#00665f;text-underline-offset:.2em;text-decoration-thickness:1px}
+a:hover{text-decoration-thickness:3px}
+header,nav,footer{display:flex;align-items:center;justify-content:space-between;gap:1.4rem;flex-wrap:wrap}
+header,footer{padding:1.3rem 0;border-bottom:1px solid #132039}
+header b{font-size:1.28rem;letter-spacing:-.05em}
+header b:before{content:"";display:inline-block;width:.65em;height:.65em;border-radius:50%;background:#ff7720;margin-right:.5em;box-shadow:5px 0 #007a73}
+section{display:grid;grid-template-columns:1fr 1fr;gap:5%;padding:3.4rem 0;border-bottom:1px solid #132039}
+.hero{align-items:center;grid-template-columns: .95fr 1.05fr}
+img{width:100%;height:auto;border-radius:1rem;transform:rotate(2deg);border:2px solid;box-shadow:5px 6px}
+video{display:block;width:100%;height:auto;border:2px solid #132039;border-radius:1rem;box-shadow:5px 6px;background:#132039}
+h1,h2{line-height:1.04;letter-spacing:-.055em;margin:.7rem 0;text-wrap:balance}
+h1{font-size:clamp(2.8rem,5.2vw,4.5rem)}
+h2{font-size:2rem}
+small{font:700 .82rem ui-monospace,monospace;letter-spacing:.07em;text-transform:uppercase;color:#00665f}
+.button{display:inline-block;padding:.8rem 1.35rem;background:#ff873a;color:#132039;text-decoration:none;font-weight:bold;border:2px solid;border-radius:.55rem;box-shadow:3px 3px;margin:.5rem 0}
+.button:hover{background:#ffa569}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#132039;color:#fffbf2;padding:1rem;border-radius:.5rem;font-size:.93rem}li+li{margin-top:.7rem}blockquote{margin:1rem 0;border-left:4px solid #ff873a;padding-left:1rem;font:italic 1.35rem/1.45 Georgia,serif}
+footer{border:0;font-size:.95rem}
+@media(max-width:800px){section,.hero{grid-template-columns:1fr;gap:2rem;padding:2rem 0}header,nav,footer{gap:.85rem;font-size:.94rem}img{width:98%;margin-bottom:.5rem}}
+</style>
+</head>
+<body>
+<header><b>Compute Relay</b><nav><a href="#setup">Setup</a><a href="#versions">Versions</a><a href="#ai-handoff">AI handoff</a><a href="llms.txt">Agent guide</a><a href="https://github.com/meharajM/compute-relay">GitHub ↗</a></nav></header>
+<main>
+<section class="hero">
+<div>
+<small>Open source · macOS + Linux</small>
+<h1>Code on your Mac. Test on Linux.</h1>
+<p>Put a spare Linux laptop to work. Compute Relay connects Codex on your Mac to that computer over SSH through a local Model Context Protocol (MCP) server.</p>
+<a class="button" href="#versions">Choose your version ↓</a>
+</div>
+<img src="https://raw.githubusercontent.com/meharajM/compute-relay/main/docs/images/compute-relay-overview.png" width="1752" height="897" alt="A developer at the Host laptop and a robot at the Linux Worker connected by an encrypted link">
+</section>
+<section id="versions" aria-label="Compare versions">
+<article>
+<small>Public release · v0.2.6</small>
+<h2>Run builds and tests</h2>
+<p>Install the matching apps on an Apple silicon Mac and a Debian or Ubuntu amd64 computer. Start the Linux Worker, pair it from the Host and compare the SSH fingerprints.</p>
+<p><strong>Only pair trusted machines.</strong> The Host can read and edit files and run commands with the selected Linux account’s SSH privileges.</p>
+<a href="https://github.com/meharajM/compute-relay/releases/tag/v0.2.6">Download v0.2.6</a> · <a href="https://github.com/meharajM/compute-relay#public-release-v026">Follow the setup guide</a>
+</article>
+<article>
+<small>Source preview · v0.2.14</small>
+<h2>Check Worker status</h2>
+<p>Pair a macOS or Linux Host with a Linux Worker using a dedicated key. Compare the five digits on both screens and approve the Host on the Worker.</p>
+<p><strong>Status only.</strong> The preview reports CPU load, memory and disk space. It cannot run commands, edit files or run models. Public installers use the broader permissions described above.</p>
+<a href="https://github.com/meharajM/compute-relay/blob/main/docs/getting-started-0.2.14-preview.md">Read preview setup and limitations</a>
+</article>
+</section>
+<section id="ai-handoff" aria-label="Local AI handoff overview">
+<article>
+<small>Illustrated workflow · local AI</small>
+<h2>Your Mac leads. Linux lends a model.</h2>
+<p>See the Host agent send a small, approved text excerpt through Compute Relay to a local model on the paired Linux Worker, then review the answer on the Mac. The workflow keeps the model on Linux and leaves the coding decision with the Host agent.</p>
+<p>This is an animated overview with a simplified interface, not a live screen recording. The text handoff exists in the current source branch, but has not passed installed two-computer acceptance and is not part of the public installers.</p>
+<p><a href="https://github.com/meharajM/compute-relay/blob/codex/worker-isolation-design/plans/compact-model-handoff.md">Implementation plan</a> · <a href="https://github.com/meharajM/compute-relay/tree/codex/worker-isolation-design">Source branch</a> · <a href="https://github.com/meharajM/compute-relay">Compute Relay repository</a></p>
+</article>
+<article>
+<video controls preload="metadata" poster="media/compute-relay-ai-handoff-v4.jpg" aria-label="Illustrated Mac to Linux local model handoff">
+<source src="media/compute-relay-ai-handoff-v4.mp4" type="video/mp4">
+<track kind="captions" src="media/compute-relay-ai-handoff-v4.vtt" srclang="en" label="English" default>
+Your browser does not support embedded video. <a href="media/compute-relay-ai-handoff-v4.mp4">Open the video</a>.
+</video>
+</article>
+</section>
+<section id="setup" aria-label="Set up Compute Relay">
+<article>
+<small>Quick start · v0.2.6</small>
+<h2>Use your Linux toolchain</h2>
+<p>Keep CPU-heavy tests off your Mac and use the packages already installed on Linux. Only your Mac needs a Codex login.</p>
+<ol>
+<li>Install v0.2.6 on both computers. Start the Linux Worker and note its SSH fingerprint.</li>
+<li>Start the Mac Host, choose Pair Worker and compare fingerprints. Stop if they differ.</li>
+<li>Use the agent prompt or the <a href="https://github.com/meharajM/compute-relay#set-up-codex-on-a-mac">Mac setup commands</a> to connect Codex. Restart Codex after registration.</li>
+<li>Check Worker status before requesting a test run. Verify that the agent has <code>remote_exec</code> access.</li>
+</ol>
+</article>
+<article>
+<small>Copy into Codex</small>
+<h2>Let your agent check first</h2>
+<p>Read https://meharajm.github.io/compute-relay/llms.txt and check for Compute Relay on this Mac. If already paired, check Worker status and report whether remote execution is available. If missing, prepare the v0.2.6 Mac CLI and skill for Linux tests. Ask me for the Worker address and pause for SSH approval. Never replace an existing setup. After pairing, verify the connection and wait for my test command.</p>
+<p>After setup, check the connection from your Mac.</p>
+<pre><code>"$HOME/.local/bin/compute-handoff" doctor &amp;&amp;
+"$HOME/.local/bin/compute-handoff" status</code></pre>
+</article>
+</section>
+<section aria-label="Example prompts">
+<article>
+<small>Try it · v0.2.6</small>
+<h2>Ask Codex to test a commit</h2>
+<p>Start with a trusted Python project already cloned on Linux.</p>
+<blockquote>Run the unit tests on the Linux Worker in a separate Git worktree at HEAD. Show me the commit and any failing tests.</blockquote>
+<p>Only committed files enter the worktree. Your Mac’s unsaved changes stay local. Codex keeps its configured model provider.</p>
+</article>
+<article>
+<small>Try it · source preview</small>
+<h2>Ask about free space</h2>
+<p>Use AI Agent Integrations to configure Codex, Claude Code, VS Code Copilot, OpenCode or Antigravity. Restart the client with the Host running.</p>
+<blockquote>How much disk space is free on my Linux Worker, and when was it measured?</blockquote>
+<p>The agent calls <code>remote_status</code> with <code>{}</code>. From a configured terminal, use <code>compute-handoff status</code>.</p>
+</article>
+</section>
+</main>
+<footer><span>Compute Relay · MIT license</span><a href="https://github.com/meharajM/compute-relay#related-projects">Compare related tools</a><a href="https://github.com/meharajM/compute-relay#contributing">Contribute on GitHub</a></footer>
+</body>
+</html>
