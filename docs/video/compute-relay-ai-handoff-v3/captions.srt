@@ -1,0 +1,43 @@
+1
+00:00:00,000 --> 00:00:02,816
+What if your coding agent had a local AI teammate?
+
+2
+00:00:03,056 --> 00:00:05,595
+Codex or Claude stays on your Mac as the lead.
+
+3
+00:00:05,835 --> 00:00:09,355
+It finds one focused job: summarize these test failures.
+
+4
+00:00:09,595 --> 00:00:13,627
+Compute Relay would pass that approved subtask to a paired Linux Worker.
+
+5
+00:00:13,867 --> 00:00:17,835
+A compact model runs locally on the Worker and returns a short result.
+
+6
+00:00:18,075 --> 00:00:21,339
+The Mac agent reviews the answer and chooses the next step.
+
+7
+00:00:21,579 --> 00:00:25,077
+Lead agent. Bounded handoff. Local model. Reviewed result.
+
+8
+00:00:25,317 --> 00:00:28,261
+This is an architecture concept, not a shipped feature.
+
+9
+00:00:28,501 --> 00:00:33,067
+The public v0.2.6 release supports Worker status only.
+
+10
+00:00:33,307 --> 00:00:36,485
+Host-side task and model handoff remain in development.
+
+11
+00:00:36,725 --> 00:00:39,264
+Follow Compute Relay for verified updates.

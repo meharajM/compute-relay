@@ -3,6 +3,7 @@
 > MIT-licensed desktop app and local stdio MCP server for connecting a coding agent to a Linux Worker over SSH. Match both computers and the instructions to the same version.
 
 - [Watch the 27-second GitHub and app walkthrough](https://meharajm.github.io/compute-relay/#video)
+- [Watch the AI handoff architecture concept](https://meharajm.github.io/compute-relay/#ai-handoff) — planned Mac-agent to local Linux-model flow; not shipped. Public v0.2.6 supports Worker status only.
 
 ## Select by capability
 

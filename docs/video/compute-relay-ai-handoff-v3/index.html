@@ -1,0 +1,44 @@
+<!doctype html><meta charset="utf-8"><title>Compute Relay • Local AI teammate concept</title>
+<style>body{margin:0;background:#142039}canvas{display:block;max-height:100vh;margin:auto}</style>
+<canvas width="1080" height="1920"></canvas><audio src="voice.wav"></audio>
+<script>
+const c=document.querySelector('canvas'),g=c.getContext('2d'),I={},N='#101c33',Y='#ffce43',W='#fff6de',T='#51e1bf',R='#ff633e',pi=Math.PI;
+const starts=[0,3.056,5.8347,9.5947,13.8667,18.0747,21.5787,25.3173,28.5013,33.3067,36.7253,39.5];
+const beats=[['ONE MAIN AGENT','LOCAL AI TEAMMATE?'],['CODEX OR CLAUDE','LEADS ON MAC'],['A FOCUSED TASK','SUMMARIZE FAILURES'],['COMPUTE RELAY','PAIRED HANDOFF'],['SMALL MODEL','RUNS ON LINUX'],['RESULT RETURNS','MAC REVIEWS'],['LEAD → TASK →','LOCAL ANSWER'],['ARCHITECTURE','CONCEPT ONLY'],['PUBLIC V0.2.6','STATUS ONLY'],['TASK HANDOFF','IN DEVELOPMENT'],['FOLLOW FOR','VERIFIED UPDATES']];
+const captions=['What if your coding agent had a local AI teammate?','Codex or Claude stays on your Mac as the lead.','It finds one focused job: summarize these test failures.','Compute Relay would pass that approved subtask to a paired Linux Worker.','A compact model runs locally on the Worker and returns a short result.','The Mac agent reviews the answer and chooses the next step.','Lead agent. Bounded handoff. Local model. Reviewed result.','This is an architecture concept, not a shipped feature.','The public v0.2.6 release supports Worker status only.','Host-side task and model handoff remain in development.','Follow Compute Relay for verified updates.'];
+const ready=Promise.all(['host','worker','pair','agent'].map(async k=>{const im=I[k]=new Image;im.src='assets/'+k+'.jpg';await im.decode()}));
+const {sin,cos}=Math,cl=x=>Math.min(1,Math.max(x,0)),ease=x=>1-(1-cl(x))**3;
+function box(x,y,w,h,r,color,l=0){g.beginPath();g.roundRect(x,y,w,h,r);g.fillStyle=color;g.fill();if(l){g.strokeStyle=N;g.lineWidth=l;g.stroke()}}
+function line(p,color=N,w=10){g.beginPath();p.forEach(([x,y],i)=>i?g.lineTo(x,y):g.moveTo(x,y));g.strokeStyle=color;g.lineWidth=w;g.stroke()}
+function dot(x,y,r,k){g.beginPath();g.arc(x,y,r,0,2*pi);g.fillStyle=k;g.fill()}
+function txt(s,x,y,size,col=N,max=880,font='Arial Black'){g.fillStyle=col;g.font='900 '+size+'px "'+font+'",sans-serif';g.textAlign='center';g.fillText(s,x,y,max)}
+function burst(x,y,r,t){g.save();g.translate(x,y);g.rotate(t);g.beginPath();for(let j=0;j<32;j++){const a=j*pi/16,rr=r*(j%2?.78:1);g.lineTo(rr*cos(a),rr*sin(a))}g.closePath();g.fillStyle=Y;g.fill();g.strokeStyle=N;g.lineWidth=10;g.stroke();g.restore()}
+function arrow(x1,y1,x2,y2,p,color=T){line([[x1,y1],[x2,y2]],color,13);const a=Math.atan2(y2-y1,x2-x1);g.save();g.translate(x2,y2);g.rotate(a);line([[0,0],[-38,-22],[-38,22],[0,0]],color,13);g.restore();dot(x1+(x2-x1)*p,y1+(y2-y1)*p,18,Y)}
+function badge(s,x,y,w,color=Y){box(x-w/2,y-34,w,68,28,color,7);txt(s,x,y+10,26,N,w-28,'Arial')}
+function laptop(x,y,s,worker,t){g.save();g.translate(x,y+8*sin(t*4));g.scale(s,s);box(-330,-245,660,440,34,N);box(-314,-229,628,408,25,worker?'#15394a':'#152545',9);dot(0,-219,6,Y);box(-394,189,788,52,24,W,10);line([[-60,203],[60,203]],N,8);
+if(worker){box(-117,-115,234,160,28,T,8);txt('LOCAL',0,-52,35,N,205,'Arial');txt('AI',0,-7,71,N,145);for(let j=0;j<5;j++)box(-200+j*101,99,77,22,7,j<2+Math.floor(t*2)%4?Y:'#416278')}
+else{box(-235,-150,470,76,23,W,6);txt('CODEX  /  CLAUDE',0,-99,31,N,420,'Arial');box(-203,-42,406,102,22,T,6);txt('LEAD AGENT',0,20,37,N,375,'Arial');for(let j=0;j<3;j++)dot(-54+j*54,117,11,[R,Y,T][j])}g.restore()}
+function relay(x,y,s=1,t=0){g.save();g.translate(x,y);g.scale(s,s);box(-278,-121,556,242,38,N);box(-264,-107,528,214,31,T,9);txt('COMPUTE',0,-17,37,N,450,'Arial');txt('RELAY',0,44,52,N,450);g.save();g.translate(210,-65);g.rotate(t*.5);g.beginPath();g.arc(0,0,31,0,2*pi);g.strokeStyle=N;g.lineWidth=9;g.stroke();box(-17,-5,34,42,7,N);g.restore();g.restore()}
+function shot(k,x,y,w,h,label){box(x-8,y-8,w+16,h+16,30,W,8);g.save();g.beginPath();g.roundRect(x,y,w,h,22);g.clip();const im=I[k],scale=Math.min(w/im.width,h/im.height),iw=im.width*scale,ih=im.height*scale;g.drawImage(im,x+(w-iw)/2,y+(h-ih)/2,iw,ih);g.restore();badge(label,x+w/2,y-30,Math.min(400,w-20),Y)}
+function cap(text){g.font='900 47px "Arial Black"';const words=text.split(' '),rows=[];let row='';for(const word of words){const n=row?row+' '+word:word;if(g.measureText(n).width>860&&row){rows.push(row);row=word}else row=n}if(row)rows.push(row);const h=rows.length*62+42,y=1508;box(68,y,944,h,25,N);rows.forEach((s,i)=>txt(s,540,y+57+i*62,47,W,866))}
+function flow(t,reverse=false){const p=ease(t*1.1);badge('MAC  /  LEAD',540,554,396,T);laptop(540,752,.56,false,t);relay(540,1014,.75,t);badge('LINUX WORKER',540,1274,436,Y);box(422,1322,236,108,25,T,8);txt('LOCAL AI',540,1388,32,N,210,'Arial');if(reverse)arrow(765,1320,765,696,p,R);else arrow(315,782,315,1320,p,T)}
+function draw(t){let i=starts.findIndex(v=>t<v)-1;if(i<0)i=starts.length-2;const age=t-starts[i];g.lineCap='round';g.lineJoin='round';box(0,0,1080,1920,0,[R,T,Y,W,T,R,Y,R,W,Y,T][i]);g.globalAlpha=.1;for(let x=-30;x<1120;x+=38)for(let y=-30;y<1940;y+=38)dot(x+(y%2)*13,y+(t*13)%38,2.5,N);g.globalAlpha=1;
+g.save();g.translate(534,181);g.rotate(-.025);box(-347,-45,694,69,30,N);txt('COMPUTE RELAY  /  AI HANDOFF CONCEPT',0,1,25,W,655,'Arial');g.restore();
+g.save();g.translate(530,370+16*(1-ease(age*4)));g.rotate(-.03+.008*sin(age*2));txt(beats[i][0],0,-10,81,N,940);txt(beats[i][1],0,94,95,N,950);g.restore();
+if(i===0){laptop(525,960,.82,false,t);laptop(525,1260,.35,true,t);arrow(520,1075,520,1195,ease(age*1.2),T);badge('LOCAL SUB-AGENT  /  CONCEPT',540,1450,660,Y)}
+if(i===1){shot('host',112,660,270,465,'HOST UI  /  TODAY');laptop(708,930,.52,false,t);badge('LARGE CODING AGENT',700,1264,520,T)}
+if(i===2){laptop(525,819,.58,false,t);box(119,1080,842,244,38,N);badge('EXAMPLE SUBTASK',540,1058,400,Y);txt('Summarize these test failures',540,1201,42,W,770,'Arial');arrow(540,1336,540,1420,ease(age*1.3),T)}
+if(i===3){shot('pair',137,660,260,440,'PAIRING UI  /  TODAY');relay(700,821,.72,t);arrow(704,1005,704,1217,ease(age*1.3),T);laptop(705,1418,.39,true,t);badge('PLANNED TASK ROUTE',705,1132,496,R)}
+if(i===4){shot('worker',94,650,265,455,'WORKER UI  /  TODAY');laptop(696,934,.51,true,t);badge('COMPACT LOCAL MODEL',704,1204,550,T);for(let j=0;j<4;j++)dot(538+j*74,1360+12*sin(age*5+j),11,[Y,R,T,W][j])}
+if(i===5){laptop(540,801,.46,true,t);box(155,1033,770,203,35,W,8);badge('EXAMPLE RESULT',540,1014,390,Y);txt('3 failures share 1 cause',540,1147,42,N,700,'Arial');arrow(744,1322,744,672,ease(age*1.1),R);badge('MAC AGENT REVIEWS',540,1400,530,T)}
+if(i===6)flow(age,false);
+if(i===7){burst(540,935,318+10*sin(t*5),t*.12);box(118,770,844,350,48,N);txt('DESIGN PREVIEW',540,892,50,T,750,'Arial');txt('NOT SHIPPED',540,1002,83,W,790);txt('Task + model handoff is in development.',540,1431,31,N,860,'Arial')}
+if(i===8){shot('host',133,673,235,406,'CURRENT HOST UI');box(432,700,528,388,35,W,8);txt('PUBLIC',696,786,33,N,430,'Arial');txt('V0.2.6',696,875,70,N,430);box(487,939,418,88,25,T,6);txt('WORKER STATUS ONLY',696,995,26,N,385,'Arial')}
+if(i===9){box(110,755,860,376,42,N);txt('HOST TASK + MODEL',540,888,45,T,790,'Arial');txt('HANDOFF',540,978,77,W,790);badge('IN DEVELOPMENT',540,1070,480,Y);txt('The proposed flow returns a bounded text result.',540,1368,30,N,850,'Arial')}
+if(i===10){laptop(520,746,.43,false,t);relay(520,1020,.55,t);box(105,1202,870,108,30,N);txt('meharajM / compute-relay',540,1270,39,W,810,'Courier New');txt('OPEN SOURCE  •  APP TOUR  •  SETUP',540,1393,25,N,840,'Arial')}
+cap(captions[i]);
+if(i===7||i===8){box(80,1697,920,74,20,N);txt(i===7?'ARCHITECTURE CONCEPT  /  NOT SHIPPED':'PUBLIC RELEASE  /  STATUS ONLY',540,1747,27,Y,880,'Arial')}
+box(120,1825,840,10,5,'#101c3350');box(120,1825,840*t/39.5,10,5,N)
+}
+ready.then(()=>draw(0));c.onclick=()=>{const a=document.querySelector('audio');a.play();function frame(){draw(a.currentTime);if(!a.ended)requestAnimationFrame(frame)}frame()}
+</script>

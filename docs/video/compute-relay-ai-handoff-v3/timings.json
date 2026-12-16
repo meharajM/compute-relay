@@ -1,0 +1,57 @@
+[
+  {
+    "start": 0.0,
+    "end": 2.816,
+    "text": "What if your coding agent had a local AI teammate?"
+  },
+  {
+    "start": 3.056,
+    "end": 5.594666666666667,
+    "text": "Codex or Claude stays on your Mac as the lead."
+  },
+  {
+    "start": 5.834666666666667,
+    "end": 9.354666666666667,
+    "text": "It finds one focused job: summarize these test failures."
+  },
+  {
+    "start": 9.594666666666667,
+    "end": 13.626666666666667,
+    "text": "Compute Relay would pass that approved subtask to a paired Linux Worker."
+  },
+  {
+    "start": 13.866666666666667,
+    "end": 17.834666666666667,
+    "text": "A compact model runs locally on the Worker and returns a short result."
+  },
+  {
+    "start": 18.074666666666666,
+    "end": 21.338666666666665,
+    "text": "The Mac agent reviews the answer and chooses the next step."
+  },
+  {
+    "start": 21.578666666666663,
+    "end": 25.07733333333333,
+    "text": "Lead agent. Bounded handoff. Local model. Reviewed result."
+  },
+  {
+    "start": 25.317333333333327,
+    "end": 28.261333333333326,
+    "text": "This is an architecture concept, not a shipped feature."
+  },
+  {
+    "start": 28.501333333333324,
+    "end": 33.066666666666656,
+    "text": "The public v0.2.6 release supports Worker status only."
+  },
+  {
+    "start": 33.30666666666666,
+    "end": 36.48533333333332,
+    "text": "Host-side task and model handoff remain in development."
+  },
+  {
+    "start": 36.725333333333325,
+    "end": 39.26399999999999,
+    "text": "Follow Compute Relay for verified updates."
+  }
+]
