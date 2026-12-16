@@ -45,13 +45,13 @@ h2{font-size:2rem}
 small{font:700 .82rem ui-monospace,monospace;letter-spacing:.07em;text-transform:uppercase;color:#00665f}
 .button{display:inline-block;padding:.8rem 1.35rem;background:#ff873a;color:#132039;text-decoration:none;font-weight:bold;border:2px solid;border-radius:.55rem;box-shadow:3px 3px;margin:.5rem 0}
 .button:hover{background:#ffa569}
-blockquote{margin:1rem 0;border-left:4px solid #ff873a;padding-left:1rem;font:italic 1.35rem/1.45 Georgia,serif}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#132039;color:#fffbf2;padding:1rem;border-radius:.5rem;font-size:.93rem}li+li{margin-top:.7rem}blockquote{margin:1rem 0;border-left:4px solid #ff873a;padding-left:1rem;font:italic 1.35rem/1.45 Georgia,serif}
 footer{border:0;font-size:.95rem}
 @media(max-width:800px){section,.hero{grid-template-columns:1fr;gap:2rem;padding:2rem 0}header,nav,footer{gap:.85rem;font-size:.94rem}img{width:98%;margin-bottom:.5rem}}
 </style>
 </head>
 <body>
-<header><b>Compute Relay</b><nav><a href="#versions">Versions</a><a href="llms.txt">Agent guide</a><a href="https://github.com/meharajM/compute-relay">GitHub ↗</a></nav></header>
+<header><b>Compute Relay</b><nav><a href="#setup">Setup</a><a href="#versions">Versions</a><a href="llms.txt">Agent guide</a><a href="https://github.com/meharajM/compute-relay">GitHub ↗</a></nav></header>
 <main>
 <section class="hero">
 <div>
@@ -68,7 +68,7 @@ footer{border:0;font-size:.95rem}
 <h2>Run builds and tests</h2>
 <p>Install the matching apps on an Apple silicon Mac and a Debian or Ubuntu amd64 computer. Start the Linux Worker, pair it from the Host and compare the SSH fingerprints.</p>
 <p><strong>Only pair trusted machines.</strong> The Host can read and edit files and run commands with the selected Linux account’s SSH privileges.</p>
-<a href="https://github.com/meharajM/compute-relay/releases/tag/v0.2.6">Download v0.2.6</a> · <a href="https://github.com/meharajM/compute-relay/blob/v0.2.6/README.md#quick-start">Follow the setup guide</a>
+<a href="https://github.com/meharajM/compute-relay/releases/tag/v0.2.6">Download v0.2.6</a> · <a href="https://github.com/meharajM/compute-relay#public-release-v026">Follow the setup guide</a>
 </article>
 <article>
 <small>Source preview · v0.2.14</small>
@@ -76,6 +76,27 @@ footer{border:0;font-size:.95rem}
 <p>Pair a macOS or Linux Host with a Linux Worker using a dedicated key. Compare the five digits on both screens and approve the Host on the Worker.</p>
 <p><strong>Status only.</strong> The preview reports CPU load, memory and disk space. It cannot run commands, edit files or run models. Public installers use the broader permissions described above.</p>
 <a href="https://github.com/meharajM/compute-relay/blob/main/docs/getting-started-0.2.14-preview.md">Read preview setup and limitations</a>
+</article>
+</section>
+<section id="setup" aria-label="Set up Compute Relay">
+<article>
+<small>Quick start · v0.2.6</small>
+<h2>Use your Linux toolchain</h2>
+<p>Keep CPU-heavy tests off your Mac and use the packages already installed on Linux. Only your Mac needs a Codex login.</p>
+<ol>
+<li>Install v0.2.6 on both computers. Start the Linux Worker and note its SSH fingerprint.</li>
+<li>Start the Mac Host, choose Pair Worker and compare fingerprints. Stop if they differ.</li>
+<li>Use the agent prompt or the <a href="https://github.com/meharajM/compute-relay#set-up-codex-on-a-mac">Mac setup commands</a> to connect Codex. Restart Codex after registration.</li>
+<li>Check Worker status before requesting a test run. Verify that the agent has <code>remote_exec</code> access.</li>
+</ol>
+</article>
+<article>
+<small>Copy into Codex</small>
+<h2>Let your agent check first</h2>
+<p>Read https://meharajm.github.io/compute-relay/llms.txt and check for Compute Relay on this Mac. If already paired, check Worker status and report whether remote execution is available. If missing, prepare the v0.2.6 Mac CLI and skill for Linux tests. Ask me for the Worker address and pause for SSH approval. Never replace an existing setup. After pairing, verify the connection and wait for my test command.</p>
+<p>After setup, check the connection from your Mac.</p>
+<pre><code>"$HOME/.local/bin/compute-handoff" doctor &amp;&amp;
+"$HOME/.local/bin/compute-handoff" status</code></pre>
 </article>
 </section>
 <section aria-label="Example prompts">

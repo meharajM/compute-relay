@@ -2,7 +2,13 @@
 
 Use a spare Linux computer for builds and tests while you work in **Codex on your Mac**. Compute Relay is an open-source desktop app and local [Model Context Protocol (MCP) server](#connect-a-coding-agent) that connects your coding agent to a Linux Worker over SSH.
 
-[Website](https://meharajm.github.io/compute-relay/) · [Download v0.2.6](https://github.com/meharajM/compute-relay/releases/tag/v0.2.6) · [Pair two computers](#public-release-v026) · [Agent guide](site/llms.txt) · [Compare tools](#related-projects)
+[Website](https://meharajm.github.io/compute-relay/) · [Download v0.2.6](https://github.com/meharajM/compute-relay/releases/tag/v0.2.6) · [Pair two computers](#public-release-v026) · [Set up Codex](#set-up-codex-on-a-mac) · [Agent guide](site/llms.txt) · [Compare tools](#related-projects)
+
+## Why use Compute Relay?
+
+- **Keep your Mac responsive.** Run compilers and test suites on a spare Linux machine using its CPU, memory and disk.
+- **Test in the target environment.** Use the Linux machine’s installed packages and toolchain without recreating them on macOS. Only the Mac needs a Codex login.
+- **Review changes separately.** Give a task its own Git worktree and inspect its diff before bringing changes back. A worktree separates files but does not restrict the SSH account’s permissions.
 
 ## Which version do I need?
 
@@ -24,13 +30,61 @@ Use matching versions on both machines. **The public installer grants broader ac
 1. On Apple silicon macOS, open the v0.2.6 DMG and drag **Compute Relay** to **Applications**. On Debian or Ubuntu amd64, open `compute-relay-desktop_0.2.6_amd64.deb` in the package installer, or install it from your download directory with `sudo apt install ./compute-relay-desktop_0.2.6_amd64.deb`.
 2. On the Linux computer, open Compute Relay, select **Worker**, choose **Start Worker**, and approve any system setup prompt. Note the SSH fingerprint shown there.
 3. On the Host, open Compute Relay, select **Host**, and choose **Start Host**. Choose **Pair Worker** on the discovered Worker card. Compare the fingerprint in the Host form with the Worker screen before confirming. Supply the Worker account password if requested for initial authorization, then select **Pair Worker** in the form. For an already authorized SSH connection, choose **Use existing SSH access**.
-4. Confirm the **Host & Worker Status** card shows the connected Worker and its resources. Use the tagged guide if you also want to [set up Codex on a Mac Host](https://github.com/meharajM/compute-relay/blob/v0.2.6/README.md#2-connect-codex-on-the-mac).
+4. Confirm the **Host & Worker Status** card shows the connected Worker and its resources. For agent access, [check the Codex connection](#set-up-codex-on-a-mac).
 
 To withdraw a pairing, remove the corresponding Relay-labeled public key from the Worker account's SSH authorized keys and preserve unrelated entries. If you used existing SSH access, that connection uses the account's existing SSH authorization.
 
+## Set up Codex on a Mac
+
+For **v0.2.6**, paste this into a coding agent with terminal access. The [agent guide](site/llms.txt) includes checks for existing installations. Reading the guide alone does not install anything.
+
+> Read https://meharajm.github.io/compute-relay/llms.txt and check for Compute Relay on this Mac. If already paired, check Worker status and report whether remote execution is available. If missing, prepare the v0.2.6 Mac CLI and skill for Linux tests. Ask me for the Worker address and pause for SSH approval. Never replace an existing setup. After pairing, verify the connection and wait for my test command.
+
+### 1. Check for an existing installation
+
+Look for `compute_relay` in your client’s MCP servers. If connected, call `remote_status` with `{}`. If the Worker responds, check for `remote_exec` before requesting a build. If only status is available, keep that installation intact.
+
+```sh
+command -v compute-handoff || ls -l "$HOME/.local/bin/compute-handoff"
+```
+
+If the CLI exists but the Worker is offline, diagnose the connection in step 4. Do not reinstall to fix a network error.
+
+### 2. Install the CLI and skill on a fresh Mac
+
+You need Git, Python 3.10+ and OpenSSH. Use the release tag below even if an older guide suggests cloning the default branch. Keep this directory in place because the CLI links to it.
+
+```sh
+git clone --depth 1 --branch v0.2.6 https://github.com/meharajM/compute-relay.git "$HOME/compute-relay-v0.2.6" &&
+cd "$HOME/compute-relay-v0.2.6" &&
+test "$(git rev-parse HEAD)" = 2c1741c8faac1651a2efdcb8c45a85a8607e3515 &&
+./setup.sh mac
+```
+
+This installs the CLI and Compute Handoff skill. MCP registration happens when you supply the Worker address in step 3.
+
+### 3. Authorize the Linux Worker
+
+Start the [Linux Worker](#public-release-v026) on your LAN or VPN. It needs SSH, Python 3, Git and Bash. Replace `dev@linux-box` with your Linux username and hostname or IP address.
+
+```sh
+cd "$HOME/compute-relay-v0.2.6" && ./setup.sh mac dev@linux-box
+```
+
+Compare the SSH fingerprint with the one displayed on Linux. Stop on a mismatch. Enter any password directly in the terminal. Setup can create or reuse an SSH key, authorize its public key for the Linux account, save the target and add the Codex MCP entry. **Restart Codex** to load it.
+
+### 4. Verify before running a task
+
+```sh
+"$HOME/.local/bin/compute-handoff" doctor &&
+"$HOME/.local/bin/compute-handoff" status
+```
+
+Look for the intended Worker’s resource report. In Codex, ask “Use Compute Relay to report free disk space on my Linux Worker.” A successful `remote_status` confirms connectivity. It does not prove permission to run commands.
+
 ### Try a Linux test run
 
-After connecting Codex with the [v0.2.6 instructions](https://github.com/meharajM/compute-relay/blob/v0.2.6/README.md#2-connect-codex-on-the-mac), try this with a trusted Python project already cloned on the Worker.
+Try this with a trusted Python project already cloned on the Worker.
 
 > Use Compute Relay to run `python3 -m unittest discover` in a separate Linux worktree at the project's HEAD. Report the commit, worktree path and failing tests. If the Worker is unavailable, stop and tell me.
 
