@@ -6,6 +6,10 @@ Use a spare Linux computer for builds and tests while you work in **Codex on you
 
 [Download v0.2.6](https://github.com/meharajM/compute-relay/releases/tag/v0.2.6) · [Pair two computers](#public-release-v026) · [Set up Codex](#set-up-codex-on-a-mac) · [Agent guide](site/llms.txt) · [Compare tools](#related-projects)
 
+## Watch the short
+
+[Watch the Compute Relay Short on YouTube](https://youtube.com/shorts/p929arEFUkw) or [play the demo on the project website](https://meharajm.github.io/compute-relay/#video) to see how Codex can use a Linux Worker for tests. [Download the MP4](site/media/compute-relay-short.mp4) · [Video source and publishing details](docs/video/compute-relay-short/README.md)
+
 ## Why use Compute Relay?
 
 - **Keep your Mac responsive.** Run compilers and test suites on a spare Linux machine using its CPU, memory and disk.
