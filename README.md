@@ -6,13 +6,9 @@ Use a spare Linux computer for builds and tests while you work in **Codex on you
 
 [Download v0.2.6](https://github.com/meharajM/compute-relay/releases/tag/v0.2.6) · [Pair two computers](#public-release-v026) · [Set up Codex](#set-up-codex-on-a-mac) · [Agent guide](site/llms.txt) · [Compare tools](#related-projects)
 
-## AI handoff architecture concept
+## Watch the short
 
-[Watch the proposed Mac-to-Linux AI handoff](https://meharajm.github.io/compute-relay/#ai-handoff) or [download the concept video](site/media/compute-relay-ai-handoff-v3.mp4). It illustrates Codex or Claude on the Mac delegating a focused task to a small local model on a paired Linux Worker, then reviewing the result. **This is a design concept, not a shipped feature:** public v0.2.6 supports Worker status only, and Host task/model handoff remains in development. [Source, captions and YouTube metadata](docs/video/compute-relay-ai-handoff-v3/README.md)
-
-## Watch the app walkthrough
-
-[Watch the Compute Relay app walkthrough](https://meharajm.github.io/compute-relay/#video) or [download the MP4](site/media/compute-relay-short-v2.mp4). It features the GitHub repository, v0.2.6 Host and Worker screens, fingerprint pairing and Codex setup. [Source and publishing details](docs/video/compute-relay-short-v2/README.md) · [Previous Short](https://youtube.com/shorts/p929arEFUkw)
+[Watch the new Compute Relay Short on the project website](https://meharajm.github.io/compute-relay/#video) or [download the MP4](site/media/compute-relay-short-v2.mp4). It features the GitHub repository, v0.2.6 Host and Worker screens, fingerprint pairing, Codex integration and an illustrative test result. [Source and publishing details](docs/video/compute-relay-short-v2/README.md) · [Previous Short](https://youtube.com/shorts/p929arEFUkw)
 
 ## Why use Compute Relay?
 

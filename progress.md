@@ -3,8 +3,8 @@
 ## Discovery and video — 2026-12-16
 
 - The README and project site link to the current v0.2.6 setup and agent guide. GitHub's repository description and topics cover Codex, MCP, Linux, SSH and remote development; Pages is active on `gh-pages`.
-- Added the 27-second app walkthrough and a 39-second AI-handoff architecture concept. Both are on the project site with posters and English captions. The new concept labels the local-model handoff as planned and states that public v0.2.6 is status-only.
-- YouTube upload remains open because browser access is disabled. Titles, descriptions, hashtags and tags are prepared in the corresponding `docs/video/` source notes.
+- Added a 27-second vertical short featuring the repository, Host and Worker UI, fingerprint pairing and Codex flow. The website serves the MP4 with a poster and English captions. The sample test output is labeled EXAMPLE.
+- YouTube upload remains open. Title, description, hashtags and tags are prepared in `docs/video/compute-relay-short-v2/README.md`.
 
 **Goal** — Deliver a macOS and Linux desktop app for individual developers to choose Host or Worker on either machine, set up packages and SSH through graphical authorization, pair over LAN/existing VPN, and start or stop work without terminal commands.
 
