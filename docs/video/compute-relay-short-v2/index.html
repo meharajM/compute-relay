@@ -1,0 +1,51 @@
+<!doctype html><meta charset="utf-8"><title>Compute Relay • Second shift</title>
+<style>body{margin:0;background:#142039}canvas{display:block;max-height:100vh;margin:auto}</style>
+<canvas width="1080" height="1920"></canvas><audio src="voice.wav"></audio>
+<script>
+const c=document.querySelector('canvas'),g=c.getContext('2d'),a=document.querySelector('audio'),I={},N='#101c33',Y='#ffce43',W='#fff6de',T='#51e1bf',R='#ff633e',pi=Math.PI;
+const ready=Promise.all(['repo','worker','host','pair','agent'].map(async k=>{let i=I[k]=new Image;i.src='assets/'+k+'.jpg';await i.decode()}))
+const {sin,cos}=Math,cl=x=>Math.min(1,Math.max(x,0)),ease=x=>1-(1-cl(x))**3;
+function box(x,y,w,h,r,color,l=0){g.beginPath();g.roundRect(x,y,w,h,r);g.fillStyle=color;g.fill();if(l){g.strokeStyle=N;g.lineWidth=l;g.stroke()}}
+function line(points,color=N,w=10){g.beginPath();points.forEach(([x,y],i)=>i?g.lineTo(x,y):g.moveTo(x,y));g.strokeStyle=color;g.lineWidth=w;g.stroke()}
+function dot(x,y,r,k){g.beginPath();g.arc(x,y,r,0,2*pi);g.fillStyle=k;g.fill()}
+function txt(s,x,y,size,col=N,max=830,font='Arial Black'){g.fillStyle=col;g.font='900 '+size+'px "'+font+'",sans-serif';g.textAlign='center';g.fillText(s,x,y,max)}
+function burst(x,y,r,f){g.save();g.translate(x,y);g.rotate(f);g.beginPath();for(let i=0;i<32;i++){let a=i*pi/16,b=r*(i%2?.79:1);g.lineTo(b*cos(a),b*sin(a))}g.closePath();g.fillStyle=Y;g.fill();g.strokeStyle=N;g.lineWidth=10;g.stroke();g.restore()}
+function laptop(x,y,s,mode,t){
+g.save();g.translate(x,y+10*sin(t*5));g.rotate(.045*sin(t*4));g.scale(s,s);
+box(-345,-236,690,450,40,N);box(-345,-252,690,450,40,W,13);box(-319,-226,638,394,24,N);dot(0,-238,6,N);
+box(-405,177,810,55,24,W,13);box(-70,177,140,18,9,N);
+if(mode===0){for(let j of [-1,1]){line([[j*166,-112],[j*80,-72],[j*166,-36]],R,26);for(let i=0;i<3;i++){let h=(t*180+75*i)%100;g.globalAlpha=.72*(1-h/260);line([[j*(110+i*67),-275-h],[j*(125+i*67),-301-h],[j*(105+i*67),-336-h]],N,12)}}g.globalAlpha=1;line([[-82,62],[-51,35],[-22,60],[9,37],[45,60],[77,38]],W,17);for(let j=0;j<8;j++)box(-198+50*j,103,42,26,6,j<5+Math.floor(t*3)?R:'#344763')}
+else if(mode===1){line([[-250,-92],[250,-92]],T,12);for(let j of [-1,1]){box(j*111-92,-99,184,116,40,T);line([[j*111-46,-38],[j*111-8,-75]],W,10)}g.beginPath();g.arc(0,18,66,.2,pi-.2);g.strokeStyle=W;g.lineWidth=14;g.stroke();for(let j=0;j<3;j++)txt('Z',212+j*50,-260-j*32+15*sin(5*t+j),54+15*j,N)}
+else{for(let j of [-1,1])box(j*115-21,-110,42,92,21,T);g.beginPath();g.arc(0,0,91,.12,pi-.12);g.strokeStyle=T;g.lineWidth=19;g.stroke()}
+g.restore()}
+function pointer(x,y){g.save();g.translate(x,y);g.rotate(-.22);g.beginPath();for(let p of [[0,0],[5,84],[26,64],[42,104],[64,93],[46,56],[78,53]])g.lineTo(...p);g.closePath();g.fillStyle=Y;g.fill();g.strokeStyle=N;g.lineWidth=7;g.stroke();g.restore()}
+function shot(k,age,sy,h,px,py,z=1.1){
+let w=932,x=74,y=655,dh=w*h/620,m=1+(z-1)*ease(age*.96),fx=px/620*w,fy=(py-sy)/620*w;
+box(x+10,y+18,w,dh,32,N);g.save();box(x,y,w,dh,32,W,12);g.clip();g.translate(x+fx,y+fy);g.scale(m,m);g.drawImage(I[k],0,sy*2,1240,h*2,-fx,-fy,w,dh);g.restore();
+let u=ease((age-.1)/.69);if(k!=='repo'){let X=x+fx,Y=y+fy;g.strokeStyle=R;g.lineWidth=10;g.beginPath();g.ellipse(X,Y,111,54,-.1,0,pi*2*ease((age-.41)*2));g.stroke();pointer(X+20+140*(1-u),Y+12+187*(1-u))}
+}
+function draw(t){
+g.lineCap='round';g.lineJoin='round';
+let i=[1.63,4.56,5.72,9.21,10.62,12.13,14.97,16.92,18.62,20.32,21.99,24.19,28].findIndex(x=>t<x),q=t-[0,1.63,4.56,5.72,9.21,10.62,12.13,14.97,16.92,18.62,20.32,21.99,24.19][i];
+let bg=[R,T,Y,W,T,Y,W,Y,T,W,Y,T,W][i];box(0,0,1080,1920,0,bg);
+g.globalAlpha=.11;for(let x=-40;x<1120;x+=35)for(let y=-40;y<1960;y+=35)dot(x+(y%2)*14,y+(t*12)%35,2.8,N);g.globalAlpha=1;
+g.save();g.translate(521,240);g.rotate(-.038);box(-248,-48,496,73,33,N);txt('●  COMPUTE RELAY    /    0.2.6',0,1,27,W,452,'Arial');g.restore();
+let words=[['MAC RUNNING','HOT?'],['LINUX LAPTOP','ON VACATION?'],['GIVE IT','A JOB.'],['GET IT ON','GITHUB.'],['LINUX','START WORKER'],['MAC','START HOST'],['CHECK BOTH','FINGERPRINTS'],['WHO GETS','ACCESS?'],['CONNECT','CODEX.'],['ONE','REQUEST.'],['LINUX GETS','TO WORK.'],['BACK ON','YOUR MAC.'],['COMPUTE','RELAY.']][i];
+g.save();g.translate(512,454+35*(1-ease(q*5)));g.rotate(-.035+.012*sin(q*3));txt(words[0],0,-26,104,N,831);txt(words[1],0,113,144,N,847);g.restore();
+if(i<3){burst(525,942,350+13*sin(t*6),t*.15);laptop(520,961,.93+.05*sin(q*4),i,t);if(i===1){dot(245,744,94,Y);line([[248,758],[302,939]],N,12);g.beginPath();g.arc(248,758,138,pi,2*pi);g.fillStyle=R;g.fill();g.strokeStyle=N;g.lineWidth=10;g.stroke();line([[110,758],[386,758]],N,10)}}
+if(i===3)shot('repo',q,36+ease(q/3)*33,410,253,195,1.015);
+if(i===4||i===5)shot(i===4?'worker':'host',q,0,366,521,248,1.045);
+if(i===6)shot('pair',q,0,233,129,107,1.015);
+if(i===7)shot('pair',q,0,250,526,108,1.06);
+if(i===8)shot('agent',q,97,274,253,229,1.025);
+if(i===6||i===7||i===8){txt(i===6?'Match the SSH fingerprints.':i===7?'Linux account permissions apply.':'Restart Codex after setup.',508,1194,43,N,820,'Arial')}
+if(i===9){box(100,703,844,404,44,N);txt('CODEX    /    MAC',520,792,32,T,700,'Courier New');let s='Run my tests on Linux.';txt(s.slice(0,Math.floor(q*24))+(q<1?'▍':''),520,933,59,W,768);box(345,1038,350,110,55,T,10);txt('SEND   ↗',520,1111,46);pointer(770-164*ease(q),1250-140*ease(q))}
+if(i===10||i===11){let u=t-20.32;box(86,668,870,532,39,N);for(let j=0;j<3;j++)dot(144+j*38,722,11,[R,Y,T][j]);txt('EXAMPLE   /   '+(i===10?'LINUX':'CODEX ON MAC'),560,738,30,W,530,'Courier New');txt('$ python3 -m unittest',520,866,55,W,780,'Courier New');for(let j=0;j<12;j++)box(150+j*62,936,49,67,9,u>.108*j?T:'#30405b');if(u>1.36){txt('12 passed',515,1128,82,T);for(let j=0;j<36;j++){let f=(u-1.36)*.62,ang=2*pi*j/36;g.save();g.translate(527+sin(ang)*(350+200*f),944+cos(ang)*(320+220*f)+190*f*f);g.rotate(ang+u*4);box(-8,-18,16,36,3,[R,T,W,Y][j%4]);g.restore()}}}
+if(i===12){laptop(504,880,.77,2,t);box(86,1134,870,133,30,N);txt('meharajM/compute-relay',521,1222,52,W,795,'Courier New')}
+let cap=[['Your Mac is running hot.'],q<1.56?['That old Linux laptop?']:['Still on vacation.'],['Give it a job.'],q<1.88?['Grab Compute Relay','on GitHub.']:['Choose the public release.'],['Start Worker on Linux.'],['Start Host on your Mac.'],['Compare SSH fingerprints','before pairing.'],['Only use a trusted account.'],['Connect Codex, then ask…'],['“Run my tests on Linux.”'],['The laptop does the work.'],['You get the results,','right where you code.'],['Search GitHub for','Compute Relay.']][i];
+cap.forEach((v,j)=>{let y=1400+j*83;g.font='900 51px "Arial Black"';let w=Math.min(866,g.measureText(v).width+54);box(510-w/2,y-62,w,85,14,N);txt(v,510,y,51,j?Y:W,w-40)});
+if(i>=4&&i<=8)txt('RELEASE UI   /   SAMPLE DEVICES',510,1315,25,N,710,'Courier New');
+box(106,1568,813,10,5,'#0e19382b');box(106,1568,Math.max(1,813*t/27.16),10,5,N);
+}
+ready.then(()=>draw(0));c.onclick=()=>{a.play();function frame(){draw(a.currentTime);if(!a.ended)requestAnimationFrame(frame)}frame()}
+</script>

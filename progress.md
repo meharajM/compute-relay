@@ -1,5 +1,11 @@
 # Compute Relay no-terminal setup
 
+## Discovery and video — 2026-12-16
+
+- The README and project site link to the current v0.2.6 setup and agent guide. GitHub's repository description and topics cover Codex, MCP, Linux, SSH and remote development; Pages is active on `gh-pages`.
+- Added a 27-second vertical short featuring the repository, Host and Worker UI, fingerprint pairing and Codex flow. The website serves the MP4 with a poster and English captions. The sample test output is labeled EXAMPLE.
+- YouTube upload remains open. Title, description, hashtags and tags are prepared in `docs/video/compute-relay-short-v2/README.md`.
+
 **Goal** — Deliver a macOS and Linux desktop app for individual developers to choose Host or Worker on either machine, set up packages and SSH through graphical authorization, pair over LAN/existing VPN, and start or stop work without terminal commands.
 
 **Current staged availability** — macOS and Linux Hosts with Linux Workers only. Mac and Android Termux Worker roles are unavailable until their credential and sandbox brokers exist. The broader product goal of both roles on both desktop OSes remains future work. System OpenSSH, existing keys/settings preserved, LAN/existing VPN, guided setup, and accessible desktop UI remain project goals.

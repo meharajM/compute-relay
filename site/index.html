@@ -12,6 +12,10 @@
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://meharajm.github.io/compute-relay/">
 <meta property="og:image" content="https://raw.githubusercontent.com/meharajM/compute-relay/main/docs/images/compute-relay-overview.png">
+<meta property="og:video" content="https://meharajm.github.io/compute-relay/media/compute-relay-short-v2.mp4">
+<meta property="og:video:type" content="video/mp4">
+<meta property="og:video:width" content="1080">
+<meta property="og:video:height" content="1920">
 <meta name="twitter:card" content="summary_large_image">
 <script type="application/ld+json">
 {
@@ -25,6 +29,19 @@
   "license":"https://github.com/meharajM/compute-relay/blob/main/LICENSE",
   "downloadUrl":"https://github.com/meharajM/compute-relay/releases/tag/v0.2.6",
   "description":"Desktop app and local MCP server for running Linux builds and tests from Codex on a Mac over SSH."
+}
+</script>
+<script type="application/ld+json">
+{
+  "@context":"https://schema.org",
+  "@type":"VideoObject",
+  "name":"Compute Relay: Run Linux Tests from Codex on Mac",
+  "description":"A short tour of the Compute Relay GitHub repository, Host and Worker app screens, SSH fingerprint pairing and Codex setup.",
+  "thumbnailUrl":"https://meharajm.github.io/compute-relay/media/compute-relay-short-v2.jpg",
+  "uploadDate":"2026-12-16",
+  "duration":"PT27S",
+  "contentUrl":"https://meharajm.github.io/compute-relay/media/compute-relay-short-v2.mp4",
+  "inLanguage":"en"
 }
 </script>
 <style>
@@ -45,13 +62,15 @@ h2{font-size:2rem}
 small{font:700 .82rem ui-monospace,monospace;letter-spacing:.07em;text-transform:uppercase;color:#00665f}
 .button{display:inline-block;padding:.8rem 1.35rem;background:#ff873a;color:#132039;text-decoration:none;font-weight:bold;border:2px solid;border-radius:.55rem;box-shadow:3px 3px;margin:.5rem 0}
 .button:hover{background:#ffa569}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#132039;color:#fffbf2;padding:1rem;border-radius:.5rem;font-size:.93rem}li+li{margin-top:.7rem}video{display:block;width:min(100%,320px);max-height:570px;border-radius:1rem;background:#132039;box-shadow:4px 4px #132039}blockquote{margin:1rem 0;border-left:4px solid #ff873a;padding-left:1rem;font:italic 1.35rem/1.45 Georgia,serif}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#132039;color:#fffbf2;padding:1rem;border-radius:.5rem;font-size:.93rem}li+li{margin-top:.7rem}blockquote{margin:1rem 0;border-left:4px solid #ff873a;padding-left:1rem;font:italic 1.35rem/1.45 Georgia,serif}
+.video-frame{width:min(100%,370px);aspect-ratio:9/16;justify-self:center;overflow:hidden;background:#132039;border:2px solid;border-radius:1rem;box-shadow:5px 6px;transform:rotate(-1deg)}
+video{width:100%;height:100%;display:block;object-fit:cover}
 footer{border:0;font-size:.95rem}
 @media(max-width:800px){section,.hero{grid-template-columns:1fr;gap:2rem;padding:2rem 0}header,nav,footer{gap:.85rem;font-size:.94rem}img{width:98%;margin-bottom:.5rem}}
 </style>
 </head>
 <body>
-<header><b>Compute Relay</b><nav><a href="#video">Watch</a><a href="#setup">Setup</a><a href="#versions">Versions</a><a href="llms.txt">Agent guide</a><a href="https://github.com/meharajM/compute-relay">GitHub ↗</a></nav></header>
+<header><b>Compute Relay</b><nav><a href="#video">Video</a><a href="#setup">Setup</a><a href="#versions">Versions</a><a href="llms.txt">Agent guide</a><a href="https://github.com/meharajM/compute-relay">GitHub ↗</a></nav></header>
 <main>
 <section class="hero">
 <div>
@@ -62,17 +81,19 @@ footer{border:0;font-size:.95rem}
 </div>
 <img src="https://raw.githubusercontent.com/meharajM/compute-relay/main/docs/images/compute-relay-overview.png" width="1752" height="897" alt="A developer at the Host laptop and a robot at the Linux Worker connected by an encrypted link">
 </section>
-<section id="video" aria-label="Watch the Compute Relay short">
+<section id="video" aria-label="Compute Relay video">
 <article>
-<small>Video · 27 seconds</small>
-<h2>See Compute Relay in action</h2>
-<p>See how a Mac Host connects to a Linux Worker over SSH, how to review a test run, and what permissions the public release grants.</p>
-<p><a href="https://youtube.com/shorts/p929arEFUkw">Watch on YouTube ↗</a> · <a href="#setup">Follow the setup steps</a> · <a href="media/compute-relay-short.mp4">Open the MP4</a></p>
+<small>27-second tour · v0.2.6</small>
+<h2>See the repo, pairing and app</h2>
+<p>Follow the GitHub release into the Host and Worker screens, compare SSH fingerprints, connect Codex and see an example test run.</p>
+<p><a class="button" href="media/compute-relay-short-v2.mp4" download>Download the short ↓</a></p>
+<p>Read the <a href="https://github.com/meharajM/compute-relay/tree/main/docs/video/compute-relay-short-v2">video source, captions and publishing notes</a>.</p>
 </article>
-<video controls playsinline preload="metadata" aria-label="Compute Relay video demo" poster="media/compute-relay-short.jpg">
-<source src="media/compute-relay-short.mp4" type="video/mp4">
-<a href="media/compute-relay-short.mp4">Download the video</a>
-</video>
+<div class="video-frame"><video controls playsinline preload="metadata" poster="media/compute-relay-short-v2.jpg" aria-label="Compute Relay short showing GitHub, the desktop app, Worker pairing and Codex integration">
+<source src="media/compute-relay-short-v2.mp4" type="video/mp4">
+<track kind="captions" srclang="en" label="English" src="media/compute-relay-short-v2.vtt" default>
+Your browser does not support embedded video. <a href="media/compute-relay-short-v2.mp4">Download the MP4</a>.
+</video></div>
 </section>
 <section id="versions" aria-label="Compare versions">
 <article>

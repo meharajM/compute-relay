@@ -8,7 +8,7 @@ Use a spare Linux computer for builds and tests while you work in **Codex on you
 
 ## Watch the short
 
-[Watch the Compute Relay Short on YouTube](https://youtube.com/shorts/p929arEFUkw) or [play the demo on the project website](https://meharajm.github.io/compute-relay/#video) to see how Codex can use a Linux Worker for tests. [Download the MP4](site/media/compute-relay-short.mp4) · [Video source and publishing details](docs/video/compute-relay-short/README.md)
+[Watch the new Compute Relay Short on the project website](https://meharajm.github.io/compute-relay/#video) or [download the MP4](site/media/compute-relay-short-v2.mp4). It features the GitHub repository, v0.2.6 Host and Worker screens, fingerprint pairing, Codex integration and an illustrative test result. [Source and publishing details](docs/video/compute-relay-short-v2/README.md) · [Previous Short](https://youtube.com/shorts/p929arEFUkw)
 
 ## Why use Compute Relay?
 
