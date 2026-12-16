@@ -6,6 +6,10 @@ Use a spare Linux computer for builds and tests while you work in **Codex on you
 
 [Download v0.2.6](https://github.com/meharajM/compute-relay/releases/tag/v0.2.6) · [AI handoff overview](https://meharajm.github.io/compute-relay/#ai-handoff) · [Pair two computers](#public-release-v026) · [Set up Codex](#set-up-codex-on-a-mac) · [Agent guide](site/llms.txt) · [Compare tools](#related-projects)
 
+## Watch the videos
+
+[Watch the GitHub and app walkthrough](https://meharajm.github.io/compute-relay/#video) to see the public release repository, Host and Worker screens, fingerprint pairing and Codex setup. The site also has an [illustrated local AI handoff overview](https://meharajm.github.io/compute-relay/#ai-handoff), with links to the [source branch](https://github.com/meharajM/compute-relay/tree/codex/worker-isolation-design) and [implementation plan](plans/compact-model-handoff.md). The AI video is an animation; the source handoff has not passed two-computer hardware acceptance and is not in the public installers.
+
 ## Why use Compute Relay?
 
 - **Keep your Mac responsive.** Run compilers and test suites on a spare Linux machine using its CPU, memory and disk.

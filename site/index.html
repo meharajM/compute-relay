@@ -3,15 +3,19 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Compute Relay · Run Linux tests from Codex on Mac over SSH</title>
-<meta name="description" content="Connect a Mac coding agent to a Linux Worker with Compute Relay. Explore secure pairing, local model handoff, setup and source preview limits.">
+<title>Compute Relay · Linux compute and local AI handoff</title>
+<meta name="description" content="Pair a Mac coding agent with a Linux Worker over SSH for builds, tests and approved local AI text handoff. Compare versions, security limits, setup steps and walkthrough videos.">
 <link rel="canonical" href="https://meharajm.github.io/compute-relay/">
 <link rel="alternate" type="text/plain" title="Agent guide" href="llms.txt">
-<meta property="og:title" content="Compute Relay · Linux builds and tests from your Mac">
-<meta property="og:description" content="Pair a Linux computer with a Mac coding agent. See the public release, source preview and illustrated local model handoff.">
+<meta property="og:title" content="Compute Relay · Local AI handoff from Mac to Linux">
+<meta property="og:description" content="Watch the illustrated Mac lead-agent → Compute Relay → Linux local model → Mac review workflow. Source preview; not included in the public installers.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://meharajm.github.io/compute-relay/">
-<meta property="og:image" content="https://raw.githubusercontent.com/meharajM/compute-relay/main/docs/images/compute-relay-overview.png">
+<meta property="og:image" content="https://meharajm.github.io/compute-relay/media/compute-relay-ai-handoff-v4.jpg">
+<meta property="og:video" content="https://meharajm.github.io/compute-relay/media/compute-relay-ai-handoff-v4.mp4">
+<meta property="og:video:type" content="video/mp4">
+<meta property="og:video:width" content="1080">
+<meta property="og:video:height" content="1920">
 <meta name="twitter:card" content="summary_large_image">
 <script type="application/ld+json">
 {
@@ -27,6 +31,32 @@
   "description":"Desktop app and local MCP server for running Linux builds and tests from Codex on a Mac over SSH."
 }
 </script>
+<script type="application/ld+json">
+{
+  "@context":"https://schema.org",
+  "@type":"VideoObject",
+  "name":"Compute Relay: Run Linux Tests from Codex on Mac",
+  "description":"A short tour of the Compute Relay GitHub repository, Host and Worker app screens, SSH fingerprint pairing and Codex setup.",
+  "thumbnailUrl":"https://meharajm.github.io/compute-relay/media/compute-relay-short-v2.jpg",
+  "uploadDate":"2026-12-16",
+  "duration":"PT27.2S",
+  "contentUrl":"https://meharajm.github.io/compute-relay/media/compute-relay-short-v2.mp4",
+  "inLanguage":"en"
+}
+</script>
+<script type="application/ld+json">
+{
+  "@context":"https://schema.org",
+  "@type":"VideoObject",
+  "name":"Compute Relay: Local AI Handoff from Mac to Linux",
+  "description":"Illustrated overview of a Mac lead agent sending approved text through Compute Relay to a local model on a paired Linux Worker. Source preview; not a live recording or installer feature.",
+  "thumbnailUrl":"https://meharajm.github.io/compute-relay/media/compute-relay-ai-handoff-v4.jpg",
+  "uploadDate":"2026-12-17",
+  "duration":"PT27.4S",
+  "contentUrl":"https://meharajm.github.io/compute-relay/media/compute-relay-ai-handoff-v4.mp4",
+  "inLanguage":"en"
+}
+</script>
 <style>
 *{box-sizing:border-box}
 body{margin:auto;width:min(1140px,90%);background:#fffbf2;color:#132039;font:1.06rem/1.55 system-ui,sans-serif}
@@ -39,7 +69,6 @@ header b:before{content:"";display:inline-block;width:.65em;height:.65em;border-
 section{display:grid;grid-template-columns:1fr 1fr;gap:5%;padding:3.4rem 0;border-bottom:1px solid #132039}
 .hero{align-items:center;grid-template-columns: .95fr 1.05fr}
 img{width:100%;height:auto;border-radius:1rem;transform:rotate(2deg);border:2px solid;box-shadow:5px 6px}
-video{display:block;width:100%;height:auto;border:2px solid #132039;border-radius:1rem;box-shadow:5px 6px;background:#132039}
 h1,h2{line-height:1.04;letter-spacing:-.055em;margin:.7rem 0;text-wrap:balance}
 h1{font-size:clamp(2.8rem,5.2vw,4.5rem)}
 h2{font-size:2rem}
@@ -47,12 +76,14 @@ small{font:700 .82rem ui-monospace,monospace;letter-spacing:.07em;text-transform
 .button{display:inline-block;padding:.8rem 1.35rem;background:#ff873a;color:#132039;text-decoration:none;font-weight:bold;border:2px solid;border-radius:.55rem;box-shadow:3px 3px;margin:.5rem 0}
 .button:hover{background:#ffa569}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#132039;color:#fffbf2;padding:1rem;border-radius:.5rem;font-size:.93rem}li+li{margin-top:.7rem}blockquote{margin:1rem 0;border-left:4px solid #ff873a;padding-left:1rem;font:italic 1.35rem/1.45 Georgia,serif}
+.video-frame{width:min(100%,370px);aspect-ratio:9/16;justify-self:center;overflow:hidden;background:#132039;border:2px solid;border-radius:1rem;box-shadow:5px 6px;transform:rotate(-1deg)}
+video{width:100%;height:100%;display:block;object-fit:cover}
 footer{border:0;font-size:.95rem}
 @media(max-width:800px){section,.hero{grid-template-columns:1fr;gap:2rem;padding:2rem 0}header,nav,footer{gap:.85rem;font-size:.94rem}img{width:98%;margin-bottom:.5rem}}
 </style>
 </head>
 <body>
-<header><b>Compute Relay</b><nav><a href="#setup">Setup</a><a href="#versions">Versions</a><a href="#ai-handoff">AI handoff</a><a href="llms.txt">Agent guide</a><a href="https://github.com/meharajM/compute-relay">GitHub ↗</a></nav></header>
+<header><b>Compute Relay</b><nav><a href="#video">App tour</a><a href="#ai-handoff">AI handoff</a><a href="#setup">Setup</a><a href="#versions">Versions</a><a href="llms.txt">Agent guide</a><a href="https://github.com/meharajM/compute-relay">GitHub ↗</a></nav></header>
 <main>
 <section class="hero">
 <div>
@@ -62,6 +93,36 @@ footer{border:0;font-size:.95rem}
 <a class="button" href="#versions">Choose your version ↓</a>
 </div>
 <img src="https://raw.githubusercontent.com/meharajM/compute-relay/main/docs/images/compute-relay-overview.png" width="1752" height="897" alt="A developer at the Host laptop and a robot at the Linux Worker connected by an encrypted link">
+</section>
+<section id="video" aria-label="Compute Relay video">
+<article>
+<small>27-second tour · v0.2.6</small>
+<h2>See the repo, pairing and app</h2>
+<p>Follow the GitHub release into the Host and Worker screens, compare SSH fingerprints, connect Codex and see an example test run.</p>
+<p><a class="button" href="media/compute-relay-short-v2.mp4" download>Download the short ↓</a></p>
+<p>Read the <a href="https://github.com/meharajM/compute-relay/tree/main/docs/video/compute-relay-short-v2">video source, captions and publishing notes</a>.</p>
+</article>
+<div class="video-frame"><video controls playsinline preload="metadata" poster="media/compute-relay-short-v2.jpg" aria-label="Compute Relay short showing GitHub, the desktop app, Worker pairing and Codex integration">
+<source src="media/compute-relay-short-v2.mp4" type="video/mp4">
+<track kind="captions" srclang="en" label="English" src="media/compute-relay-short-v2.vtt" default>
+Your browser does not support embedded video. <a href="media/compute-relay-short-v2.mp4">Download the MP4</a>.
+</video></div>
+</section>
+<section id="ai-handoff" aria-label="Local AI handoff overview">
+<article>
+<small>Illustrated workflow · local AI</small>
+<h2>Your Mac leads. Linux lends a model.</h2>
+<p>See the Host agent send a small, approved text excerpt through Compute Relay to a local model on the paired Linux Worker, then review the answer on the Mac. The workflow keeps the model on Linux and leaves the coding decision with the Host agent.</p>
+<p>This is an animated overview with a simplified interface, not a live screen recording. The text handoff is implemented in the current source branch, but has not passed installed two-computer acceptance and is not included in the public installers.</p>
+<p><a class="button" href="https://github.com/meharajM/compute-relay/tree/codex/worker-isolation-design">View the source branch ↗</a></p>
+<p><a href="https://github.com/meharajM/compute-relay/blob/codex/worker-isolation-design/plans/compact-model-handoff.md">Implementation and hardware acceptance plan</a> · <a href="https://github.com/meharajM/compute-relay">Compute Relay repository</a></p>
+<p><a href="media/compute-relay-ai-handoff-v4.mp4" download>Download the illustrated overview</a></p>
+</article>
+<div class="video-frame"><video controls playsinline preload="metadata" poster="media/compute-relay-ai-handoff-v4.jpg" aria-label="Illustrated Mac to Linux local model handoff">
+<source src="media/compute-relay-ai-handoff-v4.mp4" type="video/mp4">
+<track kind="captions" srclang="en" label="English" src="media/compute-relay-ai-handoff-v4.vtt" default>
+Your browser does not support embedded video. <a href="media/compute-relay-ai-handoff-v4.mp4">Download the MP4</a>.
+</video></div>
 </section>
 <section id="versions" aria-label="Compare versions">
 <article>
@@ -77,22 +138,6 @@ footer{border:0;font-size:.95rem}
 <p>Pair a macOS or Linux Host with a Linux Worker using a dedicated key. Compare the five digits on both screens and approve the Host on the Worker.</p>
 <p><strong>Status only.</strong> The preview reports CPU load, memory and disk space. It cannot run commands, edit files or run models. Public installers use the broader permissions described above.</p>
 <a href="https://github.com/meharajM/compute-relay/blob/main/docs/getting-started-0.2.14-preview.md">Read preview setup and limitations</a>
-</article>
-</section>
-<section id="ai-handoff" aria-label="Local AI handoff overview">
-<article>
-<small>Illustrated workflow · local AI</small>
-<h2>Your Mac leads. Linux lends a model.</h2>
-<p>See the Host agent send a small, approved text excerpt through Compute Relay to a local model on the paired Linux Worker, then review the answer on the Mac. The workflow keeps the model on Linux and leaves the coding decision with the Host agent.</p>
-<p>This is an animated overview with a simplified interface, not a live screen recording. The text handoff exists in the current source branch, but has not passed installed two-computer acceptance and is not part of the public installers.</p>
-<p><a href="https://github.com/meharajM/compute-relay/blob/codex/worker-isolation-design/plans/compact-model-handoff.md">Implementation plan</a> · <a href="https://github.com/meharajM/compute-relay/tree/codex/worker-isolation-design">Source branch</a> · <a href="https://github.com/meharajM/compute-relay">Compute Relay repository</a></p>
-</article>
-<article>
-<video controls preload="metadata" poster="media/compute-relay-ai-handoff-v4.jpg" aria-label="Illustrated Mac to Linux local model handoff">
-<source src="media/compute-relay-ai-handoff-v4.mp4" type="video/mp4">
-<track kind="captions" src="media/compute-relay-ai-handoff-v4.vtt" srclang="en" label="English" default>
-Your browser does not support embedded video. <a href="media/compute-relay-ai-handoff-v4.mp4">Open the video</a>.
-</video>
 </article>
 </section>
 <section id="setup" aria-label="Set up Compute Relay">
