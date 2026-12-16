@@ -2,7 +2,9 @@
 
 Use a spare Linux computer for builds and tests while you work in **Codex on your Mac**. Compute Relay is an open-source desktop app and local [Model Context Protocol (MCP) server](#connect-a-coding-agent) that connects your coding agent to a Linux Worker over SSH.
 
-[Website](https://meharajm.github.io/compute-relay/) · [Download v0.2.6](https://github.com/meharajM/compute-relay/releases/tag/v0.2.6) · [Pair two computers](#public-release-v026) · [Set up Codex](#set-up-codex-on-a-mac) · [Agent guide](site/llms.txt) · [Compare tools](#related-projects)
+**[Visit the Compute Relay website](https://meharajm.github.io/compute-relay/)** for the [step-by-step setup guide and a prompt to paste into Codex](https://meharajm.github.io/compute-relay/#setup).
+
+[Download v0.2.6](https://github.com/meharajM/compute-relay/releases/tag/v0.2.6) · [Pair two computers](#public-release-v026) · [Set up Codex](#set-up-codex-on-a-mac) · [Agent guide](site/llms.txt) · [Compare tools](#related-projects)
 
 ## Why use Compute Relay?
 
