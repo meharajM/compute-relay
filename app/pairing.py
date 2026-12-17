@@ -27,6 +27,10 @@ _FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{20,50}\Z")
 KEYSCAN_OUTPUT_BYTES = 16 * 1024
 
 
+class WorkerSSHUnavailable(ValueError):
+    """The advertised Worker could not provide an SSH host key."""
+
+
 def ssh_directory(home: Path | None = None) -> Path:
     home = Path(home or Path.home())
     directory = home / ".local" / "share" / "compute-relay" / "ssh"
@@ -178,7 +182,9 @@ def _scan_host_key(host: str, port: int, expected: str) -> str:
             if remaining <= 0:
                 stop()
                 process.wait()
-                raise subprocess.TimeoutExpired(command, 10)
+                raise WorkerSSHUnavailable(
+                    f"SSH at {host}:{port} did not respond. Check that the Worker is running and reachable from this Host."
+                )
             for key, _ in selector.select(remaining):
                 try:
                     chunk = os.read(key.fileobj.fileno(), 4096)
@@ -194,7 +200,12 @@ def _scan_host_key(host: str, port: int, expected: str) -> str:
                     process.wait()
                     raise ValueError("Worker host-key scan exceeded its output limit.")
                 output[key.fileobj].extend(chunk)
-        return_code = process.wait(timeout=max(0, deadline - time.monotonic()))
+        try:
+            return_code = process.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired as error:
+            raise WorkerSSHUnavailable(
+                f"SSH at {host}:{port} did not respond. Check that the Worker is running and reachable from this Host."
+            ) from error
     except BaseException:
         if process.poll() is None:
             stop()
@@ -207,15 +218,21 @@ def _scan_host_key(host: str, port: int, expected: str) -> str:
                 stream.close()
     stdout = bytes(output[process.stdout]).decode("utf-8", errors="replace")
     if return_code:
-        returncode_error = bytes(output[process.stderr]).decode("utf-8", errors="replace")[-1000:]
-        raise ValueError(returncode_error.strip() or "Could not read the Worker SSH host key.")
+        raise WorkerSSHUnavailable(
+            f"Could not read the Worker's Ed25519 SSH key at {host}:{port}. "
+            "Check that Worker is running and its SSH port is reachable from this Host."
+        )
+    found_key = False
     for line in stdout.splitlines():
         fields = line.split()
         if len(fields) != 3 or fields[1] != "ssh-ed25519":
             continue
+        found_key = True
         if hmac.compare_digest(_fingerprint(" ".join(fields[1:])), expected):
             host_field = host if port == 22 else f"[{host}]:{port}"
             return f"{host_field} {fields[1]} {fields[2]}"
+    if not found_key:
+        raise WorkerSSHUnavailable(f"SSH at {host}:{port} did not return an Ed25519 host key. Check the Worker SSH service.")
     raise ValueError("The Worker SSH fingerprint does not match its screen. Check the address and compare again.")
 
 
@@ -284,6 +301,8 @@ def prepare_worker_pairing(host: str, port: int, expected_fingerprint: str, conf
             atomic_write_json(config_path, current, mode=0o600)
         return True, {**host_identity, "host_fingerprint": host_identity["fingerprint"],
                       "host": host, "ssh_port": port, "fingerprint": expected_fingerprint}
+    except WorkerSSHUnavailable as error:
+        return False, {"error": str(error), "code": "worker_ssh_unavailable"}
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return False, str(error) or "Could not prepare a Relay pairing."
 

@@ -302,7 +302,8 @@ class DesktopBackendSecurityTests(unittest.TestCase):
         self.assertIn("Worker mode is unavailable on this platform", relay_app.HTML)
         self.assertIn("approved Relay credentials remain authorized for worker.status until explicitly revoked here", relay_app.HTML)
         self.assertIn('id="hostVerifyStep"', relay_app.HTML)
-        self.assertIn("Send pairing request", relay_app.HTML)
+        self.assertIn("Pair Worker", relay_app.HTML)
+        self.assertNotIn("Send pairing request", relay_app.HTML)
         self.assertNotIn("Eight-digit code", relay_app.HTML)
         self.assertIn("Check that the five-digit code matches the Host screen", relay_app.HTML)
         self.assertIn('id="pairingStatus" class="pair-status" role="status" aria-live="polite"', relay_app.HTML)
@@ -381,11 +382,14 @@ function element() {
     addEventListener(name, callback) { this[name] = callback; }};
 }
 const document = {getElementById(id) { return elements[id] ||= element(); }, createElement: element};
-let pairingDraftRevision = 0;
+let pairingDraftRevision = 0, pairingBusy = false, activePairButton = null;
+function setTimeout(callback) { queueMicrotask(callback); }
 const requests = [];
+let failures = 0, failureCode = '';
 async function api(path, options) {
   if (path === '/api/pair/review-code') return {commitment: 'test-commit', code: '00421'};
   requests.push([path, JSON.parse(options.body)]);
+  if (failures-- > 0) throw Object.assign(new Error('scan failed'), {code: failureCode, hostAddress: '192.0.2.9'});
   return {commitment: 'test-commit'};
 }
 """
@@ -394,18 +398,33 @@ async function check() {
 const list = element();
 const fingerprint = 'SHA256:' + 'A'.repeat(43);
 renderWorkerList(list, [{hostname: 'older', ip: '192.168.1.8', platform: 'Linux', ssh_port: 22, fingerprint}]);
+assert.match(list.children[0].children[0].children[1].textContent, /Pairing support not advertised/);
+assert.strictEqual(list.children[0].children[1].children[0].textContent, 'Update and reopen Compute Relay on the Worker');
+renderWorkerList(list, [{hostname: 'worker', ip: '192.168.1.8', platform: 'Linux', ssh_port: 22, fingerprint, credential_enrollment_protocol: 1}]);
 const [details, actions] = list.children[0].children;
-assert.match(details.children[1].textContent, /Pairing support not advertised/);
+assert.match(details.children[1].textContent, /192.168.1.8/);
 assert.strictEqual(actions.children[0].textContent, 'Pair Worker');
+failures = 2; failureCode = 'worker_ssh_unavailable';
 await actions.children[0].click();
-assert.strictEqual(elements.workerPairingStep.hidden, false);
-assert.match(elements.selectedWorkerIdentity.textContent, /older/);
-assert.deepStrictEqual(requests, [['/api/pair/request', {
+assert.strictEqual(elements.hostVerifyStep.hidden, false);
+assert.strictEqual(actions.children[0].textContent, 'Resend request');
+assert.strictEqual(requests.length, 3);
+assert.deepStrictEqual(requests[0], ['/api/pair/request', {
   host: '192.168.1.8', ssh_port: 22, fingerprint, confirmed: true, worker_platform: 'Linux',
-}]]);
+}]);
 await loadHostPairingCode();
 assert.strictEqual(elements.hostPairingCode.textContent, '00421');
 assert.strictEqual(elements.pairButton.disabled, true);
+failures = 1; failureCode = 'fingerprint_mismatch';
+await actions.children[0].click();
+assert.strictEqual(requests.length, 4);
+assert.strictEqual(elements.hostVerifyStep.hidden, true);
+assert.strictEqual(actions.children[0].textContent, 'Retry pairing');
+failures = 3; failureCode = 'worker_ssh_unavailable';
+await actions.children[0].click();
+assert.strictEqual(requests.length, 7);
+assert.match(elements.pairingStatus.textContent, /allow TCP 22.*192.0.2.9/);
+assert.strictEqual(pairingBusy, false);
 }
 check().catch(error => { console.error(error); process.exitCode = 1; });
 """
@@ -767,6 +786,8 @@ check().catch(error => { console.error(error); process.exitCode = 1; });
 
         with patch.dict(relay_app.STATE, {"mode": "host", "running": True}), \
                 patch.object(relay_app, "SCANNER") as scanner, \
+                patch.object(relay_app.host_session, "acquire", return_value=None), \
+                patch.object(relay_app.host_session, "release"), \
                 patch.object(relay_app, "persist_role_state") as persist, \
                 ThreadPoolExecutor(max_workers=2) as operations:
             scanner.stop.side_effect = stop_scanner

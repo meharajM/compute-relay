@@ -256,13 +256,9 @@ HTML = """<!doctype html>
       <div id="workerPicker" hidden>
       <div class="pairing-flow" aria-label="Pair a Linux Worker">
         <div id="workersList" class="muted">Scanning local network...</div>
-        <section class="pair-step" id="workerPairingStep" aria-label="Pair with the Worker" hidden>
-          <pre id="selectedWorkerIdentity" class="pair-status"></pre>
-          <input id="manualTarget" type="hidden" />
-          <input id="manualPort" type="hidden" />
-          <input id="pairFingerprint" type="hidden" />
-          <button type="button" class="primary" id="preparePairButton" onclick="prepareWorkerPairing()">Send pairing request</button>
-        </section>
+        <input id="manualTarget" type="hidden" />
+        <input id="manualPort" type="hidden" />
+        <input id="pairFingerprint" type="hidden" />
         <section class="pair-step" id="hostVerifyStep" aria-label="Approve on the Worker" hidden>
           <h3>Approve on the Worker</h3>
           <p class="muted">Open the pairing request on the Worker and compare the five-digit code on both screens.</p>
@@ -385,6 +381,7 @@ async function api(path, opts) {
     const body = response.body || {};
     const error = new Error(body.error || body.message || `Request failed (${response.status})`);
     error.code = body.code;
+    error.hostAddress = body.host_address;
     throw error;
   }
   return response.body;
@@ -610,6 +607,8 @@ async function toggleRole() {
   }
 }
 let pairingDraftRevision = 0;
+let pairingBusy = false;
+let activePairButton = null;
 let workerPickerOpen = false;
 let displayedWorkers = '';
 let pairingCommitment = null;
@@ -636,16 +635,16 @@ async function loadHostPairingCode() {
 }
 function resetWorkerPairingReview() {
   pairingDraftRevision++;
+  if (activePairButton) activePairButton.textContent = 'Pair Worker';
+  activePairButton = null;
   document.getElementById('workerApprovalConfirmation').checked = false;
   setPairingRequest(null);
-  document.getElementById('preparePairButton').textContent = 'Send pairing request';
 }
 function updateWorkerApprovalState() {
   document.getElementById('pairButton').disabled =
     !pairingCode || !document.getElementById('workerApprovalConfirmation').checked;
 }
 async function prepareWorkerPairing() {
-  const button = document.getElementById('preparePairButton');
   const status = document.getElementById('pairingStatus');
   const host = document.getElementById('manualTarget').value.trim();
   const port = Number(document.getElementById('manualPort').value);
@@ -653,26 +652,37 @@ async function prepareWorkerPairing() {
   document.getElementById('workerApprovalConfirmation').checked = false;
   setPairingRequest(null);
   const revision = pairingDraftRevision;
-  button.disabled = true;
   status.textContent = 'Checking the Worker fingerprint and sending the pairing request…';
-  try {
-    const result = await api('/api/pair/request', {
-      method: 'POST',
-      body: JSON.stringify({ host, ssh_port: port, fingerprint, confirmed: true, worker_platform: 'Linux' }),
-    });
-    if (revision !== pairingDraftRevision) return;
-    setPairingRequest(result.commitment);
-    loadHostPairingCode();
-    button.textContent = 'Resend pairing request';
-    status.textContent = 'Pairing request sent. Open Compute Relay on the Worker to review it.';
-  } catch (error) {
-    if (revision === pairingDraftRevision) status.textContent = `Could not prepare pairing: ${error.message}`;
-  } finally {
-    button.disabled = false;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const result = await api('/api/pair/request', {
+        method: 'POST',
+        body: JSON.stringify({ host, ssh_port: port, fingerprint, confirmed: true, worker_platform: 'Linux' }),
+      });
+      if (revision !== pairingDraftRevision) return false;
+      setPairingRequest(result.commitment);
+      loadHostPairingCode();
+      status.textContent = 'Pairing request sent. Open Compute Relay on the Worker to review it.';
+      return true;
+    } catch (error) {
+      if (revision !== pairingDraftRevision) return false;
+      if (error.code === 'worker_ssh_unavailable' && attempt < 2) {
+        status.textContent = `SSH is not responding at ${host}:${port}. Retrying automatically…`;
+        await new Promise(resolve => setTimeout(resolve, 2000));
+        if (revision !== pairingDraftRevision) return false;
+        continue;
+      }
+      const help = error.code === 'worker_ssh_unavailable' && error.hostAddress
+        ? ` If the Worker firewall blocks SSH, allow TCP ${port} from this Host (${error.hostAddress}).`
+        : '';
+      status.textContent = `Could not prepare pairing: ${error.message}${help}`;
+      return false;
+    }
   }
+  return false;
 }
-async function preparePair(host, port, fingerprint, platform, hostname) {
-  if (document.getElementById('preparePairButton').disabled) return;
+async function preparePair(host, port, fingerprint, platform, button) {
+  if (pairingBusy) return;
   if (platform !== 'Linux') {
     document.getElementById('pairingStatus').textContent = 'Choose a Linux Worker to pair with this Host.';
     return;
@@ -681,9 +691,18 @@ async function preparePair(host, port, fingerprint, platform, hostname) {
   document.getElementById('manualTarget').value = host;
   document.getElementById('manualPort').value = String(port);
   document.getElementById('pairFingerprint').value = /^SHA256:[A-Za-z0-9+/]{20,50}$/.test(fingerprint) ? fingerprint : '';
-  document.getElementById('workerPairingStep').hidden = false;
-  document.getElementById('selectedWorkerIdentity').textContent = hostname;
-  await prepareWorkerPairing();
+  pairingBusy = true;
+  if (activePairButton && activePairButton !== button) activePairButton.textContent = 'Pair Worker';
+  activePairButton = button;
+  button.disabled = true;
+  button.textContent = 'Pairing…';
+  try {
+    const sent = await prepareWorkerPairing();
+    button.textContent = sent ? 'Resend request' : 'Retry pairing';
+  } finally {
+    pairingBusy = false;
+    button.disabled = false;
+  }
 }
 async function verifyWorkerPairing() {
   const button = document.getElementById('pairButton');
@@ -701,7 +720,6 @@ async function verifyWorkerPairing() {
     });
     if (revision !== pairingDraftRevision) return;
     workerPickerOpen = false;
-    document.getElementById('workerPairingStep').hidden = true;
     resetWorkerPairingReview();
     await refresh();
     status.textContent = result.message || 'Worker status verified. Keep Compute Relay running in Host mode to use worker.status.';
@@ -734,7 +752,7 @@ function appendWorkerCard(container, { hostname, subtitle, fingerprint, onPair, 
     button.type = 'button';
     button.className = 'primary';
     button.textContent = 'Pair Worker';
-    button.addEventListener('click', onPair);
+    button.addEventListener('click', () => onPair(button));
     actions.append(button);
   } else {
     const unavailable = document.createElement('span');
@@ -763,11 +781,11 @@ function renderWorkerList(container, workers) {
       hostname: worker.hostname,
       subtitle: `${String(worker.platform || 'Linux')} · ${worker.ip} · SSH ${port}${linuxWorker && !pairingSupported ? ' · Pairing support not advertised; check Worker approval screen' : ''}`,
       fingerprint: String(worker.fingerprint || 'unknown'),
-      onPair: linuxWorker
-        ? () => preparePair(worker.ip, port, String(worker.fingerprint || ''), worker.platform, worker.hostname)
+      onPair: linuxWorker && pairingSupported && /^SHA256:[A-Za-z0-9+/]{43}$/.test(worker.fingerprint || '')
+        ? button => preparePair(worker.ip, port, String(worker.fingerprint || ''), worker.platform, button)
         : null,
       unavailableText: linuxWorker
-        ? 'Update and reopen Compute Relay on the Worker'
+        ? (pairingSupported ? 'Worker SSH fingerprint unavailable. Check SSH on the Worker.' : 'Update and reopen Compute Relay on the Worker')
         : 'Pairing requires a Linux Worker',
     });
   }
@@ -1252,8 +1270,6 @@ async function refresh() {
         document.getElementById('manualTarget').value = s.pairing_pending_host;
         document.getElementById('manualPort').value = String(s.pairing_pending_port || 22);
         document.getElementById('pairFingerprint').value = s.pairing_pending_fingerprint || '';
-        document.getElementById('workerPairingStep').hidden = false;
-        document.getElementById('selectedWorkerIdentity').textContent = s.pairing_pending_host;
         setPairingRequest(review.commitment);
       }
     }
@@ -2192,6 +2208,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     payload.get("worker_platform"),
                     config_path=CONFIG_PATH,
                 )
+                if not ok and isinstance(result, dict) and result.get("code") == "worker_ssh_unavailable":
+                    try:
+                        result["host_address"] = get_local_ip((payload["host"], payload["ssh_port"]))
+                    except (OSError, ValueError):
+                        pass
                 if path == "/api/pair/request" and ok:
                     try:
                         with ROLE_OPERATION_LOCK:

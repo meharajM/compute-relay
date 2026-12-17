@@ -1,5 +1,14 @@
 # Compute Relay no-terminal setup
 
+## Pairing flow clarification — 2026-12-17
+
+- Google Harness² evaluated the SSH scan timeout recovery task in an isolated snapshot: the selected patch passed its one configured check (14 focused tests). The applied timeout fix uses a deterministic child mock for cleanup coverage. The full local suite passed: 401 tests, 27 skipped.
+- Desktop version advanced to `0.2.16` for native package builds. Live pairing on the two machines remains unverified; the earlier LAN SSH timeout requires a reachable Worker SSH service.
+- The Host already discovers Workers from LAN broadcasts. The Worker card started pairing immediately, while a second button exposed the same request after failure. The source now keeps pairing and retry on the card.
+- The reported Worker appeared in discovery, but a connection from this Mac to its advertised SSH port timed out. The SSH key scan returned no key. Discovery alone does not establish SSH reachability. The source now identifies the address and port in the error and keeps fingerprint comparison and Worker approval.
+- The source retries an unavailable SSH key scan up to three times after the user selects Pair Worker. If it still fails, the message includes the Host address for a scoped firewall check. Fingerprint mismatches stop immediately.
+- The network cause remains unconfirmed. The Mac currently routes to the Worker from `192.168.29.199`. Check the Worker service, SSH listener and firewall or network route if the timeout persists. The revised source has not been installed on either machine.
+
 ## v0.2.15 release preparation — 2026-12-17
 
 - Bumped desktop package version and added an explicit Linux `pkexec` dependency. Native package smoke now checks the dependency and embedded resource manifest.

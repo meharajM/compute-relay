@@ -4,20 +4,20 @@ Use a spare Linux computer for builds and tests while you work in **Codex on you
 
 **[Visit the Compute Relay website](https://meharajm.github.io/compute-relay/)** for the [step-by-step setup guide and a prompt to paste into Codex](https://meharajm.github.io/compute-relay/#setup).
 
-## Install v0.2.15
+## Install v0.2.16
 
-[Download the macOS and Linux installers](https://github.com/meharajM/compute-relay/releases/tag/v0.2.15). Use matching versions on both computers.
+[Download the macOS and Linux installers](https://github.com/meharajM/compute-relay/releases/tag/v0.2.16). Use matching versions on both computers.
 
 - Apple silicon Mac: open the DMG and drag Compute Relay to Applications. The build is not notarized, so macOS may require approval in Privacy & Security.
 - Debian, Ubuntu or Linux Mint on amd64: open the DEB with your software installer. If its Install button does nothing, open a terminal in the download directory and run
 
   ```bash
-  sudo apt install ./compute-relay-desktop_0.2.15_amd64.deb
+  sudo apt install ./compute-relay-desktop_0.2.16_amd64.deb
   ```
 
 Open Compute Relay on Linux, select **Worker**, start it and approve the system authorization prompt. On the Mac select **Host**, start it, and pair using the matching five-digit codes. Local AI still requires an existing Magnitude installation and model. Full automatic AI provisioning and physical two-machine acceptance remain pending.
 
-The older instructions below describe the v0.2.6 public release and its broader SSH access. Use the v0.2.15 pairing flow for the restricted Worker.
+The older instructions below describe the v0.2.6 public release and its broader SSH access. Use the v0.2.16 pairing flow for the restricted Worker.
 
 [Download v0.2.6](https://github.com/meharajM/compute-relay/releases/tag/v0.2.6) · [AI handoff overview](https://meharajm.github.io/compute-relay/#ai-handoff) · [Pair two computers](#public-release-v026) · [Set up Codex](#set-up-codex-on-a-mac) · [Agent guide](site/llms.txt) · [Compare tools](#related-projects)
 

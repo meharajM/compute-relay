@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app import pairing
 
@@ -15,6 +15,27 @@ FINGERPRINT = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDE"
 
 
 class PairingTests(unittest.TestCase):
+    def test_scan_failure_is_retryable_but_fingerprint_mismatch_is_not(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary) / "config.json"
+            config.write_text('{"custom": "keep"}\n', encoding="utf-8")
+            for error, retryable in ((pairing.WorkerSSHUnavailable("SSH unavailable"), True),
+                                     (ValueError("fingerprint mismatch"), False)):
+                with self.subTest(error=error), \
+                        patch.object(pairing, "ensure_host_identity", return_value={"fingerprint": FINGERPRINT}), \
+                        patch.object(pairing, "_scan_host_key", side_effect=error), \
+                        patch.object(pairing, "_pin_host_key") as pin:
+                    ok, result = pairing.prepare_worker_pairing(
+                        "192.0.2.8", 22, FINGERPRINT, True, "Linux", config_path=config,
+                    )
+                    self.assertFalse(ok)
+                    if retryable:
+                        self.assertEqual(result, {"error": "SSH unavailable", "code": "worker_ssh_unavailable"})
+                    else:
+                        self.assertEqual(result, "fingerprint mismatch")
+                    pin.assert_not_called()
+                    self.assertEqual(json.loads(config.read_text(encoding="utf-8")), {"custom": "keep"})
+
     def test_keyscan_selector_failure_does_not_spawn_child(self):
         with patch.object(pairing.selectors, "DefaultSelector",
                           side_effect=OSError("selector unavailable")), \
@@ -23,6 +44,23 @@ class PairingTests(unittest.TestCase):
                 pairing._scan_host_key("192.0.2.8", 2222, FINGERPRINT)
 
         popen.assert_not_called()
+
+    def test_keyscan_closed_pipes_with_running_child_times_out(self):
+        streams = []
+        for _ in range(2):
+            read_fd, write_fd = os.pipe()
+            os.close(write_fd)
+            streams.append(os.fdopen(read_fd, "rb"))
+        process = Mock(stdout=streams[0], stderr=streams[1], pid=12345)
+        process.poll.return_value = None
+        process.wait.side_effect = [subprocess.TimeoutExpired("ssh-keyscan", 10), -9]
+        with patch.object(pairing.subprocess, "Popen", return_value=process), \
+                patch.object(pairing.os, "killpg") as killpg:
+            with self.assertRaisesRegex(pairing.WorkerSSHUnavailable, "did not respond"):
+                pairing._scan_host_key("192.0.2.8", 22, FINGERPRINT)
+        killpg.assert_called_once_with(12345, 9)
+        self.assertEqual(process.wait.call_count, 2)
+        self.assertTrue(all(stream.closed for stream in streams))
 
     @unittest.skipUnless(Path("/usr/bin/ssh-keygen").is_file(), "OpenSSH key generator is required")
     def test_prepare_generates_relay_key_pins_fingerprint_and_keeps_pairing_pending(self):
