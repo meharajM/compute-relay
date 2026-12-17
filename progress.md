@@ -1,5 +1,11 @@
 # Compute Relay no-terminal setup
 
+## v0.2.16 app and Worker connectivity check — 2026-12-17
+
+- Installed and launched the published Mac arm64 DMG. The app UI reports v0.2.16, its bundled build manifest verifies commit `ee18ca046f2f24a1d9aace367246270d48e58d65`, and the packaged Python backend is listening on loopback with an active Electron connection. The Host scanner is bound on UDP 45454.
+- The Linux Worker remains freshly discoverable and its MAC address resolves in the local ARP table, which confirms local network presence. TCP/22 from Mac `192.168.29.199` to Worker `192.168.29.126` times out; the Relay status request fails on the same SSH connection before authentication.
+- The app backend and Host discovery are running. Current evidence points to inbound Linux SSH reachability, such as the SSH listener or Linux firewall. It does not identify which one because SSH access is unavailable. Check the Linux console for SSH service and firewall state before retrying pairing.
+
 ## Pairing flow clarification — 2026-12-17
 
 - Google Harness² evaluated the SSH scan timeout recovery task in an isolated snapshot: the selected patch passed its one configured check (14 focused tests). The applied timeout fix uses a deterministic child mock for cleanup coverage. The full local suite passed: 401 tests, 27 skipped.
@@ -279,3 +285,12 @@ Published the narrated vertical demo to YouTube (p929arEFUkw), main (1124808), a
 **Goal** — Deliver a macOS and Linux desktop app for individual developers to choose Host or Worker on either machine, set up packages and SSH through graphical authorization, pair over LAN/existing VPN, and start or stop work without terminal commands.
 
 **Current staged availability** — macOS and Linux Hosts with Linux Workers only. Mac and Android Termux Worker roles are unavailable until their credential and sandbox brokers exist. The broader product goal of both roles on both desktop OSes remains future work. System OpenSSH, existing keys/settings preserved, LAN/existing VPN, guided setup, and accessible desktop UI remain project goals.
+
+## Local Docker verification — 2026-12-17
+
+- Tested source at `ee18ca046f2f24a1d9aace367246270d48e58d65` with the uncommitted SSH policy fix described below. Colima provided an x86_64 Linux Docker environment with Debian 12, Python 3.11 and OpenSSH 9.2.
+- The Mac Host source paired with the Docker Worker using a temporary SSH tunnel, an isolated Host home, a pinned Ed25519 host key and a real restricted Worker credential. The Host API returned live aggregate Worker status. Requests without the Host token and ungranted model requests were rejected, and a changed fingerprint was rejected.
+- A real UDP beacon and scanner exchanged a Linux Worker advertisement inside Docker and the scanner expired it after the beacon stopped. This does not establish discovery across the physical LAN.
+- The Linux suite ran 400 tests with one desktop accessibility test skipped because Xvfb and AT-SPI were unavailable. The remaining credential-loader test assumes a non-root user and passed separately as the container's normal user. Bubblewrap tests ran in a privileged container.
+- OpenSSH 9.2 reports `authorizedprincipalscommand none` when `TrustedUserCAKeys /dev/null` disables CA authentication. The helper now accepts that effective value only with the disabled CA source, and a regression test covers it. The updated helper passed its tests and validated a real OpenSSH configuration.
+- Docker did not verify the packaged desktop apps, graphical authorization, systemd service installation or restart, or the physical Linux machine. The SSH systemd state check was mocked for the container because it has no systemd manager. Verify those paths on installed artifacts before declaring a release ready.

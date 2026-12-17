@@ -560,11 +560,16 @@ def _validate_relay_sshd_policy(config_path, sshd):
                     effective.setdefault(key, []).extend(value.strip().lower().split())
                 else:
                     effective[key] = value.strip().lower()
+        principals_command_disabled = (
+            effective.get("authorizedprincipalscommand") == "none" and
+            effective.get("trustedusercakeys") == "/dev/null"
+        )
         mismatches = [
             f"{key}={effective.get(key, '<missing>')} (expected {value})"
             for key, value in SSHD_EFFECTIVE_POLICY.items()
-            if (sorted(set(effective.get(key, []))) != sorted(value.split()) if key == "acceptenv"
-                else effective.get(key) != value)
+            if not (key == "authorizedprincipalscommand" and principals_command_disabled) and
+            (sorted(set(effective.get(key, []))) != sorted(value.split()) if key == "acceptenv"
+             else effective.get(key) != value)
         ]
         if mismatches:
             raise RuntimeError("OpenSSH could not enforce Relay-only account policy: " + ", ".join(mismatches))

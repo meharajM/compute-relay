@@ -162,6 +162,13 @@ class LinuxWorkerHelperTests(unittest.TestCase):
             worker_helper._validate_relay_sshd_policy("/tmp/sshd_config", "/usr/sbin/sshd")
         self.assertEqual(run.call_count, 3)
 
+        disabled_principals_command = effective.replace(
+            "authorizedprincipalscommand /bin/false", "authorizedprincipalscommand none",
+        )
+        with patch.object(worker_helper, "_run_sshd_test",
+                          side_effect=["", "port 22\n", disabled_principals_command]):
+            worker_helper._validate_relay_sshd_policy("/tmp/sshd_config", "/usr/sbin/sshd")
+
         unsafe_effective = effective + "acceptenv LD_PRELOAD\n"
         with patch.object(
                 worker_helper, "_run_sshd_test",
