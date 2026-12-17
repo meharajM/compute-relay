@@ -2,7 +2,7 @@
 
 Implementation plan and agent handoff · Reviewed 17 December 2026
 
-**Keep [PR #3](https://github.com/meharajM/compute-relay/pull/3) in draft.** Source fixes for the reviewed renderer, permission, Host targeting, recovery and runtime issues are in the working tree. Packaging and live acceptance remain open. The owner deferred the paired Linux run and measurements. The [source review](#review-findings-and-work-order) and [Google Harness² workflow](#google-harness2-workflow) can proceed without that machine.
+**Source integrated into main at `688e0f1`.** The renderer, permission, Host targeting, recovery and runtime fixes passed macOS source checks. Packaging and live acceptance remain open. The owner deferred the paired Linux run and measurements. See the [source review](#review-findings-and-implementation-status) and [Google Harness² evaluation](#google-harness2-workflow).
 
 ## Outcome
 
@@ -39,7 +39,7 @@ The findings below refer to reviewed revision `144034f`. Source fixes are in the
 | Service readiness | Report permanent listener failure and release resources after client thread start failure. | A source regression covers listener and thread-start errors. Verify systemd restart on Linux. |
 | Discovery and stream | Allow eight seconds for discovery. Require a successful stream stop before completion and reject subsequent text. | Stream tests cover truncation and post-stop data. Confirm the installed Magnitude response contract and first-load timing. |
 
-The six conflicting files were reviewed against `origin/main`. The protocol and credential tests retain main's deadline coverage, with the branch's zero-deadline case retained. The current README and site keep both tours, and the video source files are restored. A Git merge commit is still needed to record ancestry and clear the PR's merge conflicts. Do not publish the working tree automatically.
+The six conflicting files were reviewed against `origin/main`. The protocol and credential tests retain main's deadline coverage, with the branch's zero-deadline case retained. The current README and site keep both tours, and the video source files are restored. Merge commit `688e0f1` records the main ancestry and reconciled files. The source is integrated; installed acceptance remains open.
 
 ## Google Harness2 workflow
 
@@ -168,7 +168,7 @@ The prior concept was removed from main and Pages. The pending action is native 
 
 | Order | Owner | Evidence to record |
 | --- | --- | --- |
-| 1 · Open | I + H + W | Record the integrated SHA, resolve all six conflicts, preserve the parser deadline and both sets of regression cases, close the review findings and reconcile versioned guidance. |
+| 1 · Source complete | I + H + W | Merge `688e0f1` reconciles main, preserves parser deadline coverage and includes the source fixes. |
 | 2 · Open | Independent reviewer | Attach evidence for the emitted renderer, Host, protocol, credential, socket, model, lifecycle and desktop cases. Record full Python discovery on macOS and Linux, the Linux sandbox job and all skips for the integrated SHA. Link any Harness² comparison separately, including rejected changes. |
 | 3 | Packaging owner | Build matching arm64 Mac and amd64 Linux artifacts. Record checksums, signing, notarization, Gatekeeper, installation, upgrade, running version, service identity and restart. Do not replace an existing installation without owner authorization. |
 | 4 · Deferred by owner | Hardware owner | When the paired Linux Worker is online again, verify installed paths, versions, SSH reachability and pinned identity. Reuse the pairing if valid. Compare five digits for a new pairing. With Magnitude on loopback, verify status before granting inference, exact inventory afterward, and the 401 journey from both desktop and a lead agent. Observe cancellation, revoke during generation, denial, independent status and service restart. |

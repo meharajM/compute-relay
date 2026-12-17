@@ -4,7 +4,7 @@
 ## Handoff hardening — 2026-12-17
 
 - Fixed the evaluated desktop script, retained uncertain permission state until removal, bound model submissions to the discovered Worker, and gated managed Host tools on a live process session. Changed grants invalidate earlier tasks. The Worker reports listener failure and rejects incomplete or post-stop generation streams.
-- Reconciled the six conflicting files against the local main reference. The current site retains both tours and the source files for the app walkthrough. A merge commit remains necessary to clear the PR's ancestry conflict.
+- Reconciled the six conflicting files against the local main reference. The current site retains both tours and the source files for the app walkthrough. Merge commit `688e0f1` integrated the changes into main.
 - macOS source verification passed 362 Python tests with 27 skips. Electron JavaScript syntax, shell syntax and whitespace checks passed. The tests use mocks and temporary files. Linux, installed packages, real Magnitude generation and two-machine acceptance remain deferred.
 - The isolated Harness² desktop-startup evaluation completed. Baseline and selected patches both passed applicability, evaluated JavaScript and model-render checks. No improvement over baseline was established. The compact-model plan records the run and review. See [the plan](plans/compact-model-handoff.md) for remaining release gates.
 
