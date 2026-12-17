@@ -17,10 +17,11 @@ MODEL_TOOLS = {
         "annotations": _READ_ONLY,
     },
     "remote_model_submit": {
-        "description": "Delegate approved text to a model from remote_models. Returns a task snapshot immediately. Call remote_task_status with task_id set to id and after set to sequence until cleanup_complete. Reuse the submission request_id only for identical retries.",
+        "description": "Delegate approved text using the model and worker_fingerprint from remote_models. Returns a task snapshot immediately. Call remote_task_status with task_id set to id and after set to sequence until cleanup_complete. Reuse the submission request_id only for identical retries.",
         "inputSchema": {
-            "type": "object", "additionalProperties": False, "required": ["model", "text"],
+            "type": "object", "additionalProperties": False, "required": ["model", "text", "worker_fingerprint"],
             "properties": {
+                "worker_fingerprint": {"type": "string", "description": "Exact worker_fingerprint returned by remote_models."},
                 "model": {"type": "string", "minLength": 1, "maxLength": 256},
                 "text": {"type": "string", "minLength": 1, "maxLength": MAX_TEXT_BYTES,
                          "description": "At most 16 KiB of UTF-8. Exclude credentials and private files."},

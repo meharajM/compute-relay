@@ -33,7 +33,14 @@ class ComputeRelayTests(unittest.TestCase):
             config_path.write_text(json.dumps({"target": "dev@192.0.2.8"}), encoding="utf-8")
             self.assertTrue(compute_handoff.host_role_ready(config_path))
             config_path.write_text(json.dumps({"managed_pairing": True, "selected_role": "host", "role_running": True}), encoding="utf-8")
-            self.assertTrue(compute_handoff.host_role_ready(config_path))
+            self.assertFalse(compute_handoff.host_role_ready(config_path))
+            from app import host_session
+            session = host_session.acquire(config_path)
+            try:
+                self.assertTrue(compute_handoff.host_role_ready(config_path))
+            finally:
+                host_session.release(session)
+            self.assertFalse(compute_handoff.host_role_ready(config_path))
             config_path.write_text(json.dumps({"managed_pairing": True, "selected_role": "host", "role_running": False}), encoding="utf-8")
             self.assertFalse(compute_handoff.host_role_ready(config_path))
             config_path.write_text(json.dumps({"managed_pairing": True, "selected_role": "worker", "role_running": True}), encoding="utf-8")
@@ -134,6 +141,8 @@ class ComputeRelayTests(unittest.TestCase):
     def test_mcp_reads_current_pairing_for_each_status_call(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
+            from app import host_session
+            self.addCleanup(host_session.release, host_session.acquire(path))
             response_written = threading.Event()
             paired = {
                 "ssh_host": "worker.example", "ssh_port": 22,
@@ -188,7 +197,8 @@ class ComputeRelayTests(unittest.TestCase):
         self.assertTrue(second["isError"])
         self.assertEqual(second["content"][0]["text"], "Connection timed out")
         self.assertEqual([call.args for call in request.call_args_list],
-                         [(paired, {"op": "status"}), (replacement, {"op": "status"})])
+                         [({**paired, "_config_path": str(path)}, {"op": "status"}),
+                          ({**replacement, "_config_path": str(path)}, {"op": "status"})])
 
     def test_status_cli_loads_minimal_pairing_config(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -461,6 +471,8 @@ class ComputeRelayTests(unittest.TestCase):
     def test_mcp_status_ignores_stale_owner_target_when_unpaired(self):
         with tempfile.TemporaryDirectory() as directory:
             config_path = Path(directory) / "config.json"
+            from app import host_session
+            self.addCleanup(host_session.release, host_session.acquire(config_path))
             config_path.write_text(json.dumps({
                 "ssh_host": "owner@worker.example", "selected_role": "host", "role_running": True,
             }), encoding="utf-8")

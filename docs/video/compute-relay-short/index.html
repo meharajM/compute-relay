@@ -1,0 +1,77 @@
+<!doctype html><html lang="en" data-resolution="portrait"><head><meta charset="utf-8">
+<script src="https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js"></script>
+<style>
+*{box-sizing:border-box}html,body{margin:0;width:1080px;height:1920px;overflow:hidden}
+body{color:#f4f5fb;background:#0a1020;font-family:Arial,Helvetica,sans-serif}
+#root{width:1080px;height:1920px;position:relative;background:radial-gradient(ellipse at 20% 20%,#17354b 0%,transparent 50%),linear-gradient(160deg,#111a30,#09101c 75%);overflow:hidden}
+#root:before{content:"";position:absolute;inset:0;background-image:linear-gradient(#91adcf14 1px,transparent 1px),linear-gradient(90deg,#91adcf14 1px,transparent 1px);background-size:52px 52px}
+.brand{position:absolute;top:180px;left:110px;font-size:35px;font-weight:800;letter-spacing:-1px;color:#e7f3ff}
+.brand i{color:#ff914d;font-style:normal}.scene{position:absolute;left:110px;top:330px;width:760px}
+.kicker{font:700 27px monospace;letter-spacing:3px;color:#64e6d2;margin-bottom:38px}
+h1{font-size:98px;letter-spacing:-6px;line-height:1.02;margin:0 0 26px;color:#fff}
+.sub{font-size:45px;line-height:1.18;color:#bed1e6;margin:0 0 55px}
+.diagram{background:#101b2e;border:2px solid #34465e;border-radius:30px;padding:34px;box-shadow:0 22px 40px #0005}
+.node{display:flex;align-items:center;gap:24px;border-radius:18px;background:#1c2b42;padding:20px 24px;min-height:112px}
+.icon{font-size:48px;color:#64e6d2;width:64px;text-align:center;font-weight:bold}
+.node b{font:700 27px monospace;color:#f5f7ff}
+.wire{height:70px;position:relative;display:flex;align-items:center;justify-content:center;color:#64e6d2;font-size:45px}
+.wire i{height:100%;width:3px;background:#64e6d2;position:absolute;left:55px}
+.wire span{background:#101b2e;padding:0 14px}
+.caption{margin-top:52px;border-left:6px solid #ff914d;padding:8px 0 8px 24px;font-size:39px;line-height:1.22;font-weight:700;color:#fff}
+.footer{position:absolute;left:110px;top:1640px;color:#91a8c2;font:700 25px monospace;letter-spacing:2px}
+</style></head><body><main id="root" data-composition-id="main" data-start="0" data-duration="27" data-width="1080" data-height="1920">
+<div class="brand"><i>●</i> COMPUTE RELAY</div>
+<section class="clip scene" id="s0" data-start="0.0" data-duration="4.5" data-track-index="0">
+ <div class="kicker">01 / THE PROBLEM</div>
+ <h1>Your Mac is busy.</h1><p class="sub">Your Linux laptop is idle.</p>
+ <div class="diagram"><div class="node"><span class="icon">⌘</span><b>MAC · CODEX</b></div>
+ <div class="wire"><i></i><span>→</span></div>
+ <div class="node"><span class="icon">▤</span><b>LINUX · IDLE</b></div></div>
+ <div class="caption">Your Mac is busy, but your Linux laptop is idle.</div>
+ </section><section class="clip scene" id="s1" data-start="4.5" data-duration="4.5" data-track-index="0">
+ <div class="kicker">02 / THE CONNECTION</div>
+ <h1>Connect over SSH.</h1><p class="sub">Keep Codex on your Mac.</p>
+ <div class="diagram"><div class="node"><span class="icon">⌘</span><b>HOST · MAC</b></div>
+ <div class="wire"><i></i><span>→</span></div>
+ <div class="node"><span class="icon">▤</span><b>WORKER · LINUX</b></div></div>
+ <div class="caption">Compute Relay connects your Mac to a Linux worker over SSH.</div>
+ </section><section class="clip scene" id="s2" data-start="9.0" data-duration="4.5" data-track-index="0">
+ <div class="kicker">03 / THE TASK</div>
+ <h1>Run Linux tests.</h1><p class="sub">Ask Codex to test a commit.</p>
+ <div class="diagram"><div class="node"><span class="icon">›_</span><b>$ python3 -m unittest</b></div>
+ <div class="wire"><i></i><span>→</span></div>
+ <div class="node"><span class="icon">✓</span><b>WORKTREE · HEAD</b></div></div>
+ <div class="caption">Ask Codex to run tests in a separate Linux worktree.</div>
+ </section><section class="clip scene" id="s3" data-start="13.5" data-duration="4.5" data-track-index="0">
+ <div class="kicker">04 / THE RESULT</div>
+ <h1>Review the result.</h1><p class="sub">See the commit and test output.</p>
+ <div class="diagram"><div class="node"><span class="icon">✓</span><b>COMMIT · HEAD</b></div>
+ <div class="wire"><i></i><span>→</span></div>
+ <div class="node"><span class="icon">▤</span><b>TEST OUTPUT</b></div></div>
+ <div class="caption">Use the Linux toolchain, then review the commit and test output.</div>
+ </section><section class="clip scene" id="s4" data-start="18.0" data-duration="4.5" data-track-index="0">
+ <div class="kicker">05 / THE PERMISSION</div>
+ <h1>Pair with care.</h1><p class="sub">Release access uses SSH permissions.</p>
+ <div class="diagram"><div class="node"><span class="icon">◇</span><b>VERIFY FINGERPRINT</b></div>
+ <div class="wire"><i></i><span>→</span></div>
+ <div class="node"><span class="icon">✓</span><b>TRUSTED ACCOUNT</b></div></div>
+ <div class="caption">Verify the SSH fingerprint. The release grants the Linux account’s permissions.</div>
+ </section><section class="clip scene" id="s5" data-start="22.5" data-duration="4.5" data-track-index="0">
+ <div class="kicker">06 / GET STARTED</div>
+ <h1>Try Compute Relay.</h1><p class="sub">Setup guide on GitHub Pages.</p>
+ <div class="diagram"><div class="node"><span class="icon">⌘</span><b>SOURCE PREVIEW · STATUS ONLY</b></div>
+ <div class="wire"><i></i><span>→</span></div>
+ <div class="node"><span class="icon">↗</span><b>GITHUB · SETUP GUIDE</b></div></div>
+ <div class="caption">The preview checks status only. Find setup steps at the Compute Relay website.</div>
+ </section>
+<div class="footer">OPEN SOURCE  /  MCP  /  SSH</div>
+<audio id="narration" class="clip" data-start="0" data-duration="27" data-track-index="1" src="assets/narration.wav"></audio>
+</main><script>
+const tl=gsap.timeline({paused:true});
+for(let i=0;i<6;i++){
+ const id="#s"+i, t=i*4.5;
+ tl.fromTo(id+" .diagram",{y:18,opacity:0.5},{y:0,opacity:1,duration:.35,ease:"power2.out"},t);
+ tl.fromTo(id+" .caption",{y:12,opacity:0},{y:0,opacity:1,duration:.3},t+.18);
+}
+window.__timelines=window.__timelines||{};window.__timelines["main"]=tl;tl.seek(0);
+</script></body></html>

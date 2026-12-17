@@ -101,16 +101,19 @@ class MagnitudeBackend:
         output = []
         output_bytes = 0
         complete = False
+        stopped = False
         try:
             with self._open(request, cancel) as response:
                 for line in _stream_lines(response):
                     if cancel.is_set():
                         break
-                    if not line.startswith(b"data:"):
+                    if not line or line.startswith(b":"):
                         continue
+                    if not line.startswith(b"data:"):
+                        raise RuntimeError("Magnitude returned an invalid stream.")
                     chunk = line[5:].strip()
                     if chunk == b"[DONE]":
-                        complete = True
+                        complete = stopped
                         break
                     event = json.loads(chunk)
                     if not isinstance(event, dict) or "error" in event:
@@ -120,6 +123,8 @@ class MagnitudeBackend:
                     choices = event["choices"]
                     if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
                         raise RuntimeError("Magnitude returned an invalid choice.")
+                    if stopped:
+                        raise RuntimeError("Magnitude returned data after finishing.")
                     choice = choices[0]
                     reason = choice.get("finish_reason")
                     if reason == "length":
@@ -132,6 +137,8 @@ class MagnitudeBackend:
                     value = delta.get("content")
                     if value is not None and not isinstance(value, str):
                         raise RuntimeError("Magnitude returned invalid text.")
+                    if reason == "stop":
+                        stopped = True
                     if value:
                         output_bytes += len(value.encode())
                         if output_bytes > MAX_OUTPUT_BYTES:

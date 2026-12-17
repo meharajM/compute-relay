@@ -125,7 +125,7 @@ class DesktopBackendSecurityTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["models"], ["small-model"])
         self.assertEqual(json.loads(body)["worker_fingerprint"], "SHA256:worker")
-        request_worker.assert_called_once_with(config, {"op": "worker.capabilities"})
+        request_worker.assert_called_once_with(config, {"op": "worker.capabilities"}, config_path=path)
 
     def test_host_model_check_does_not_connect_when_host_is_stopped(self):
         with patch.object(relay_app, "STATE", {"mode": "host", "running": False}), \
@@ -149,6 +149,12 @@ class DesktopBackendSecurityTests(unittest.TestCase):
                  patch("compute_handoff.request_worker", return_value={"ok": True, "id": "a" * 32}) as request_worker:
                 status, body = self.post("/api/local-agent", {
                     "op": "task.get", "task_id": "a" * 32, "after": 0,
+                    "worker_fingerprint": "非ASCII",
+                }, headers)
+                self.assertEqual(status, 409)
+                request_worker.assert_not_called()
+                status, body = self.post("/api/local-agent", {
+                    "op": "task.get", "task_id": "a" * 32, "after": 0,
                     "worker_fingerprint": "SHA256:other",
                 }, headers)
                 self.assertEqual(status, 409)
@@ -161,7 +167,8 @@ class DesktopBackendSecurityTests(unittest.TestCase):
                 }, headers)
         self.assertEqual(status, 200)
         self.assertEqual(body["id"], "a" * 32)
-        request_worker.assert_called_once_with(config, {"op": "task.get", "task_id": "a" * 32, "after": 0})
+        request_worker.assert_called_once_with(config, {"op": "task.get", "task_id": "a" * 32, "after": 0,
+                                                       "worker_fingerprint": "SHA256:worker"}, config_path=path)
 
     def test_update_check_does_not_install_and_only_accepts_cached_release(self):
         headers = {"X-Compute-Relay-Token": self.token}
@@ -213,6 +220,63 @@ class DesktopBackendSecurityTests(unittest.TestCase):
         self.assertIn("Check that the five-digit code matches the Host screen", relay_app.HTML)
         self.assertIn('id="pairingStatus" class="pair-status" role="status" aria-live="polite"', relay_app.HTML)
         self.assertIn("Open the pairing request on the Worker and compare the five-digit code", relay_app.HTML)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for UI behavior checks")
+    def test_model_submission_recovers_lost_ack_and_ignores_stale_response(self):
+        script = relay_app.HTML.split("<script>", 1)[1].split("</script>", 1)[0]
+        helpers = script[script.index("function modelTaskStorageKey"):script.index("function setModelWorker")]
+        submit = script[script.index("async function submitModelTask"):script.index("async function readModelTask")]
+        check = r"""
+const assert = require('assert');
+const crypto = require('crypto').webcrypto;
+const values = new Map();
+const sessionStorage = {
+  getItem(k) { return values.get(k) || null; },
+  setItem(k, v) { values.set(k, v); },
+  removeItem(k) { values.delete(k); }
+};
+const elements = {agentPrompt: {value: 'private question'}, agentModel: {value: 'small'}};
+const document = {getElementById(k) { return elements[k] ||= {}; }};
+let modelWorkerFingerprint = 'worker-a', modelViewRevision = 1, modelRequestId = '', modelTask = null;
+const window = {confirm() { return true; }};
+const calls = [];
+let mode = 'fail', resolveTask, notify;
+const started = new Promise(resolve => { notify = resolve; });
+async function api(path, options) {
+  calls.push(JSON.parse(options.body));
+  if (mode === 'fail') throw new Error('lost acknowledgement');
+  if (mode === 'wait') {
+    notify();
+    return new Promise(resolve => { resolveTask = resolve; });
+  }
+  return {ok: true, id: 'a'.repeat(32), sequence: 0, state: 'queued'};
+}
+function readModelTask() {}
+""" + helpers + submit + r"""
+(async () => {
+  await submitModelTask();
+  const pending = JSON.parse(sessionStorage.getItem(modelPendingStorageKey('worker-a')));
+  assert(pending && !JSON.stringify(pending).includes('private question'));
+  mode = 'ok';
+  await submitModelTask();
+  assert.strictEqual(calls[0].request_id, calls[1].request_id);
+  assert.strictEqual(modelTask.id, 'a'.repeat(32));
+  values.clear(); modelTask = null; modelRequestId = ''; mode = 'wait';
+  const work = submitModelTask();
+  await started;
+  modelViewRevision += 2; modelRequestId = 'newer';
+  resolveTask({ok: true, id: 'b'.repeat(32), sequence: 0, state: 'queued'});
+  await work;
+  assert.strictEqual(modelTask, null);
+  assert.strictEqual(modelRequestId, 'newer');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        subprocess.run([shutil.which("node"), "-e", check], check=True, capture_output=True, text=True)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for UI behavior checks")
+    def test_evaluated_desktop_script_parses(self):
+        script = relay_app.HTML.split("<script>", 1)[1].split("</script>", 1)[0]
+        subprocess.run([shutil.which("node"), "--check"], input=script, check=True, capture_output=True, text=True)
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for UI behavior checks")
     def test_pairing_ui_sends_request_and_waits_for_five_digit_code(self):
@@ -927,6 +991,27 @@ check().catch(error => { console.error(error); process.exitCode = 1; });
                         "action": "credential-inference", "credential_id": cid,
                         "fingerprint": fingerprint, "enabled": enabled,
                     })
+
+    def test_uncertain_inference_change_can_be_removed_after_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = pathlib.Path(directory) / "config.json"
+            cid = str(uuid.uuid4())
+            _, fingerprint = worker_credentials.validate_ed25519_public_key(host_public_key())
+            record = {"credential_id": cid, "host_id": str(uuid.uuid4()), "fingerprint": fingerprint,
+                      "grants": ["worker.status"]}
+            config.write_text(json.dumps({"relay_worker_credentials": [record]}))
+            config.chmod(0o600)
+            with patch.object(relay_app, "CONFIG_PATH", config), patch.dict(relay_app.STATE, {"mode": "worker"}), \
+                 patch.object(relay_app.platform, "system", return_value="Linux"), \
+                 patch.object(relay_app.lifecycle, "_linux_credential_helper") as helper:
+                helper.return_value = False, "lost reply"
+                status, _ = relay_app.change_inference_access({"credential_id": cid, "enabled": True, "confirmed": True})
+                self.assertEqual(status, 409)
+                self.assertTrue(relay_app.worker_credential_list()[0]["inference_unknown"])
+                helper.return_value = True, {"ok": True, "credential_id": cid, "grants": ["worker.status"]}
+                status, _ = relay_app.change_inference_access({"credential_id": cid, "enabled": False, "confirmed": True})
+                self.assertEqual(status, 200)
+                self.assertEqual(relay_app.worker_credential_list(), [record])
 
     def test_worker_credential_revoke_requires_saved_id_and_removes_metadata_after_helper_success(self):
         with tempfile.TemporaryDirectory() as temporary:

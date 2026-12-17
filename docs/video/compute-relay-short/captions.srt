@@ -1,0 +1,23 @@
+1
+00:00:00,000 --> 00:00:04,500
+Your Mac is busy, but your Linux laptop is idle.
+
+2
+00:00:04,500 --> 00:00:09,000
+Compute Relay connects your Mac to a Linux worker over SSH.
+
+3
+00:00:09,000 --> 00:00:13,500
+Ask Codex to run tests in a separate Linux worktree.
+
+4
+00:00:13,500 --> 00:00:18,000
+Use the Linux toolchain, then review the commit and test output.
+
+5
+00:00:18,000 --> 00:00:22,500
+Verify the SSH fingerprint. The release grants the Linux account’s permissions.
+
+6
+00:00:22,500 --> 00:00:27,000
+The preview checks status only. Find setup steps at the Compute Relay website.

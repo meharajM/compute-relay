@@ -29,6 +29,7 @@ class _Task:
     digest: bytes
     payload: dict
     deadline: float
+    epoch: str | None = None
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     state: str = "queued"
     text: str = ""
@@ -82,18 +83,18 @@ class TaskService:
         self._runner.start()
         self._monitor.start()
 
-    def _grants(self, owner):
+    def _authorize(self, owner, op):
         record = self._load(owner)
         grants = record.get("grants") if isinstance(record, dict) else None
-        return grants if isinstance(grants, list) else []
-
-    def _authorize(self, owner, op):
-        grants = self._grants(owner)
-        if op not in INFERENCE_OPERATIONS or "inference" not in grants or op not in grants:
+        if not isinstance(grants, list) or op not in INFERENCE_OPERATIONS or "inference" not in grants or op not in grants:
             raise ProtocolError("unauthorized", "Credential lacks this model operation.")
         if op == "task.submit" and not all(name in grants for name in ("task.get", "task.cancel")):
             raise ProtocolError("unauthorized", "Task controls require approval.")
-        return grants
+        return record
+
+    def _authorize_task(self, task):
+        if self._authorize(task.owner, "task.submit").get("inference_epoch") != task.epoch:
+            raise ProtocolError("unauthorized", "Inference permission changed.")
 
     def _models(self):
         if self._backend is None:
@@ -109,13 +110,13 @@ class TaskService:
 
     def handle(self, request, credential_id):
         op, payload = request["operation"], request["payload"]
-        self._authorize(credential_id, op)
+        initial_epoch = self._authorize(credential_id, op).get("inference_epoch")
         with self._changed:
             if self._closed:
                 raise ProtocolError("worker_stopped", "Worker task service has stopped.")
         if op in ("worker.capabilities", "models.list"):
             models = self._models()
-            grants = self._authorize(credential_id, op)
+            grants = self._authorize(credential_id, op)["grants"]
             with self._changed:
                 if self._closed:
                     raise ProtocolError("worker_stopped", "Worker task service has stopped.")
@@ -144,7 +145,11 @@ class TaskService:
                 if (len(self._pending) + int(self._active is not None) >= MAX_QUEUE + 1 or
                     len(self._tasks) >= MAX_RECORDS):
                     raise ProtocolError("queue_full", "Worker task capacity is full.")
-                task = _Task(credential_id, request["request_id"], digest, validated, deadline)
+                record = self._authorize(credential_id, op)
+                if record.get("inference_epoch") != initial_epoch:
+                    raise ProtocolError("unauthorized", "Inference permission changed.")
+                task = _Task(credential_id, request["request_id"], digest, validated, deadline,
+                             epoch=record.get("inference_epoch"))
                 self._tasks[task.id] = task
                 self._pending.append(task)
                 self._changed.notify()
@@ -153,6 +158,8 @@ class TaskService:
             task = self._tasks.get(request.get("task_id"))
             if task is None or task.owner != credential_id:
                 raise ProtocolError("task_not_found", "Task is unavailable.")
+            if self._authorize(credential_id, op).get("inference_epoch") != task.epoch:
+                raise ProtocolError("unauthorized", "Inference permission changed.")
             if op == "task.cancel":
                 self._cancel(task, "cancelled")
             elif op != "task.get":
@@ -164,6 +171,7 @@ class TaskService:
             if task.owner == owner and task.request_id == request_id:
                 if task.digest != digest:
                     raise ProtocolError("invalid_request", "Submission ID already used for different input.")
+                self._authorize_task(task)
                 return task
         return None
 
@@ -186,23 +194,25 @@ class TaskService:
         while not self._stop.wait(0.2):
             with self._changed:
                 tasks = list(self._tasks.values())
-            authorized = {}
+            epochs = {}
             for task in tasks:
-                if task.finished is None and task.owner not in authorized:
+                if task.finished is None and task.owner not in epochs:
                     try:
-                        self._authorize(task.owner, "task.submit")
-                        authorized[task.owner] = True
+                        epochs[task.owner] = self._authorize(task.owner, "task.submit").get("inference_epoch")
                     except Exception:
-                        authorized[task.owner] = False
+                        epochs[task.owner] = False
+                authorized = task.finished is not None or epochs.get(task.owner) == task.epoch
                 with self._changed:
                     now = time.monotonic()
                     if task.finished is not None:
                         if now - task.finished >= RETENTION_SECONDS:
                             self._tasks.pop(task.id, None)
-                    elif not authorized[task.owner]:
+                    elif not authorized:
                         self._cancel(task, "unauthorized")
                     elif now >= task.deadline:
                         self._cancel(task, "timed_out")
+            tasks.clear()
+            task = None
 
     def _run(self):
         while True:
@@ -213,44 +223,48 @@ class TaskService:
                 task = self._active = self._pending.popleft()
                 task.state = "running"
 
-            def emit(chunk):
-                with self._changed:
-                    if task.cancel.is_set():
-                        raise ProtocolError("cancelled", "Generation stopped.")
-                    if not isinstance(chunk, str):
-                        raise ProtocolError("invalid_response", "Invalid model output.")
-                    size = len(chunk.encode("utf-8"))
-                    if task.size + size > MAX_OUTPUT_BYTES:
-                        raise ProtocolError("output_limit", "Generation exceeded output limit.")
-                    task.text += chunk
-                    task.size += size
+            self._generate_task(task)
+            del task
 
-            failure = None
-            try:
-                self._authorize(task.owner, "task.submit")
-                with self._changed:
-                    if task.stop_reason or task.cancel.is_set():
-                        raise ProtocolError(task.stop_reason or "cancelled", "Generation stopped.")
-                    if time.monotonic() >= task.deadline:
-                        task.stop_reason = "timed_out"
-                        task.cancel.set()
-                        raise ProtocolError("timed_out", "Generation exceeded its time limit.")
-                final = self._backend.generate(task.payload["model"], task.payload["text"],
-                                               task.payload["max_tokens"], task.cancel, emit)
-                self._authorize(task.owner, "task.submit")
-                if not isinstance(final, str) or not final.strip() or final != task.text:
-                    raise ProtocolError("invalid_response", "Generation did not return a complete answer.")
-            except ProtocolError as error:
-                failure = error.code
-            except Exception:
-                failure = "model_failed"
-            finally:
-                with self._changed:
-                    if time.monotonic() >= task.deadline and not task.stop_reason:
-                        task.stop_reason = "timed_out"
-                    self._finish(task, failure)
-                    self._active = None
-                    self._changed.notify_all()
+    def _generate_task(self, task):
+        def emit(chunk):
+            with self._changed:
+                if task.cancel.is_set():
+                    raise ProtocolError("cancelled", "Generation stopped.")
+                if not isinstance(chunk, str):
+                    raise ProtocolError("invalid_response", "Invalid model output.")
+                size = len(chunk.encode("utf-8"))
+                if task.size + size > MAX_OUTPUT_BYTES:
+                    raise ProtocolError("output_limit", "Generation exceeded output limit.")
+                task.text += chunk
+                task.size += size
+
+        failure = None
+        try:
+            self._authorize_task(task)
+            with self._changed:
+                if task.stop_reason or task.cancel.is_set():
+                    raise ProtocolError(task.stop_reason or "cancelled", "Generation stopped.")
+                if time.monotonic() >= task.deadline:
+                    task.stop_reason = "timed_out"
+                    task.cancel.set()
+                    raise ProtocolError("timed_out", "Generation exceeded its time limit.")
+            final = self._backend.generate(task.payload["model"], task.payload["text"],
+                                           task.payload["max_tokens"], task.cancel, emit)
+            self._authorize_task(task)
+            if not isinstance(final, str) or not final.strip() or final != task.text:
+                raise ProtocolError("invalid_response", "Generation did not return a complete answer.")
+        except ProtocolError as error:
+            failure = error.code
+        except Exception:
+            failure = "model_failed"
+        finally:
+            with self._changed:
+                if time.monotonic() >= task.deadline and not task.stop_reason:
+                    task.stop_reason = "timed_out"
+                self._finish(task, failure)
+                self._active = None
+                self._changed.notify_all()
 
     def close(self):
         with self._changed:

@@ -148,3 +148,10 @@ The records below describe earlier builds and test runs. They are historical evi
 ## Remote memory and RDMA
 
 RDMA moves data between registered buffers; it does not make Worker RAM a coherent extension of Host RAM. Distributed inference must shard model execution or fetch bounded blocks explicitly. Magnitude's GPU/RAM/SSD tiers belong to the machine running Magnitude; Relay can route a Host inference task to that Worker. Apple MLX/JACCL provides distributed execution for supported Mac clusters. These boundaries are verified against current upstream documentation; this repo's installed Worker inference and physical RDMA performance remain unverified. See [remote memory and RDMA research](research/compute-relay-remote-memory-rdma.md).
+
+
+## Source-preview model handoff
+
+The Host must be running in the desktop app. Its process holds a local session lock, so a saved running preference alone cannot authorize model tools after a crash. Discover the Worker with `remote_models` and submit its returned `worker_fingerprint` with the selected model and approved text. The Host rechecks the pairing before sending. If the Worker changes, rediscover and obtain approval for that Worker.
+
+A Worker owner can revoke inference independently of status. Changing permission invalidates older task generations, including when access is quickly re-enabled. When the desktop cannot confirm a helper result, it displays an unknown permission state and offers removal. Installed Linux behavior and real model streaming still require acceptance on the paired hardware.

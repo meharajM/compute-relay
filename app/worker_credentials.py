@@ -402,7 +402,9 @@ class CredentialStore:
         for credential_id, record in credentials.items():
             if not canonical_uuid(credential_id) or not isinstance(record, dict):
                 raise CredentialError("Credential registry record is invalid.")
-            if (set(record) != {"host_id", "fingerprint", "public_key", "grants"} or
+            if (set(record) not in ({"host_id", "fingerprint", "public_key", "grants"},
+                                        {"host_id", "fingerprint", "public_key", "grants", "inference_epoch"}) or
+                    ("inference_epoch" in record and not canonical_uuid(record["inference_epoch"])) or
                     not canonical_uuid(record.get("host_id")) or
                     not isinstance(record.get("fingerprint"), str) or
                     not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", record["fingerprint"]) or
@@ -534,6 +536,7 @@ class CredentialStore:
             grants = INFERENCE_GRANTS if enabled else INITIAL_GRANTS
             if record["grants"] != grants:
                 record["grants"] = list(grants)
+                record["inference_epoch"] = str(uuid.uuid4())
                 self._atomic_write(self.credentials_file, self._registry_bytes(registry), gid=self.service_gid,
                                    mode=0o640, parent_gid=self.service_gid, parent_mode=0o750)
             return {"credential_id": credential_id, "grants": list(grants)}

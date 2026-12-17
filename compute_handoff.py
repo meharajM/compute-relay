@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from app import host_session
 from app.host_inference import MODEL_TOOLS, TOOL_OPERATIONS, inference_request, validate_result
 
 
@@ -31,7 +32,7 @@ CONFIG_PATH = Path.home() / ".config" / "compute-handoff" / "config.json"
 WORKER_STATUS_TIMEOUT_SECONDS = 20
 WORKER_STATUS_FRAME_BYTES = 16 * 1024
 WORKER_MODEL_FRAME_BYTES = 512 * 1024
-DISCOVERY_TIMEOUT_SECONDS = 2
+DISCOVERY_TIMEOUT_SECONDS = 8
 
 
 def _validated_worker_status(value: Any) -> dict[str, Any]:
@@ -95,7 +96,7 @@ def load_config(path: Path) -> dict[str, Any]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise SystemExit(f"No config found. Run: compute-handoff init (expected {path})")
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         raise SystemExit(f"Cannot read config {path}: {exc}")
     if not isinstance(data, dict):
         raise SystemExit("Config root must be a JSON object.")
@@ -118,6 +119,7 @@ def load_config(path: Path) -> dict[str, Any]:
     known_hosts_file = data.get("known_hosts_file")
     if known_hosts_file is not None and (not isinstance(known_hosts_file, str) or "\x00" in known_hosts_file):
         raise SystemExit("known_hosts_file must be a local OpenSSH known-hosts path")
+    data["_config_path"] = str(path)
     return data
 
 
@@ -128,8 +130,20 @@ def request_worker(
     cancel_event: threading.Event | None = None,
     *,
     discovery: bool = False,
+    config_path: Path | None = None,
 ) -> dict[str, Any]:
+    config_path = config_path or (Path(config["_config_path"]) if config.get("_config_path") else None)
     op = payload.get("op") if isinstance(payload, dict) else None
+    if op in TOOL_OPERATIONS.values():
+        if config_path is not None and not host_role_ready(config_path):
+            return {"ok": False, "code": "host_stopped", "error": "Start Host in Compute Relay first."}
+        payload = payload.copy()
+        fingerprint = payload.pop("worker_fingerprint", None)
+        if op == "task.submit" or fingerprint is not None:
+            expected = config.get("worker_host_fingerprint")
+            if (not isinstance(fingerprint, str) or not fingerprint.isascii() or not isinstance(expected, str)
+                    or not expected.isascii() or not hmac.compare_digest(fingerprint, expected)):
+                return {"ok": False, "code": "worker_changed", "error": "Refresh remote_models and use its Worker fingerprint."}
     if payload == {"op": "status"}:
         request = {"protocol_version": 1, "request_id": str(uuid.uuid4()),
                    "operation": "worker.status", "payload": {}}
@@ -143,14 +157,26 @@ def request_worker(
             ready = request_worker(config, {"op": "worker.capabilities"}, cancel_event=cancel_event)
             if not ready["ok"]:
                 return {**ready, "request_id": request["request_id"]}
+            if config_path is not None:
+                try:
+                    current = load_config(config_path)
+                except SystemExit:
+                    current = {}
+                keys = ("worker_host_fingerprint", "ssh_host", "ssh_port", "identity_file", "known_hosts_file")
+                if not host_role_ready(config_path) or any(current.get(key) != config.get(key) for key in keys):
+                    return {"ok": False, "code": "worker_changed", "request_id": request["request_id"],
+                            "error": "Host or paired Worker changed. Refresh remote_models."}
             if request["payload"]["model"] not in ready["models"]:
                 return {"ok": False, "code": "capability_unavailable", "request_id": request["request_id"],
                         "error": "Selected model unavailable. Refresh remote_models on this Worker."}
     else:
         return {"ok": False, "code": "capability_unavailable",
                 "error": "These task capabilities are not ready. Only status and approved text generation are supported."}
-    result = _exchange_worker_frame(config, request, cancel_event, discovery)
+    transport_config = {**config, "_config_path": str(config_path)} if config_path else config
+    result = _exchange_worker_frame(transport_config, request, cancel_event, discovery)
     result["request_id"] = request["request_id"]
+    if op == "worker.capabilities" and result.get("ok"):
+        result["worker_fingerprint"] = config.get("worker_host_fingerprint")
     return result
 
 
@@ -238,6 +264,13 @@ def _exchange_worker_frame(config: dict[str, Any], request: dict[str, Any],
         written = 0
         deadline = time.monotonic() + (DISCOVERY_TIMEOUT_SECONDS if discovery else WORKER_STATUS_TIMEOUT_SECONDS)
         while selector.get_map():
+            config_path = config.get("_config_path")
+            if (request["operation"] in TOOL_OPERATIONS.values() and config_path and
+                    not host_target_ready(Path(config_path), config)):
+                stop_ssh()
+                process.wait()
+                return {"ok": False, "code": "worker_changed",
+                        "error": "Host stopped or pairing changed during the request."}
             if cancel_event and cancel_event.is_set():
                 stop_ssh()
                 process.wait()
@@ -425,7 +458,7 @@ def available_tools(config: dict[str, Any], config_path: Path | None) -> list[di
         except SystemExit:
             return MCP_TOOLS
     if (config.get("managed_pairing") is not True or config.get("selected_role") != "host"
-            or config.get("role_running") is not True):
+            or config.get("role_running") is not True or not host_role_ready(config_path)):
         return MCP_TOOLS
     ready = request_worker(config, {"op": "worker.capabilities"}, discovery=True)
     tools = [*MCP_TOOLS, {"name": "remote_models", **MODEL_TOOLS["remote_models"]}]
@@ -493,12 +526,26 @@ def host_role_ready(config_path: Path | None) -> bool:
         return True
     try:
         data = json.loads(Path(config_path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return False
     if not isinstance(data, dict):
         return False
     managed_role = data.get("managed_pairing") is True or "selected_role" in data or "role_running" in data
-    return not managed_role or (data.get("selected_role") == "host" and data.get("role_running") is True)
+    return not managed_role or (data.get("selected_role") == "host" and data.get("role_running") is True
+                                and host_session.running(Path(config_path)))
+
+
+def host_target_ready(config_path: Path, config: dict) -> bool:
+    if not host_role_ready(config_path):
+        return False
+    try:
+        current = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    keys = ("worker_host_fingerprint", "ssh_host", "ssh_port", "identity_file", "known_hosts_file")
+    return (isinstance(current, dict) and current.get("managed_pairing") is True
+            and type(current.get("pairing_protocol")) is int and current["pairing_protocol"] == 1
+            and all(current.get(key) == config.get(key) for key in keys))
 
 
 def mcp_server(config: dict[str, Any], config_path: Path | None = None) -> int:
@@ -1324,6 +1371,7 @@ def main() -> int:
     submit = sub.add_parser("model-submit", help="send up to 16 KiB of UTF-8 text from stdin to a Worker model")
     submit.set_defaults(tool="remote_model_submit")
     submit.add_argument("model", help="exact model ID from models")
+    submit.add_argument("--worker-fingerprint", required=True, help="Worker fingerprint returned by models")
     submit.add_argument("--max-tokens", type=int, help="1 to 1024 output tokens (default 256)")
     submit.add_argument("--timeout", type=int, help="1 to 300 seconds including queue time (default 120)")
     submit.add_argument("--request-id", help="submission UUIDv4 for retrying identical input")

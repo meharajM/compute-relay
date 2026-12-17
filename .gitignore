@@ -9,3 +9,5 @@ config.json
 desktop-app/node_modules/
 desktop-app/dist/
 desktop-app/build/
+graphify-out/.graphify_*
+graphify-out/cache/

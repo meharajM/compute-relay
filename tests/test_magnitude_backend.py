@@ -30,7 +30,7 @@ class MagnitudeBackendTests(unittest.TestCase):
     def test_streamed_completion_emits_exact_final_text(self):
         events = [
             {"choices": [{"delta": {"content": "cause "}}]},
-            {"choices": [{"delta": {"content": "fix"}}]},
+            {"choices": [{"delta": {"content": "fix"}, "finish_reason": "stop"}]},
         ]
         body = b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events) + b"data: [DONE]\n\n"
         opener = Mock(return_value=Response(body))
@@ -49,6 +49,15 @@ class MagnitudeBackendTests(unittest.TestCase):
         partial = b'data: {"choices":[{"delta":{"content":"partial"}}]}\n'
         with self.assertRaisesRegex(RuntimeError, "incomplete"):
             MagnitudeBackend(Mock(return_value=Response(partial))).generate(
+                "qwen", "why?", 20, threading.Event(), lambda _: None,
+            )
+        with self.assertRaisesRegex(RuntimeError, "incomplete"):
+            MagnitudeBackend(Mock(return_value=Response(partial + b"data: [DONE]\n"))).generate(
+                "qwen", "why?", 20, threading.Event(), lambda _: None,
+            )
+        stopped = b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n'
+        with self.assertRaisesRegex(RuntimeError, "after finishing"):
+            MagnitudeBackend(Mock(return_value=Response(stopped + partial))).generate(
                 "qwen", "why?", 20, threading.Event(), lambda _: None,
             )
         cancel = threading.Event()

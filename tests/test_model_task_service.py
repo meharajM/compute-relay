@@ -105,6 +105,37 @@ class TaskServiceTests(unittest.TestCase):
             denied = dispatch_request(data, {"grants": ["worker.status"]}, credential_id=self.owner)
             self.assertEqual(denied["error"]["code"], "unauthorized")
 
+    def test_permission_change_during_inventory_rejects_submission(self):
+        self.records[self.owner]["inference_epoch"] = str(uuid.uuid4())
+        def change_permission():
+            self.records[self.owner]["inference_epoch"] = str(uuid.uuid4())
+            return ["small"]
+        with patch.object(self.model, "models", side_effect=change_permission):
+            with self.assertRaisesRegex(ProtocolError, "permission changed"):
+                self.service.handle(self.submit(), self.owner)
+        self.assertFalse(self.service._tasks)
+
+    def test_rapid_permission_change_cancels_old_generation(self):
+        self.records[self.owner]["inference_epoch"] = str(uuid.uuid4())
+        request = self.submit()
+        first = self.service.handle(request, self.owner)
+        self.assertTrue(self.model.emitted.wait(1))
+        self.records[self.owner]["inference_epoch"] = str(uuid.uuid4())
+        for _ in range(200):
+            with self.service._changed:
+                task = self.service._tasks[first["id"]]
+                if task.finished is not None:
+                    break
+            time.sleep(0.01)
+        self.assertEqual((task.state, task.error), ("failed", "unauthorized"))
+        with self.assertRaisesRegex(ProtocolError, "permission changed"):
+            self.service.handle(self.request("task.get", task_id=first["id"]), self.owner)
+        with self.assertRaisesRegex(ProtocolError, "permission changed"):
+            self.service.handle(request, self.owner)
+        self.model.release.set()
+        second = self.service.handle(self.submit(), self.owner)
+        self.assertEqual(self.wait_finished(second["id"])["state"], "succeeded")
+
     def test_deadline_truncation_and_missing_model(self):
         request = self.submit()
         request["payload"]["timeout"] = 1
@@ -140,6 +171,21 @@ class TaskServiceTests(unittest.TestCase):
             with self.assertRaises(ProtocolError) as failure:
                 self.service.handle(request, self.other)
             self.assertEqual(failure.exception.code, "runtime_unavailable")
+
+    def test_listener_failure_is_reported_and_thread_start_releases_slot(self):
+        server = task_socket.TaskSocketServer(self.service)
+        server.listener = type("Listener", (), {"accept": lambda _: (_ for _ in ()).throw(OSError("failed"))})()
+        server._accept()
+        self.assertTrue(server.failed.is_set())
+        server = task_socket.TaskSocketServer(self.service)
+        sock = unittest.mock.Mock()
+        server.listener = type("Listener", (), {"accept": lambda _: (sock, None)})()
+        with patch.object(task_socket.threading.Thread, "start", side_effect=RuntimeError("no threads")):
+            server._accept()
+        self.assertTrue(server.failed.is_set())
+        self.assertFalse(server.clients)
+        sock.close.assert_called_once()
+        self.assertTrue(server.slots.acquire(False))
 
     @unittest.skipUnless(hasattr(socket, "SO_PEERCRED"), "Linux peer credentials required")
     def test_private_socket_reloads_credential_before_answer(self):

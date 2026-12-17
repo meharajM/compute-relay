@@ -1,5 +1,13 @@
 # Compute Relay no-terminal setup
 
+
+## Handoff hardening — 2026-12-17
+
+- Fixed the evaluated desktop script, retained uncertain permission state until removal, bound model submissions to the discovered Worker, and gated managed Host tools on a live process session. Changed grants invalidate earlier tasks. The Worker reports listener failure and rejects incomplete or post-stop generation streams.
+- Reconciled the six conflicting files against the local main reference. The current site retains both tours and the source files for the app walkthrough. A merge commit remains necessary to clear the PR's ancestry conflict.
+- macOS source verification passed 362 Python tests with 27 skips. Electron JavaScript syntax, shell syntax and whitespace checks passed. The tests use mocks and temporary files. Linux, installed packages, real Magnitude generation and two-machine acceptance remain deferred.
+- The isolated Harness² desktop-startup evaluation completed. Baseline and selected patches both passed applicability, evaluated JavaScript and model-render checks. No improvement over baseline was established. The compact-model plan records the run and review. See [the plan](plans/compact-model-handoff.md) for remaining release gates.
+
 ## Mac lead agent → Linux local model handoff — 2026-12-17
 
 - Implemented the source path across the paired Host and Linux Worker: Worker-local Magnitude inventory/streaming, credential-bound submit/status/cancel, Host MCP/CLI tools, and a fingerprint-bound desktop form. The lead sends only user-approved text; it remains responsible for reviewing model output. No project, shell, file, Git, browser, or desktop capability was added.
@@ -217,3 +225,13 @@ Published main `179fb12` and Pages `85860a6`. The tagged guide's unpinned clone 
 ## Compute Relay short — 2026-12-16
 
 Published the narrated vertical demo to YouTube (p929arEFUkw), main (1124808), and Pages (41d4d34). YouTube Studio confirmed publication. The live Pages HTML and MP4 matched the published files. HyperFrames checks passed with warnings, but its renderer reported insufficient temporary disk space. Chrome and FFmpeg streamed the final 720 × 1280 video directly to MP4. The video is 27 seconds with AAC narration. Source, captions and publishing metadata are in docs/video/compute-relay-short. Search performance remains unmeasured.
+
+## Discovery and video — 2026-12-16
+
+- The README and project site link to the current v0.2.6 setup and agent guide. GitHub's repository description and topics cover Codex, MCP, Linux, SSH and remote development; Pages is active on `gh-pages`.
+- Added a 27-second vertical short featuring the repository, Host and Worker UI, fingerprint pairing and Codex flow. The website serves the MP4 with a poster and English captions. The sample test output is labeled EXAMPLE.
+- YouTube upload remains open. Title, description, hashtags and tags are prepared in `docs/video/compute-relay-short-v2/README.md`.
+
+**Goal** — Deliver a macOS and Linux desktop app for individual developers to choose Host or Worker on either machine, set up packages and SSH through graphical authorization, pair over LAN/existing VPN, and start or stop work without terminal commands.
+
+**Current staged availability** — macOS and Linux Hosts with Linux Workers only. Mac and Android Termux Worker roles are unavailable until their credential and sandbox brokers exist. The broader product goal of both roles on both desktop OSes remains future work. System OpenSSH, existing keys/settings preserved, LAN/existing VPN, guided setup, and accessible desktop UI remain project goals.

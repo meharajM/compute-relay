@@ -12,23 +12,11 @@ import sys
 import tempfile
 import unittest
 import uuid
-from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 from app import worker_credentials as credentials
 from app import worker_protocol
-
-
-@contextmanager
-def protocol_request_stream(frame):
-    read_fd, write_fd = os.pipe()
-    try:
-        os.write(write_fd, frame)
-    finally:
-        os.close(write_fd)
-    with os.fdopen(read_fd, "rb") as stream:
-        yield stream
 
 WORKER_HELPER_PATH = (
     pathlib.Path(__file__).resolve().parents[1] / "packaging" / "linux" / "worker_helper.py"
@@ -45,6 +33,24 @@ exec(
 def public_key(seed: bytes = b"k" * 32) -> str:
     blob = struct.pack(">I", 11) + b"ssh-ed25519" + struct.pack(">I", 32) + seed
     return "ssh-ed25519 " + base64.b64encode(blob).decode("ascii")
+
+
+def run_worker_protocol(frame, stdout, stderr, **kwargs):
+    read_fd, write_fd = os.pipe()
+    try:
+        remaining = memoryview(frame)
+        while remaining:
+            remaining = remaining[os.write(write_fd, remaining):]
+        os.close(write_fd)
+        write_fd = -1
+        with os.fdopen(read_fd, "rb", buffering=0) as stdin:
+            read_fd = -1
+            return worker_protocol.main(stdin, stdout, stderr, **kwargs)
+    finally:
+        if read_fd >= 0:
+            os.close(read_fd)
+        if write_fd >= 0:
+            os.close(write_fd)
 
 
 class WorkerCredentialTests(unittest.TestCase):
@@ -529,6 +535,13 @@ class WorkerCredentialTests(unittest.TestCase):
                              {"credential_id": cid, "grants": grants})
             self.assertEqual(self.store.load_credential(cid)["grants"], grants)
             self.assertEqual(self.store.load_credential(other["credential_id"])["grants"], ["worker.status"])
+        epoch = self.store.load_credential(cid)["inference_epoch"]
+        self.store.set_inference(cid, owner["fingerprint"], True, **paths)
+        self.assertNotEqual(self.store.load_credential(cid)["inference_epoch"], epoch)
+        self.store.set_inference(cid, owner["fingerprint"], True, **paths)
+        next_epoch = self.store.load_credential(cid)["inference_epoch"]
+        self.store.set_inference(cid, owner["fingerprint"], True, **paths)
+        self.assertEqual(self.store.load_credential(cid)["inference_epoch"], next_epoch)
         self.assertEqual(self.store.authorized_keys.read_bytes(), before)
         self.store.revoke_credential(cid, **paths)
         with self.assertRaises(credentials.CredentialError):
@@ -544,9 +557,8 @@ class WorkerCredentialTests(unittest.TestCase):
             "operation": "worker.status", "payload": {},
         }).encode() + b"\n"
         output = io.BytesIO()
-        with protocol_request_stream(status) as source:
-            worker_protocol.main(source, output, io.StringIO(), credential_id=credential_id,
-                                 credential_loader=self.store.load_credential)
+        run_worker_protocol(status, output, io.StringIO(), credential_id=credential_id,
+                            credential_loader=self.store.load_credential)
         status_response = json.loads(output.getvalue())
         self.assertTrue(status_response["ok"])
         self.assertIn("status", status_response["result"])
@@ -555,17 +567,15 @@ class WorkerCredentialTests(unittest.TestCase):
             "operation": "models.list", "payload": {},
         }).encode() + b"\n"
         output = io.BytesIO()
-        with protocol_request_stream(models) as source:
-            worker_protocol.main(source, output, io.StringIO(), credential_id=credential_id,
-                                 credential_loader=self.store.load_credential)
+        run_worker_protocol(models, output, io.StringIO(), credential_id=credential_id,
+                            credential_loader=self.store.load_credential)
         self.assertEqual(json.loads(output.getvalue())["error"]["code"], "unauthorized")
         self.store.revoke_credential(
             credential_id, runtime="/runtime/python3", dispatcher="/app/worker_protocol.py",
         )
         output = io.BytesIO()
-        with protocol_request_stream(status) as source:
-            worker_protocol.main(source, output, io.StringIO(), credential_id=credential_id,
-                                 credential_loader=self.store.load_credential)
+        run_worker_protocol(status, output, io.StringIO(), credential_id=credential_id,
+                            credential_loader=self.store.load_credential)
         self.assertEqual(json.loads(output.getvalue())["error"]["code"], "unauthorized")
 
 

@@ -106,8 +106,8 @@ The current source branch adds a bounded text-only path: the Mac coding agent re
 
 1. Start the Host and Linux Worker, pair them with the five-digit comparison, and verify Worker status.
 2. On Linux, start Magnitude, choose a local model, and allow local inference for the paired Host.
-3. Refresh the coding agent's MCP tools. Call `remote_models` and select an exact returned ID.
-4. Submit only the text needed with `remote_model_submit`; poll `remote_task_status` for updates or call `remote_task_cancel` to stop it.
+3. Refresh the coding agent's MCP tools. Call `remote_models` and save its `worker_fingerprint` and an exact model ID.
+4. Submit only the text needed with `remote_model_submit`, including the returned `worker_fingerprint`; poll `remote_task_status` for updates or call `remote_task_cancel` to stop it.
 5. Review the answer against the source material before acting on it.
 
 This source path has automated tests, but has not yet passed installed two-machine acceptance or a live Linux model run. It is not included in the v0.2.6 or v0.2.14 installers. Watch the [illustrated AI handoff overview](https://meharajm.github.io/compute-relay/#ai-handoff) or see the [implementation and hardware acceptance plan](plans/compact-model-handoff.md).

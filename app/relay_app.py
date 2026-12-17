@@ -34,7 +34,7 @@ from app.discovery import (
     list_pairing_requests, worker_ssh_port,
 )
 from app.config_io import atomic_write_json, atomic_write_text, config_lock, read_json_object
-from app import lifecycle
+from app import host_session, lifecycle
 from app import pairing
 from app import release_update
 from app.pairing_transfer import HostKeyShare, PairingReview, SHARE_TTL_SECONDS, fetch_host_key, review_host_request
@@ -53,6 +53,7 @@ STATE = {
     "issue": "",
 }
 BEACON = WorkerBeacon()
+HOST_SESSION = None
 SCANNER = HostScanner()
 PAIRING_ANNOUNCEMENT = PairingAnnouncement()
 HOST_KEY_SHARE = HostKeyShare()
@@ -380,7 +381,9 @@ async function api(path, opts) {
   });
   if (!response.ok) {
     const body = response.body || {};
-    throw new Error(body.error || body.message || `Request failed (${response.status})`);
+    const error = new Error(body.error || body.message || `Request failed (${response.status})`);
+    error.code = body.code;
+    throw error;
   }
   return response.body;
 }
@@ -396,15 +399,15 @@ function renderWorkerCredentials(records) {
     row.className = 'credential-row';
     const detail = document.createElement('div');
     detail.className = 'muted';
-    detail.textContent = `Fingerprint: ${credential.fingerprint}\nCredential ID: ${credential.credential_id}\nHost ID: ${credential.host_id}\nGrants: ${credential.grants.join(', ')}`;
+    detail.textContent = (credential.inference_unknown ? 'Inference permission unknown. Remove access to confirm.\\n' : '') + `Fingerprint: ${credential.fingerprint}\nCredential ID: ${credential.credential_id}\nHost ID: ${credential.host_id}\nGrants: ${credential.grants.join(', ')}`;
     const button = document.createElement('button');
     button.type = 'button';
     button.textContent = 'Revoke';
     button.addEventListener('click', () => revokeWorkerCredential(credential.credential_id, button));
     const inference = document.createElement('button');
     inference.type = 'button';
-    const enable = !credential.grants.includes('inference');
-    inference.textContent = enable ? 'Allow local inference' : 'Remove inference access';
+    const enable = !credential.inference_unknown && !credential.grants.includes('inference');
+    inference.textContent = credential.inference_unknown ? 'Remove possible inference access' : enable ? 'Allow local inference' : 'Remove inference access';
     inference.addEventListener('click', () => changeInferenceAccess(credential, enable, inference));
     row.append(detail, inference, button);
     list.append(row);
@@ -527,6 +530,7 @@ async function changeInferenceAccess(credential, enabled, button) {
     await loadWorkerCredentials();
   } catch (error) {
     status.textContent = error.message;
+    await loadWorkerCredentials();
     button.disabled = false;
   }
 }
@@ -816,8 +820,13 @@ let modelPollBusy = false;
 let modelCheckBusy = false;
 let modelCancelRequested = false;
 let modelRequestId = '';
-let modelRequestKey = '';
+let modelViewRevision = 0;
 function modelTaskStorageKey(fingerprint) { return 'computeRelayTask:' + fingerprint; }
+function modelPendingStorageKey(fingerprint) { return 'computeRelayPending:' + fingerprint; }
+function pendingModelRequest(fingerprint) {
+  try { return JSON.parse(sessionStorage.getItem(modelPendingStorageKey(fingerprint)) || 'null'); }
+  catch (_) { return null; }
+}
 function setModelWorker(fingerprint, connected) {
   const next = typeof fingerprint === 'string' ? fingerprint : '';
   const changed = next !== modelWorkerFingerprint;
@@ -829,13 +838,17 @@ function setModelWorker(fingerprint, connected) {
   document.getElementById('modelForm').hidden = !ready ||
     (!document.getElementById('agentModel').options.length && !modelTask);
   if (changed) {
+    modelViewRevision++;
+    modelPollBusy = false;
+    modelCheckBusy = false;
     modelTask = null;
     modelRequestId = '';
-    modelRequestKey = '';
     modelCancelRequested = false;
     document.getElementById('agentOut').textContent = '';
     document.getElementById('agentOut').hidden = true;
     document.getElementById('agentModel').replaceChildren();
+    document.getElementById('agentPrompt').value = '';
+    document.getElementById('taskOut').textContent = '';
     document.getElementById('agentPrompt').disabled = false;
     document.getElementById('agentSend').disabled = false;
     document.getElementById('agentCancel').hidden = true;
@@ -857,19 +870,24 @@ function setModelWorker(fingerprint, connected) {
   }
   if (!next) document.getElementById('modelStatus').textContent = 'Pair a Linux Worker while Host is running.';
   else if (!connected) document.getElementById('modelStatus').textContent = 'Start Host and verify the paired Worker status.';
-  else if ((changed || connectionChanged) && !modelTask && !modelCheckBusy) document.getElementById('modelStatus').textContent = 'Worker status verified. Check models after the Worker owner approves local inference.';
+  else if ((changed || connectionChanged) && !modelTask && !modelCheckBusy) {
+    document.getElementById('modelStatus').textContent = pendingModelRequest(next)
+      ? 'A previous submission may be pending. Check models and re-enter the same text to recover it.'
+      : 'Worker status verified. Check models after the Worker owner approves local inference.';
+  }
   if (ready && modelTask) readModelTask(false);
 }
 async function loadModels() {
   const status = document.getElementById('modelStatus');
   const button = document.getElementById('checkModels');
   const fingerprint = modelWorkerFingerprint;
+  const revision = modelViewRevision;
   modelCheckBusy = true;
   button.disabled = true;
   status.textContent = 'Checking the Worker grant and local models…';
   try {
     const d = await api('/api/local-models');
-    if (fingerprint !== modelWorkerFingerprint || d.worker_fingerprint !== fingerprint) return;
+    if (revision !== modelViewRevision || fingerprint !== modelWorkerFingerprint || d.worker_fingerprint !== fingerprint) return;
     if (!d.ok) throw new Error(d.error || 'Worker model discovery failed.');
     const models = Array.isArray(d.models) ? d.models : [];
     const select = document.getElementById('agentModel');
@@ -885,13 +903,15 @@ async function loadModels() {
       ? `Worker approved ${models.length} local model${models.length === 1 ? '' : 's'}.`
       : 'No local model is available or this Host has not been approved for inference. Check Magnitude and Worker approval.';
   } catch (error) {
-    if (fingerprint !== modelWorkerFingerprint) return;
+    if (revision !== modelViewRevision || fingerprint !== modelWorkerFingerprint) return;
     document.getElementById('modelForm').hidden = true;
     document.getElementById('agentModel').replaceChildren();
     status.textContent = error.message;
   } finally {
-    modelCheckBusy = false;
-    if (fingerprint === modelWorkerFingerprint) button.disabled = !modelWorkerConnected;
+    if (revision === modelViewRevision) {
+      modelCheckBusy = false;
+      button.disabled = !modelWorkerConnected;
+    }
   }
 }
 async function submitModelTask() {
@@ -904,40 +924,66 @@ async function submitModelTask() {
     return;
   }
   const button = document.getElementById('agentSend');
+  const fingerprint = modelWorkerFingerprint;
+  const revision = modelViewRevision;
+  const model = document.getElementById('agentModel').value;
+  let requestId = '';
   button.disabled = true;
   document.getElementById('taskOut').textContent = 'Sending approved text to the Worker…';
   document.getElementById('agentOut').textContent = '';
   document.getElementById('agentOut').hidden = false;
-  const requestKey = JSON.stringify([document.getElementById('agentModel').value, prompt]);
-  if (requestKey !== modelRequestKey) {
-    modelRequestKey = requestKey;
-    modelRequestId = crypto.randomUUID();
-  }
-  const requestId = modelRequestId;
-  const fingerprint = modelWorkerFingerprint;
-  const model = document.getElementById('agentModel').value;
   try {
+    const bytes = new TextEncoder().encode(JSON.stringify([model, prompt]));
+    const hash = await crypto.subtle.digest('SHA-256', bytes);
+    const digest = Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join('');
+    if (revision !== modelViewRevision || fingerprint !== modelWorkerFingerprint || modelTask) return;
+    const pending = pendingModelRequest(fingerprint);
+    const fresh = pending && Date.now() - pending.created < 300000;
+    if (pending) {
+      const message = pending.digest === digest && fresh
+        ? 'The previous submission may have reached the Worker. Retry only if the same Worker service is still running and the task is within five minutes. Continue?'
+        : 'A previous submission may still be running. Start a new task and discard its recovery ID?';
+      if (!window.confirm(message)) return;
+    }
+    requestId = pending && pending.digest === digest && fresh ? pending.id : crypto.randomUUID();
+    modelRequestId = requestId;
+    const created = pending?.id === requestId ? pending.created : Date.now();
+    sessionStorage.setItem(modelPendingStorageKey(fingerprint), JSON.stringify({id: requestId, digest, created}));
     const task = await api('/api/local-agent', {method: 'POST', body: JSON.stringify({
       op: 'task.submit', worker_fingerprint: fingerprint, model,
       text: prompt, max_tokens: 256, timeout: 180, request_id: requestId
     })});
-    if (fingerprint !== modelWorkerFingerprint) {
-      if (task.ok && task.id) sessionStorage.setItem(modelTaskStorageKey(fingerprint),
-        JSON.stringify({id: task.id, sequence: 0}));
+    const saved = pendingModelRequest(fingerprint);
+    if (task.ok && task.id && saved?.id === requestId && !sessionStorage.getItem(modelTaskStorageKey(fingerprint))) {
+      sessionStorage.setItem(modelTaskStorageKey(fingerprint), JSON.stringify({id: task.id, sequence: 0}));
+      sessionStorage.removeItem(modelPendingStorageKey(fingerprint));
+    }
+    if (revision !== modelViewRevision || fingerprint !== modelWorkerFingerprint || requestId !== modelRequestId) {
+      if (fingerprint === modelWorkerFingerprint && task.ok && task.id && !modelTask && !modelRequestId &&
+          JSON.parse(sessionStorage.getItem(modelTaskStorageKey(fingerprint)) || 'null')?.id === task.id) {
+        modelTask = {id: task.id, sequence: 0};
+        button.disabled = true;
+        document.getElementById('agentPrompt').disabled = true;
+        readModelTask(false);
+      }
       return;
     }
     if (!task.ok || !task.id) throw new Error(task.error || 'Worker task could not start.');
+    document.getElementById('agentOut').textContent = task.text || '';
     modelTask = {id: task.id, sequence: task.sequence};
     modelRequestId = '';
-    modelRequestKey = '';
-    sessionStorage.setItem(modelTaskStorageKey(modelWorkerFingerprint), JSON.stringify(modelTask));
-    document.getElementById('taskOut').textContent = `Worker task ${task.state}. Model may take longer on its first run.`;
+    sessionStorage.setItem(modelTaskStorageKey(fingerprint), JSON.stringify(modelTask));
+    document.getElementById('taskOut').textContent = 'Worker task ' + task.state + '. Model may take longer on its first run.';
     document.getElementById('agentCancel').hidden = false;
     document.getElementById('agentResume').hidden = true;
     document.getElementById('agentPrompt').disabled = true;
   } catch (error) {
-    document.getElementById('taskOut').textContent = error.message;
-    button.disabled = false;
+    if (revision === modelViewRevision && fingerprint === modelWorkerFingerprint &&
+        (!requestId || requestId === modelRequestId)) {
+      document.getElementById('taskOut').textContent = error.message + ' A submission may have reached the Worker.';
+    }
+  } finally {
+    if (revision === modelViewRevision && !modelTask) button.disabled = false;
   }
 }
 async function readModelTask(cancel) {
@@ -948,6 +994,7 @@ async function readModelTask(cancel) {
   }
   modelPollBusy = true;
   const fingerprint = modelWorkerFingerprint;
+  const revision = modelViewRevision;
   const taskId = modelTask.id;
   const shouldCancel = cancel || modelCancelRequested;
   const status = document.getElementById('taskOut');
@@ -956,7 +1003,7 @@ async function readModelTask(cancel) {
       const stopped = await api('/api/local-agent', {method: 'POST', body: JSON.stringify({
         op: 'task.cancel', task_id: taskId, worker_fingerprint: fingerprint
       })});
-      if (fingerprint !== modelWorkerFingerprint || modelTask?.id !== taskId) return;
+      if (revision !== modelViewRevision || fingerprint !== modelWorkerFingerprint || modelTask?.id !== taskId) return;
       if (!stopped.ok) throw new Error(stopped.error || 'Cancellation request failed.');
       modelCancelRequested = false;
       status.textContent = 'Cancellation requested. Waiting for the Worker to stop generation…';
@@ -964,7 +1011,7 @@ async function readModelTask(cancel) {
     const snapshot = await api('/api/local-agent', {method: 'POST', body: JSON.stringify({
       op: 'task.get', task_id: taskId, after: modelTask.sequence, worker_fingerprint: fingerprint
     })});
-    if (fingerprint !== modelWorkerFingerprint || modelTask?.id !== taskId) return;
+    if (revision !== modelViewRevision || fingerprint !== modelWorkerFingerprint || modelTask?.id !== taskId) return;
     if (!snapshot.ok) throw new Error(snapshot.error || 'Worker task status is unavailable.');
     const output = document.getElementById('agentOut');
     if (snapshot.text) output.textContent += snapshot.text;
@@ -983,19 +1030,24 @@ async function readModelTask(cancel) {
       document.getElementById('agentResume').hidden = true;
     }
   } catch (error) {
-    if (fingerprint !== modelWorkerFingerprint || modelTask?.id !== taskId) return;
+    if (revision !== modelViewRevision || fingerprint !== modelWorkerFingerprint || modelTask?.id !== taskId) return;
+    if (['task_not_found', 'unauthorized', 'worker_stopped'].includes(error.code)) {
+      status.textContent = error.message + ' This task is no longer available.';
+      document.getElementById('agentOut').textContent = '';
+      finishModelTask();
+      return;
+    }
     status.textContent = error.message + ' The task ID is kept so you can check again.';
     document.getElementById('agentCancel').hidden = true;
     document.getElementById('agentResume').hidden = false;
   } finally {
-    modelPollBusy = false;
+    if (revision === modelViewRevision) modelPollBusy = false;
   }
 }
 function finishModelTask() {
   sessionStorage.removeItem(modelTaskStorageKey(modelWorkerFingerprint));
   modelTask = null;
   modelRequestId = '';
-  modelRequestKey = '';
   modelCancelRequested = false;
   document.getElementById('agentCancel').hidden = true;
   document.getElementById('agentResume').hidden = true;
@@ -1008,7 +1060,7 @@ async function checkRuntime() {
   try {
     const d = await api('/api/worker-models');
     status.textContent = d.ok
-      ? d.models.length ? `Magnitude is available with ${d.models.length} model${d.models.length === 1 ? '' : 's'}:\n${d.models.join('\n')}`
+      ? d.models.length ? `Magnitude is available with ${d.models.length} model${d.models.length === 1 ? '' : 's'}:\n${d.models.join('\\n')}`
         : 'Magnitude is available. No models are downloaded yet. Open Magnitude to choose a recommended text model.'
       : d.error;
   } catch (error) {
@@ -1302,7 +1354,10 @@ def _worker_credentials_from_config(config: dict) -> list[dict]:
 def worker_credential_list() -> list[dict]:
     if (message := _worker_credential_mode_error()) is not None:
         raise ValueError(message)
-    return _worker_credentials_from_config(read_json_object(CONFIG_PATH))
+    config = read_json_object(CONFIG_PATH)
+    pending = config.get("relay_inference_pending", [])
+    return [{**record, "inference_unknown": True} if record["credential_id"] in pending else record
+            for record in _worker_credentials_from_config(config)]
 
 
 def _save_worker_credential(metadata: dict) -> None:
@@ -1327,6 +1382,7 @@ def _remove_worker_credential(credential_id: str) -> None:
         if len(remaining) == len(records):
             return
         config[WORKER_CREDENTIALS_KEY] = remaining
+        config["relay_inference_pending"] = [item for item in config.get("relay_inference_pending", []) if item != credential_id]
         atomic_write_json(CONFIG_PATH, config, mode=0o600)
 
 
@@ -1555,14 +1611,20 @@ def change_inference_access(payload: dict) -> tuple[int, dict]:
                     return 404, {"error": "The selected Host is missing from Worker settings."}
                 request = {"action": "credential-inference", "credential_id": credential_id,
                            "fingerprint": record["fingerprint"], "enabled": enabled}
+                pending = config.get("relay_inference_pending", [])
+                if not isinstance(pending, list):
+                    raise ValueError("Invalid pending inference permissions.")
+                config["relay_inference_pending"] = list(dict.fromkeys([*pending, credential_id]))
+                atomic_write_json(CONFIG_PATH, config, mode=0o600)
                 ok, result = lifecycle._linux_credential_helper("credential-inference", request)
                 if not ok:
-                    return 409, {"error": str(result)[:1000]}
+                    return 409, {"error": "Permission state is unknown. Remove inference access to confirm. " + str(result)[:800]}
                 grants = worker_credentials.INFERENCE_GRANTS if enabled else worker_credentials.INITIAL_GRANTS
                 if result != {"ok": True, "credential_id": credential_id, "grants": grants}:
                     return 502, {"error": "Could not confirm the permission change. Retry or revoke this Host."}
                 record["grants"] = list(grants)
                 config[WORKER_CREDENTIALS_KEY] = records
+                config["relay_inference_pending"] = [item for item in config["relay_inference_pending"] if item != credential_id]
                 atomic_write_json(CONFIG_PATH, config, mode=0o600)
         except (ValueError, TypeError, OSError) as error:
             return 409, {"error": f"Worker settings could not be synchronized: {error}. Retry or revoke this Host."}
@@ -1637,6 +1699,7 @@ def start_role() -> tuple[bool, str]:
 
 
 def _start_role() -> tuple[bool, str]:
+    global HOST_SESSION
     mode = STATE["mode"]
     if mode == "worker" and platform.system() != "Linux":
         return False, "Worker mode is unavailable on this platform. Use a Linux Worker."
@@ -1649,9 +1712,13 @@ def _start_role() -> tuple[bool, str]:
             return False, message
     else:
         try:
+            CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            HOST_SESSION = host_session.acquire(CONFIG_PATH)
             SCANNER.start()
         except OSError as error:
-            STATE["issue"] = f"LAN discovery could not start: {error}"
+            host_session.release(HOST_SESSION)
+            HOST_SESSION = None
+            STATE["issue"] = f"Host could not start: {error}"
             return False, STATE["issue"]
     try:
         persist_role_state(mode, True)
@@ -1660,6 +1727,8 @@ def _start_role() -> tuple[bool, str]:
             lifecycle.stop_worker()
         else:
             SCANNER.stop()
+            host_session.release(HOST_SESSION)
+            HOST_SESSION = None
         return False, f"{mode.title()} did not start because its state could not be saved: {error}"
     STATE.update(running=True, issue="")
     return True, f"{mode.title()} is running."
@@ -1671,6 +1740,7 @@ def stop_role() -> tuple[bool, str]:
 
 
 def _stop_role() -> tuple[bool, str]:
+    global HOST_SESSION
     mode = STATE["mode"]
     if mode == "worker":
         ok, message = lifecycle.stop_worker()
@@ -1682,6 +1752,8 @@ def _stop_role() -> tuple[bool, str]:
             STATE.update(running=False, issue=message)
             return False, message
     else:
+        host_session.release(HOST_SESSION)
+        HOST_SESSION = None
         SCANNER.stop()
         stop_pairing_review()
         HOST_KEY_SHARE.stop()
@@ -1911,7 +1983,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "code": "host_stopped", "error": "Start Host before checking Worker models."}, status=409)
                 return
             config = _config()
-            result = compute_handoff.request_worker(config, {"op": "worker.capabilities"})
+            result = compute_handoff.request_worker(config, {"op": "worker.capabilities"}, config_path=CONFIG_PATH)
             self._send_json({**result, "worker_fingerprint": config.get("worker_host_fingerprint")},
                             status=200 if result.get("ok") else 409)
             return
@@ -2129,15 +2201,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             fingerprint = payload.pop("worker_fingerprint", None)
             config = _config()
-            if (not isinstance(fingerprint, str) or
+            if (not isinstance(fingerprint, str) or not fingerprint.isascii() or
                     not isinstance(config.get("worker_host_fingerprint"), str) or
-                    not hmac.compare_digest(fingerprint, config["worker_host_fingerprint"])):
+                    not config["worker_host_fingerprint"].isascii() or not hmac.compare_digest(fingerprint, config["worker_host_fingerprint"])):
                 self._send_json({"ok": False, "code": "worker_changed", "error": "The paired Worker changed. Check status and models again."}, status=409)
                 return
             if payload.get("op") not in ("task.submit", "task.get", "task.cancel"):
                 self._send_json({"ok": False, "code": "invalid_request", "error": "Choose a Worker task action."}, status=400)
                 return
-            result = compute_handoff.request_worker(config, payload)
+            result = compute_handoff.request_worker(config, {**payload, "worker_fingerprint": fingerprint}, config_path=CONFIG_PATH)
             self._send_json(result, status=200 if result.get("ok") else 409)
             return
 
@@ -2337,7 +2409,9 @@ def worker_service_main() -> int:
             print(message, file=sys.stderr)
             return 1
         while not stopped.wait(1):
-            pass
+            if task_server.failed.is_set():
+                print("Worker task listener failed.", file=sys.stderr)
+                return 1
     finally:
         BEACON.stop()
         task_server.close()
@@ -2346,6 +2420,7 @@ def worker_service_main() -> int:
 
 
 def load_saved_role() -> None:
+    global HOST_SESSION
     try:
         config = read_json_object(CONFIG_PATH)
     except (OSError, ValueError) as error:
@@ -2362,10 +2437,13 @@ def load_saved_role() -> None:
         STATE["running"] = lifecycle.worker_is_running()
     elif config.get("role_running") is True:
         try:
+            HOST_SESSION = host_session.acquire(CONFIG_PATH)
             SCANNER.start()
             STATE["running"] = SCANNER.is_running()
         except OSError as error:
-            STATE.update(running=False, issue=f"LAN discovery could not start: {error}")
+            host_session.release(HOST_SESSION)
+            HOST_SESSION = None
+            STATE.update(running=False, issue=f"Host could not start: {error}")
 
 
 def integrate_agent(agent: str) -> tuple[bool, str]:
@@ -2383,7 +2461,7 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
             "io.modelcontextprotocol/clientCapabilities": {},
         }
         def _read_response(process: subprocess.Popen, expected_id: int) -> dict:
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + 12
             while time.monotonic() < deadline:
                 readable, _, _ = select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))
                 if not readable:
@@ -2684,6 +2762,7 @@ def main() -> int:
     except KeyboardInterrupt:
         print("\nStopping Compute Relay App.")
     finally:
+        host_session.release(HOST_SESSION)
         BEACON.stop()
         SCANNER.stop()
         stop_pairing_review()

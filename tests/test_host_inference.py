@@ -1,3 +1,6 @@
+import json
+from pathlib import Path
+import tempfile
 import unittest
 import uuid
 from unittest.mock import patch
@@ -59,16 +62,55 @@ class HostInferenceTests(unittest.TestCase):
         probe.assert_not_called()
 
     def test_submit_preflights_capability_before_sending_prompt(self):
-        config = {"managed_pairing": True, "selected_role": "host", "role_running": True}
+        config = {"managed_pairing": True, "selected_role": "host", "role_running": True,
+                  "worker_host_fingerprint": "SHA256:" + "a" * 43}
         with patch.object(compute_handoff, "_exchange_worker_frame", return_value={
             "ok": True, "models": ["available"], "operations": ["models.list", "task.submit", "task.get", "task.cancel"],
         }) as exchange:
             result = compute_handoff.request_worker(config, {
                 "op": "task.submit", "model": "not-listed", "text": "private text",
+                "worker_fingerprint": config["worker_host_fingerprint"],
             })
         self.assertEqual(result["code"], "capability_unavailable")
         self.assertNotIn("private text", repr(result))
         exchange.assert_called_once()
+
+    def test_invalid_utf8_config_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_bytes(b"\xff")
+            self.assertFalse(compute_handoff.host_role_ready(path))
+            with self.assertRaises(SystemExit):
+                compute_handoff.load_config(path)
+
+    def test_target_gate_requires_live_host_and_unchanged_pairing(self):
+        from app import host_session
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            config = {"managed_pairing": True, "pairing_protocol": 1, "selected_role": "host", "role_running": True,
+                      "worker_host_fingerprint": "first", "ssh_host": "worker"}
+            path.write_text(json.dumps(config))
+            fd = host_session.acquire(path)
+            try:
+                self.assertTrue(compute_handoff.host_target_ready(path, config))
+                path.write_text(json.dumps({**config, "managed_pairing": False}))
+                self.assertFalse(compute_handoff.host_target_ready(path, config))
+                path.write_text(json.dumps({**config, "worker_host_fingerprint": "second"}))
+                self.assertFalse(compute_handoff.host_target_ready(path, config))
+                path.write_text(json.dumps(config))
+            finally:
+                host_session.release(fd)
+            self.assertFalse(compute_handoff.host_target_ready(path, config))
+
+    def test_submit_rejects_changed_worker_before_transport(self):
+        config = {"worker_host_fingerprint": "SHA256:" + "a" * 43}
+        with patch.object(compute_handoff, "_exchange_worker_frame") as exchange:
+            result = compute_handoff.request_worker(config, {
+                "op": "task.submit", "model": "small", "text": "private",
+                "worker_fingerprint": "SHA256:" + "b" * 43,
+            })
+        self.assertEqual(result["code"], "worker_changed")
+        exchange.assert_not_called()
 
 
 if __name__ == "__main__":

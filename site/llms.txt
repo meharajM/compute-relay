@@ -11,9 +11,10 @@
 - [v0.2.6 Codex setup](https://github.com/meharajM/compute-relay#set-up-codex-on-a-mac): run builds and tests on Linux from a Mac. Use a committed revision for a separate worktree. Local uncommitted changes do not transfer.
 - [v0.2.14 source preview](https://github.com/meharajM/compute-relay/blob/main/docs/getting-started-0.2.14-preview.md): macOS or Linux Host, Linux Worker. Dedicated SSH key, five-digit comparison and Worker approval. Only aggregate status is enabled.
 - [Local AI handoff implementation plan](https://github.com/meharajM/compute-relay/blob/codex/worker-isolation-design/plans/compact-model-handoff.md): the source branch adds bounded text handoff to an owner-approved Magnitude model on Linux. Source tests pass; installed two-machine acceptance and a live generation remain pending. This is not an installer feature.
-- [Illustrated AI handoff overview](https://meharajm.github.io/compute-relay/#ai-handoff): animation of the Mac lead-agent → Compute Relay → Linux local model → Mac review flow; it is not a live screen recording.
 
 ## Discover and use an existing installation
+
+The execution example below applies to the v0.2.6 release only. The v0.2.14 preview is status-only. For the source text handoff, call `remote_models`, then pass its `worker_fingerprint` and selected model to `remote_model_submit`.
 
 1. Check the client's live MCP tools for compute_relay, remote_status and remote_exec. Check `command -v compute-handoff`, `$HOME/.local/bin/compute-handoff`, the Compute Handoff skill and the compute_relay entry in ~/.codex/config.toml. Keep config values and credentials private.
 2. For an authorized, paired target, call remote_status with {}. Check the intended Worker before any command. If only status is available, report that limit. Do not replace a preview or switch to account-level SSH automatically.

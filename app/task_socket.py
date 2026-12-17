@@ -1,5 +1,6 @@
 """Private Linux service transport for authenticated forced-command dispatchers."""
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -77,6 +78,7 @@ class TaskSocketServer:
         self.listener = None
         self.thread = None
         self.stop = threading.Event()
+        self.failed = threading.Event()
         self.slots = threading.BoundedSemaphore(12)
         self.clients = set()
         self.lock = threading.Lock()
@@ -119,7 +121,15 @@ class TaskSocketServer:
             raise
         self.listener = listener
         self.thread = threading.Thread(target=self._accept, daemon=True, name="relay-task-socket")
-        self.thread.start()
+        try:
+            self.thread.start()
+        except RuntimeError:
+            self.thread = None
+            listener.close()
+            self.listener = None
+            if os.path.samestat(self.socket_info, SOCKET.lstat()):
+                SOCKET.unlink()
+            raise
 
     def _accept(self):
         while not self.stop.is_set():
@@ -127,7 +137,13 @@ class TaskSocketServer:
                 sock, _ = self.listener.accept()
             except socket.timeout:
                 continue
-            except OSError:
+            except OSError as error:
+                if self.stop.is_set():
+                    return
+                if error.errno in (errno.EINTR, errno.EAGAIN, errno.ECONNABORTED):
+                    self.stop.wait(0.05)
+                    continue
+                self.failed.set()
                 return
             if not self.slots.acquire(False):
                 sock.close()
@@ -135,7 +151,15 @@ class TaskSocketServer:
             client = threading.Thread(target=self._handle, args=(sock,), daemon=True)
             with self.lock:
                 self.clients.add(client)
-            client.start()
+            try:
+                client.start()
+            except RuntimeError:
+                with self.lock:
+                    self.clients.discard(client)
+                sock.close()
+                self.slots.release()
+                self.failed.set()
+                return
 
     def _handle(self, sock):
         from app.worker_protocol import _error_response, parse_request_frame, ProtocolError

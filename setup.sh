@@ -56,7 +56,7 @@ PY
     python3 "$ROOT/doctor.py" worker || fail "worker checks failed; run ./doctor.py worker for details."
     printf '\nLinux Worker prerequisites are ready. This does not install or verify the packaged forced-command helper.\n'
     printf 'When a compatible Worker package is installed, approve the Host Relay key locally and verify status from Host mode.\n'
-    printf 'Task, browser, model, process, GPU, Git, and A2A capabilities remain unavailable in this source-stage cutover.\n'
+    printf 'Approved text inference requires a running Host, Worker approval, and a local Magnitude model. Browser, shell, Git and A2A access remain unavailable.\n'
 }
 
 install_cli() {
