@@ -52,4 +52,4 @@ Optional terminal setup on Linux uses `./setup.sh worker` to install prerequisit
 
 Version 0.2.13 introduced in-app update checks. The preview checks at launch and every six hours while its window is open. If offered an **Update**, Linux requires administrator authorization and restarts an active Worker service. Status may be briefly unavailable. Pairing and settings are carried over by the updater.
 
-For release preparation, use the expected macOS ZIP and Linux DEB asset names on the matching stable `vX.Y.Z` release. The updater requires GitHub's asset digest. Keep the macOS signing identity compatible with the installed app. See the [release plan](../plans/release-and-local-inference.md#release-a--a-reliable-first-installation) for installed acceptance.
+For release preparation, use the expected macOS ZIP and Linux DEB asset names on the matching stable `vX.Y.Z` release. The updater requires GitHub's asset digest. Keep the macOS signing identity compatible with the installed app. See the [release plan](../plans/single-install-setup.md#implementation-order) for installed acceptance.

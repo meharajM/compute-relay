@@ -8,6 +8,7 @@ import sys
 
 from app.sandbox_runtime import BUBBLEWRAP, BUBBLEWRAP_VERSION, CGROUP_CONTROLLERS
 from app.build_info import inspect_build
+from app.lifecycle import PKEXEC_ERROR, _trusted_pkexec
 from app.setup_ai import check_ai_readiness
 
 
@@ -31,6 +32,12 @@ def _tool(name, fallback=None):
     if shutil.which(name) or (fallback and shutil.which(fallback)):
         return "ready", "Executable found."
     return "missing", "Executable not found."
+
+
+def _pkexec():
+    if not _trusted_pkexec():
+        return "incompatible", PKEXEC_ERROR
+    return "ready", "Trusted system authorization executable found."
 
 
 def _bubblewrap():
@@ -124,7 +131,7 @@ def inspect_setup(role: str) -> dict:
             check("bwrap", _bubblewrap)
             check("systemd", _systemd)
             check("cgroup_v2", _cgroup)
-            check("pkexec", _tool, "/usr/bin/pkexec")
+            check("pkexec", _pkexec)
             check("avahi-browse", _tool, "avahi-browse")
             check("avahi-publish-service", _tool, "avahi-publish-service")
             check("ai_inventory", _ai_inventory, optional=True)

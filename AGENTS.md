@@ -1,5 +1,10 @@
 # Repository guidance
 
+## Planning and documentation
+
+- Read and follow [agent.json](agent.json) for every task. It identifies the single master plan and the rules for notifying the user, tracking work, updating documentation, and publishing authorized changes.
+- Keep the full plan and implementation status in [the master plan](plans/single-install-setup.md). Use its existing sections and checkboxes when possible.
+
 ## Project learning
 
 - For every task in this repository, read and apply [project learning](skills/project-learning/SKILL.md). Use its recorded evidence and update the project learning record when the task reveals a reusable lesson.

@@ -1,5 +1,21 @@
 # Compute Relay no-terminal setup
 
+## Planning rules — 2026-12-18
+
+Added [agent instructions](agent.json) and linked them from `AGENTS.md`. The [master plan](plans/single-install-setup.md) owns priorities, conflicts and completion evidence. Agents must notify the user of new plans and update affected documentation before committing and pushing authorized changes.
+
+## Plan consolidation — 2026-12-18
+
+[The master plan](plans/single-install-setup.md) now contains the implementation order, security decisions, deferred capabilities, Harness² workflow and full hardware test catalog. Superseded plan files were removed and links updated. Legacy owner-account pairings require fresh restricted pairing. Compatible restricted builds may use verified upgrades. Documentation links and whitespace were checked. No hardware tests or application changes were performed for this consolidation.
+
+## Documentation review — 2026-12-18
+
+Setup, handoff and security plans overlap. Historical sections describe status-only access or legacy remote execution. Current source conditionally exposes bounded text inference. Recommend one active setup and installed-acceptance plan, with hardware cases as supporting material. Preserve security requirements and historical evidence pending review. No plans deleted or application changes made.
+
+## Mac and Linux resource sharing — 2026-12-18
+
+[One report](docs/research/mac-linux-resource-sharing.md) consolidates the hardware evidence, Ethernet setup, distributed inference research and proposed experiments. The last physical status check timed out before SSH authentication. Resume the [current-build tests](plans/single-install-setup.md#hardware-acceptance-and-test-procedures) first. Resource-sharing changes are deferred.
+
 ## v0.2.16 app and Worker connectivity check — 2026-12-17
 
 - Installed and launched the published Mac arm64 DMG. The app UI reports v0.2.16, its bundled build manifest verifies commit `ee18ca046f2f24a1d9aace367246270d48e58d65`, and the packaged Python backend is listening on loopback with an active Electron connection. The Host scanner is bound on UDP 45454.
@@ -32,22 +48,22 @@
 ## Setup plan review — 2026-12-17
 
 - The [reviewed setup plan](plans/single-install-setup.md#review-outcome) now defines dependency decisions, interrupted setup, role and permission changes, same-version repair and [decisions awaiting evidence](plans/single-install-setup.md#decisions-that-still-need-evidence).
-- The [installation case catalog](plans/linux-hardware-test-plan.md#installation-case-catalog) contains 45 cases in nine groups plus six combined failures. Desktop-only use and each agent integration have separate acceptance criteria. This was a documentation review. The new cases remain unrun.
+- The [installation case catalog](plans/single-install-setup.md#installation-case-catalog) contains 45 cases in nine groups plus six combined failures. Desktop-only use and each agent integration have separate acceptance criteria. This was a documentation review. The new cases remain unrun.
 
 ## One-install setup planning — 2026-12-17
 
-- The [implementation plan](plans/single-install-setup.md) covers one Compute Relay download per machine, automatic reuse or installation of role dependencies, verified Magnitude provisioning, owner-approved model acquisition and recovery. The [hardware plan](plans/linux-hardware-test-plan.md#one-install-acceptance) now includes clean, partial, repeat and interrupted setup.
+- The [implementation plan](plans/single-install-setup.md) covers one Compute Relay download per machine, automatic reuse or installation of role dependencies, verified Magnitude provisioning, owner-approved model acquisition and recovery. The [hardware plan](plans/single-install-setup.md#one-install-acceptance) now includes clean, partial, repeat and interrupted setup.
 - Today's Worker helper installs a missing OpenSSH server. The AI screen still expects an existing Magnitude installation. First milestone is a clean Mint install through paired status, followed by a second setup run with no extra changes. Planning only. No new build, installation or live hardware pass.
 
 ## Linux hardware test execution — 2026-12-17
 
-- Started the [hardware test plan](plans/linux-hardware-test-plan.md). Mac source suite ran 362 tests with 27 skips and no failures. Desktop syntax checks passed.
+- Started the [hardware test plan](plans/single-install-setup.md#hardware-acceptance-and-test-procedures). Mac source suite ran 362 tests with 27 skips and no failures. Desktop syntax checks passed.
 - DNS resolved the saved target, but TCP and both authenticated-status attempts timed out before SSH authentication. A 15-second passive listen saw no Relay beacons. N1–N4 need Linux console and connectivity verification.
 - Installed Mac 0.2.12 and the local 0.2.14 Mac archive lack the new inference modules. Local Linux DEBs are 0.2.10 variants. Matching candidate packages and real Linux model tests remain open. No device settings, packages or permissions changed.
 
 ## Linux hardware acceptance planning — 2026-12-17
 
-- The [Linux hardware test plan](plans/linux-hardware-test-plan.md) covers the installed Mac and Linux pair, direct Magnitude and Relay trials, access removal, recovery and measurements. [CI on main at 45b4e25](https://github.com/meharajM/compute-relay/actions/runs/49978450849) succeeded on Ubuntu and macOS, including 48 Linux sandbox tests with no skips in that job.
+- The [Linux hardware test plan](plans/single-install-setup.md#hardware-acceptance-and-test-procedures) covers the installed Mac and Linux pair, direct Magnitude and Relay trials, access removal, recovery and measurements. [CI on main at 45b4e25](https://github.com/meharajM/compute-relay/actions/runs/49978450849) succeeded on Ubuntu and macOS, including 48 Linux sandbox tests with no skips in that job.
 - The saved name resolved, but MCP and CLI status both timed out on the saved SSH endpoint. A nine-second listen saw no beacon. Start at N1–N3 on the Linux console and verify the installed files before stopping the service. The running Mac app is 0.2.12. Current Linux installation, real inference and performance remain unverified.
 - A synthetic stream passed with LF separators and failed with CRLF separators. M2 checks what the actual runtime emits. P4 covers older credential readers that reject records after a permission generation has been written. No package, pairing or permission was changed during planning.
 
@@ -56,7 +72,7 @@
 - Fixed the evaluated desktop script, retained uncertain permission state until removal, bound model submissions to the discovered Worker, and gated managed Host tools on a live process session. Changed grants invalidate earlier tasks. The Worker reports listener failure and rejects incomplete or post-stop generation streams.
 - Reconciled the six conflicting files against the local main reference. The current site retains both tours and the source files for the app walkthrough. Merge commit `688e0f1` integrated the changes into main.
 - macOS source verification passed 362 Python tests with 27 skips. Electron JavaScript syntax, shell syntax and whitespace checks passed. The tests use mocks and temporary files. Linux, installed packages, real Magnitude generation and two-machine acceptance remain deferred.
-- The isolated Harness² desktop-startup evaluation completed. Baseline and selected patches both passed applicability, evaluated JavaScript and model-render checks. No improvement over baseline was established. The compact-model plan records the run and review. See [the plan](plans/compact-model-handoff.md) for remaining release gates.
+- The isolated Harness² desktop-startup evaluation completed. Baseline and selected patches both passed applicability, evaluated JavaScript and model-render checks. No improvement over baseline was established. The compact-model plan records the run and review. See [the plan](plans/single-install-setup.md#current-text-handoff-contract) for remaining release gates.
 
 ## Mac lead agent → Linux local model handoff — 2026-12-17
 
@@ -64,14 +80,14 @@
 - Added focused Host schema/discovery/preflight coverage and desktop Worker binding coverage. The full source suite passes: 350 tests, 27 platform skips; Python compilation, Electron JavaScript syntax, and `git diff --check` pass. Worker protocol tests use real file descriptors to exercise the preserved bounded request-read deadline; a zero-timeout regression test confirms typed timeout behavior.
 - The paired Worker still times out on SSH (`192.168.29.126:22`). Therefore installed packaging, real Magnitude inventory/generation, cancellation on hardware, latency measurements, and two-machine acceptance remain unverified. No matching installer or public inference release exists. The replacement video is not published as a live demo until these gates pass.
 - The old misleading Instagram Reel (`https://www.instagram.com/reel/DhBM5ueCCl1/`) cannot be deleted through the connected Upload-Post API; the authenticated native browser is disabled by Work Settings. Its project-site media was removed. Native Instagram deletion remains pending.
-- See the multi-agent implementation handoff and acceptance gates in [the compact-model plan](plans/compact-model-handoff.md) and [the release plan](plans/release-and-local-inference.md).
+- See the multi-agent implementation handoff and acceptance gates in [the compact-model plan](plans/single-install-setup.md#current-text-handoff-contract) and [the release plan](plans/single-install-setup.md#release-and-pilot-evidence).
 - The new V4 explainer, cover and English captions are copied into the local site source and linked from README/site metadata, with the page describing it as an illustrated source-preview overview. Those site/repository edits are not deployed yet because the public branch does not contain the implementation plan or source changes.
 
 ## Worker-side Magnitude integration — 2026-12-13
 
 - Added a standard-library Magnitude adapter that calls only `127.0.0.1:10100/inference/v1`, sanitizes `/models`, streams OpenAI-compatible chat output, and bounds response bytes. Worker Linux service now starts the existing credential-checked private task socket with this adapter and closes it during shutdown. Socket startup safely removes an owned stale socket, but refuses unexpected paths and a live listener.
 - Verification: focused adapter, Worker lifecycle, and task-service tests passed (16 tests, 1 platform skip); full source suite passed (340 tests, 27 skips); `git diff --check` passed. These are source tests only. No Magnitude server was running and no physical model generation was measured.
-- Remaining for a usable Host flow: installed Linux Worker acceptance, real local model discovery/generation and cancellation; Host MCP model discovery/submission/progress/cancel; owner-facing Magnitude setup/readiness/grant UX; package verification; B1/C1 hardware and latency measurements; non-Linux Worker service/security support; C2 two-machine acceptance and pilot. See [release plan](plans/release-and-local-inference.md).
+- Remaining for a usable Host flow: installed Linux Worker acceptance, real local model discovery/generation and cancellation; Host MCP model discovery/submission/progress/cancel; owner-facing Magnitude setup/readiness/grant UX; package verification; B1/C1 hardware and latency measurements; non-Linux Worker service/security support; C2 two-machine acceptance and pilot. See [release plan](plans/single-install-setup.md#release-and-pilot-evidence).
 
 **Goal** — Deliver a macOS and Linux desktop app for individual developers to choose Host or Worker on either machine, set up packages and SSH through graphical authorization, pair over LAN/existing VPN, and start or stop work without terminal commands.
 
@@ -197,7 +213,7 @@ The latest public installer was v0.2.6 while public main documented the status-o
 - A lock-resilience audit found no Worker code defect: Linux runs `compute-relay-worker@USER.service` as a systemd system service, independent of desktop lock/logout while the laptop is awake. First install and Start/Stop use interactive `pkexec`; suspend pauses CPU/network and is a separate power-policy decision.
 - Remaining: verify Worker Stop and restart, actual service survival across desktop lock while awake, managed-key pairing if needed, development-agent restart, and a work handoff through the installed Host. Current Linux Worker stays available. Mac Host has discovered Linux and verified existing SSH access.
 
-**Plan** — [Implementation and acceptance plan](plans/no-terminal-desktop-setup.md) · **Updated** 2026-12-03
+**Plan** — [Implementation and acceptance plan](plans/single-install-setup.md#completion-order-and-scope-decisions) · **Updated** 2026-12-03
 
 ## Current source, sync, and build
 

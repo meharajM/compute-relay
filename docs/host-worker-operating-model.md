@@ -57,6 +57,10 @@ The Host MCP bridge is available only while the Compute Relay app is running in 
 - Current source starts a private task socket from the Linux Worker service, attaches a Magnitude client restricted to Worker loopback, and exposes Host MCP model/task operations when capability and grant checks pass. No real Magnitude model run or installed package has been verified. Do not describe inference as released or hardware-verified until acceptance passes.
 - No A2A tunnel is required for current MCP work. If an external HTTP client becomes a first-release requirement, add an app-managed localhost tunnel with a restricted key and lifecycle/status checks. Do not expose the token-authenticated endpoint directly to the LAN.
 
+### Direct Ethernet between the Mac and Linux
+
+See the [direct cable setup and pairing constraints](research/mac-linux-resource-sharing.md#direct-cable-setup-for-a-later-comparison) after testing the current builds.
+
 ## Source, build, and machine sync
 
 Compute Relay currently does not set up projects, run tasks, or synchronize Git branches on the Worker. Use local tooling for source changes and explicit, separately authorized repository workflows until the scoped Worker brokers are integrated. Status-only pairing grants no project or task capability.
@@ -147,8 +151,7 @@ The records below describe earlier builds and test runs. They are historical evi
 
 ## Remote memory and RDMA
 
-RDMA moves data between registered buffers; it does not make Worker RAM a coherent extension of Host RAM. Distributed inference must shard model execution or fetch bounded blocks explicitly. Magnitude's GPU/RAM/SSD tiers belong to the machine running Magnitude; Relay can route a Host inference task to that Worker. Apple MLX/JACCL provides distributed execution for supported Mac clusters. These boundaries are verified against current upstream documentation; this repo's installed Worker inference and physical RDMA performance remain unverified. See [remote memory and RDMA research](research/compute-relay-remote-memory-rdma.md).
-
+See the [consolidated research on distributed inference and RDMA](research/mac-linux-resource-sharing.md#distributed-inference-and-rdma) for hardware requirements and experimental designs.
 
 ## Source-preview model handoff
 

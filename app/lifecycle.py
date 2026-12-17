@@ -25,6 +25,8 @@ MAC_LABEL = "com.compute-relay.worker"
 MAC_AGENT = pathlib.Path.home() / "Library" / "LaunchAgents" / f"{MAC_LABEL}.plist"
 LINUX_HELPER = ROOT / "linux_worker_helper.py"
 PKEXEC = pathlib.Path("/usr/bin/pkexec")
+PKEXEC_ERROR = ("Linux authorization requires a root-owned, setuid system pkexec. "
+                "Reinstall its distribution package, then retry.")
 MAX_CREDENTIAL_HELPER_IO_BYTES = 16 * 1024
 LINUX_WORKER_UNIT = "compute-relay-worker.service"
 
@@ -208,7 +210,7 @@ def _trusted_pkexec() -> bool:
     except OSError:
         return False
     return (stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022 and
-            bool(info.st_mode & 0o111))
+            bool(info.st_mode & stat.S_ISUID) and bool(info.st_mode & 0o111))
 
 
 def _run_bounded_credential_helper(
@@ -327,7 +329,7 @@ def _linux_helper(action: str, timeout: int = 300) -> tuple[bool, str]:
             "Reinstall Compute Relay and retry."
         )
     if not _trusted_pkexec():
-        return False, "The trusted graphical authorization service is missing or unsafe."
+        return False, PKEXEC_ERROR
     try:
         result = subprocess.run(
             [str(PKEXEC), "--disable-internal-agent", "/usr/bin/python3", "-I", "-B", str(LINUX_HELPER), action],
@@ -342,8 +344,10 @@ def _linux_helper(action: str, timeout: int = 300) -> tuple[bool, str]:
 
 
 def install_desktop_update(version: str) -> tuple[bool, str]:
-    if not _trusted_linux_helper() or not _trusted_pkexec():
-        return False, "The installed update helper or graphical authorization service is unavailable."
+    if not _trusted_linux_helper():
+        return False, "The installed update helper is unavailable or unsafe. Reinstall Compute Relay."
+    if not _trusted_pkexec():
+        return False, PKEXEC_ERROR
     try:
         with tempfile.TemporaryFile() as log:
             result = subprocess.run(
@@ -392,7 +396,7 @@ def _linux_credential_helper(action: str, request: dict | None = None) -> tuple[
             "Reinstall Compute Relay and retry."
         )
     if not _trusted_pkexec():
-        return False, "The trusted graphical authorization service is missing or unsafe."
+        return False, PKEXEC_ERROR
     returncode, stdout, stderr, process_error = _run_bounded_credential_helper(
         [str(PKEXEC), "/usr/bin/python3", str(LINUX_HELPER), action], request_text,
     )

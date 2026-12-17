@@ -4,6 +4,7 @@ import json
 import os
 import plistlib
 import subprocess
+import stat
 from pathlib import Path
 import sys
 import tempfile
@@ -263,6 +264,14 @@ class WorkerLifecycleTests(unittest.TestCase):
             executable.chmod(0o775)
             with patch.object(lifecycle, "PKEXEC", executable):
                 self.assertFalse(lifecycle._trusted_pkexec())
+
+    def test_pkexec_requires_root_owned_setuid_executable(self):
+        with patch.object(lifecycle, "PKEXEC") as executable:
+            for mode, owner, trusted in ((0o4755, 0, True), (0o755, 0, False),
+                                         (0o4777, 0, False), (0o4755, 1000, False)):
+                with self.subTest(mode=oct(mode), owner=owner):
+                    executable.lstat.return_value = Mock(st_mode=stat.S_IFREG | mode, st_uid=owner)
+                    self.assertEqual(lifecycle._trusted_pkexec(), trusted)
 
     def test_launch_agent_checks_configured_ssh_port_before_macos_setup(self):
         with patch.dict(os.environ, {"COMPUTE_RELAY_SSH_PORT": "2222"}):

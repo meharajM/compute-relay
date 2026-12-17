@@ -335,6 +335,11 @@ def _exchange_worker_frame(config: dict[str, Any], request: dict[str, Any],
         if not status_request:
             return {"ok": False, "code": "transport_error", "error": "Relay SSH connection failed. Check pairing and Worker status."}
         detail = stderr.decode("utf-8", errors="replace")[-1000:].strip() or f"ssh exited {return_code}"
+        if "timed out" in detail.lower():
+            return {"ok": False, "code": "transport_error", "error": (
+                f"SSH to {host}:{port} timed out. Check the Worker address, SSH service and firewall "
+                "and ensure both machines are reachable over the same LAN or VPN."
+            )}
         return {"ok": False, "code": "transport_error", "error": f"Relay Worker transport failed: {detail}"}
 
     def unique_object(pairs):

@@ -1,6 +1,6 @@
 # Worker isolation requirement
 
-Status: requirements background. The canonical clean-install implementation plan is [security-plan.md](../security-plan.md). The draft includes a tested Bubblewrap primitive, but existing app task routes remain unrestricted.
+Status: requirements background. The canonical clean-install implementation plan is [master plan](../plans/single-install-setup.md#security-and-deferred-work). The source includes a tested Bubblewrap primitive and a bounded text handoff. Broader project and desktop task routes remain deferred.
 
 The Worker must expose CPU, memory, storage allocated to Relay, and supported GPU inference without exposing the machine owner's files, credentials, desktop, or other user data. The user selected isolated project copies: import a specified committed revision into Relay-owned storage, perform work there, and return a Git branch for review on the Host. Uncommitted files are not imported implicitly.
 

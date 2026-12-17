@@ -1,0 +1,11 @@
+{
+  "master_plan": "plans/single-install-setup.md",
+  "instructions": [
+    "Read the master plan before proposing any feature, improvement, implementation or test plan. Add new work to that file in dependency and completion order. Do not create a separate active plan.",
+    "Inform the user in commentary whenever you add or materially change planned work. Summarize the proposed work, why it matters, prerequisites, conflicts and what existing work should be completed first.",
+    "Compare new work with existing requirements and deferred items. Resolve conflicting decisions in the master plan and record the rationale. Ask the user only when a material product decision cannot be inferred.",
+    "Track implementation and acceptance in the same master plan. Mark completed items with [x] and record evidence, or remove obsolete items after recording the decision. Keep unfinished work and blockers visible. Distinguish source completion from installed verification.",
+    "After changes, review all documentation for affected claims and links. Update relevant README, site, setup, operating, protocol and agent guidance in the same change. Keep historical records clearly dated and remove superseded active plans once their useful content is merged.",
+    "After completing a requested change, review the diff and commit and push the authorized changes to the current branch and its configured remote. Preserve unrelated work, never force push, and report any push failure or conflict."
+  ]
+}

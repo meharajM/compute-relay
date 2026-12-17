@@ -14,6 +14,7 @@ class SetupChecksTests(unittest.TestCase):
 
         mock((checks.sys, "platform"), new="linux")
         self.which = mock((checks.shutil, "which"), side_effect=lambda name: name)
+        self.pkexec = mock((checks, "_trusted_pkexec"), return_value=True)
         self.read = mock((checks.Path, "read_text"), return_value="cpu memory pids")
         self.ai = mock((checks, "check_ai_readiness"), return_value={
             "status": "models_available", "model_count": 1,
@@ -73,6 +74,10 @@ class SetupChecksTests(unittest.TestCase):
             **dict.fromkeys(ids, "ready"), "build_resources": "consistent", "ai_inventory": "available",
         })
 
+    def test_broken_pkexec_is_not_ready(self):
+        self.pkexec.return_value = False
+        self.assertEqual(self.states()["pkexec"], "incompatible")
+
     def test_unverified_build_is_reported_without_claiming_identity(self):
         self.build.return_value = {"verified": False, "status": "missing"}
         self.assertEqual(self.states("host")["build_resources"], "unverified")
@@ -85,7 +90,8 @@ class SetupChecksTests(unittest.TestCase):
     def test_missing_tools(self):
         self.which.side_effect = lambda name: None
         self.read.side_effect = FileNotFoundError
-        self.assertEqual(set(self.states().values()), {"missing", "available", "consistent"})
+        self.pkexec.return_value = False
+        self.assertEqual(set(self.states().values()), {"missing", "incompatible", "available", "consistent"})
         self.run_command.assert_not_called()
 
     def test_stopped_services(self):

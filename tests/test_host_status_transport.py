@@ -55,6 +55,8 @@ class HostStatusTransportTests(unittest.TestCase):
             "request = json.loads(sys.stdin.readline())\n"
             "assert sys.stdin.read() == ''\n"
             "mode = os.environ.get('TEST_SSH_MODE', 'success')\n"
+            "if mode == 'connection-timeout':\n"
+            " sys.stderr.write('ssh: connect to host 192.0.2.8 port 2222: Operation timed out'); sys.exit(255)\n"
             "if mode == 'sleep': time.sleep(3)\n"
             "if mode == 'oversized': sys.stdout.write('x' * 17000); sys.stdout.flush(); sys.exit(0)\n"
             "version = True if mode == 'bool-version' else 1\n"
@@ -123,6 +125,12 @@ class HostStatusTransportTests(unittest.TestCase):
         self.assertEqual(unpaired["code"], "unpaired")
         self.assertEqual(unsupported["code"], "capability_unavailable")
         popen.assert_not_called()
+
+    def test_ssh_connection_timeout_reports_network_recovery(self):
+        result = self.run_ssh("connection-timeout")
+        self.assertEqual(result["code"], "transport_error")
+        self.assertIn("192.0.2.8:2222", result["error"])
+        self.assertIn("firewall", result["error"])
 
     def test_selector_failure_does_not_spawn_ssh(self):
         with patch.object(pairing, "_fingerprint", return_value=self.config["worker_host_fingerprint"]), \

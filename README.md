@@ -23,7 +23,7 @@ The older instructions below describe the v0.2.6 public release and its broader 
 
 ## Watch the videos
 
-[Watch the GitHub and app walkthrough](https://meharajm.github.io/compute-relay/#video) to see the public release repository, Host and Worker screens, fingerprint pairing and Codex setup. The site also has an [illustrated local AI handoff overview](https://meharajm.github.io/compute-relay/#ai-handoff), with links to the [source branch](https://github.com/meharajM/compute-relay/tree/codex/worker-isolation-design) and [implementation plan](plans/compact-model-handoff.md). The AI video is an animation; the source handoff has not passed two-computer hardware acceptance and is not in the public installers.
+[Watch the GitHub and app walkthrough](https://meharajm.github.io/compute-relay/#video) to see the public release repository, Host and Worker screens, fingerprint pairing and Codex setup. The site also has an [illustrated local AI handoff overview](https://meharajm.github.io/compute-relay/#ai-handoff), with links to the [source branch](https://github.com/meharajM/compute-relay/tree/codex/worker-isolation-design) and [implementation plan](plans/single-install-setup.md#current-text-handoff-contract). The AI video is an animation; the source handoff has not passed two-computer hardware acceptance and is not in the public installers.
 
 ## Why use Compute Relay?
 
@@ -125,7 +125,7 @@ The current source branch adds a bounded text-only path: the Mac coding agent re
 4. Submit only the text needed with `remote_model_submit`, including the returned `worker_fingerprint`; poll `remote_task_status` for updates or call `remote_task_cancel` to stop it.
 5. Review the answer against the source material before acting on it.
 
-This source path has automated tests, but has not yet passed installed two-machine acceptance or a live Linux model run. It is not included in the v0.2.6 or v0.2.14 installers. Watch the [illustrated AI handoff overview](https://meharajm.github.io/compute-relay/#ai-handoff) or see the [implementation and hardware acceptance plan](plans/compact-model-handoff.md).
+This source path has automated tests, but has not yet passed installed two-machine acceptance or a live Linux model run. It is not included in the v0.2.6 or v0.2.14 installers. Watch the [illustrated AI handoff overview](https://meharajm.github.io/compute-relay/#ai-handoff) or see the [implementation and hardware acceptance plan](plans/single-install-setup.md#current-text-handoff-contract).
 
 ## Connect a coding agent
 
@@ -147,6 +147,8 @@ flowchart LR
 ```
 
 ## Contributing
+
+Plan features, improvements and tests in the [master plan](plans/single-install-setup.md). Agents and contributors should follow the [planning and documentation rules](agent.json).
 
 Clone the repository and use Python 3.10 or newer. From the repository root, run the same test discovery used by CI:
 

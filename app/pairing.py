@@ -220,7 +220,8 @@ def _scan_host_key(host: str, port: int, expected: str) -> str:
     if return_code:
         raise WorkerSSHUnavailable(
             f"Could not read the Worker's Ed25519 SSH key at {host}:{port}. "
-            "Check that Worker is running and its SSH port is reachable from this Host."
+            "Check the Worker address, SSH service and firewall, and ensure both machines "
+            "are reachable over the same LAN or VPN."
         )
     found_key = False
     for line in stdout.splitlines():
