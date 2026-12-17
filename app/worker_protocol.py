@@ -34,6 +34,7 @@ OPERATIONS = {
     "task.submit",
     "task.get",
     "task.cancel",
+    "task.lookup",
     "task.artifact.read",
 }
 TASK_ID_OPERATIONS = {"task.get", "task.cancel", "task.artifact.read"}
@@ -180,6 +181,11 @@ def parse_request_frame(frame: bytes) -> dict[str, Any]:
     if operation == "task.get":
         if set(payload) - {"after"} or type(payload.get("after", 0)) is not int or payload.get("after", 0) < 0:
             raise ProtocolError("invalid_request", "Invalid progress offset.")
+    elif operation == "task.lookup":
+        if (set(payload) != {"submission_id", "digest"} or not _is_uuid4(payload.get("submission_id"))
+                or not isinstance(payload.get("digest"), str)
+                or not re.fullmatch(r"[a-f0-9]{64}", payload["digest"])):
+            raise ProtocolError("invalid_request", "Invalid task receipt lookup.")
     elif operation != "task.submit" and payload:
         raise ProtocolError("invalid_request", "Operation takes no payload.")
     if operation != "worker.status" and len(frame) > 128 * 1024:
@@ -203,7 +209,8 @@ def dispatch_request(request: dict[str, Any], credential: dict[str, Any] | None,
                      credential_id: str | None = None) -> dict[str, Any]:
     """Serve aggregate status locally and forward granted inference calls to the service."""
     grants = credential.get("grants") if isinstance(credential, dict) else None
-    if not isinstance(grants, list) or request["operation"] not in grants:
+    grant = "task.get" if request["operation"] == "task.lookup" else request["operation"]
+    if not isinstance(grants, list) or grant not in grants:
         return _unauthorized(request["request_id"])
     if request["operation"] == "worker.status":
         return {
@@ -213,7 +220,7 @@ def dispatch_request(request: dict[str, Any], credential: dict[str, Any] | None,
             "result": {"status": _sample_worker_status()},
         }
     if (_is_uuid4(credential_id) and "inference" in grants and
-            request["operation"] in {"worker.capabilities", "models.list", "task.submit", "task.get", "task.cancel"}):
+            request["operation"] in {"worker.capabilities", "models.list", "task.submit", "task.get", "task.cancel", "task.lookup"}):
         try:
             transport = _load_trusted_module(pathlib.Path(__file__).parent, "task_socket.py")
             return transport.request_task_service(request, credential_id)

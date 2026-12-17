@@ -12,7 +12,7 @@ _MAX_MANIFEST = 64 * 1024
 _MAX_FILE = 8 * 1024 * 1024
 _MAX_TOTAL = 32 * 1024 * 1024
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-_TOP_LEVEL = {"compute_handoff.py", "doctor.py", "setup.sh", "linux_worker_helper.py"}
+_TOP_LEVEL = {"compute_handoff.py", "doctor.py", "setup.sh", "linux_worker_helper.py", "release-keyring.gpg"}
 
 
 def _unique_object(pairs):

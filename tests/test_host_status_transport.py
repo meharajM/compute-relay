@@ -118,6 +118,30 @@ class HostStatusTransportTests(unittest.TestCase):
             self.assertEqual(compute_handoff.main(), 0)
         self.assertIn(f"Worker: {self.host} (Linux)", output.getvalue())
 
+    def test_internal_task_lookup_stops_if_saved_worker_target_changes(self):
+        from app import host_session
+
+        config_path = self.home / "config.json"
+        config = {
+            **self.config, "selected_role": "host", "role_running": True,
+        }
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        fd = host_session.acquire(config_path)
+        try:
+            with patch.object(compute_handoff, "host_target_ready", return_value=False):
+                result = compute_handoff._exchange_worker_frame(
+                    {**config, "_config_path": str(config_path)},
+                    {
+                        "operation": "task.lookup", "request_id": "lookup-request",
+                        "payload": {"submission_id": "original-submission"},
+                    },
+                    None, False,
+                )
+        finally:
+            host_session.release(fd)
+
+        self.assertEqual(result["code"], "worker_changed")
+
     def test_unpaired_and_unsupported_operations_never_start_ssh(self):
         with patch.object(compute_handoff.subprocess, "Popen") as popen:
             unpaired = compute_handoff.request_worker({**self.config, "managed_pairing": False}, {"op": "status"})

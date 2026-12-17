@@ -194,6 +194,8 @@ class WorkerProtocolTests(unittest.TestCase):
             for operation in sorted(protocol.OPERATIONS):
                 request = protocol.parse_request_frame(request_frame(
                     operation=operation,
+                    **({"payload": {"submission_id": str(uuid.uuid4()), "digest": "a" * 64}}
+                       if operation == "task.lookup" else {}),
                     **({"task_id": uuid.uuid4().hex} if operation in protocol.TASK_ID_OPERATIONS else {}),
                 ))
                 response = protocol.dispatch_request(request, {"grants": sorted(protocol.OPERATIONS)})

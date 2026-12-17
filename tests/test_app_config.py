@@ -82,6 +82,19 @@ class ConfigIOTests(unittest.TestCase):
 
 
 class AgentConfigTests(unittest.TestCase):
+    def test_unrecognized_existing_compute_relay_entry_is_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            config = home / ".gemini" / "config" / "mcp_config.json"
+            config.parent.mkdir(parents=True)
+            original = {"mcpServers": {"compute_relay": {"command": "npx", "args": ["some-other-server"]}}}
+            config.write_text(json.dumps(original), encoding="utf-8")
+            with patch.dict(os.environ, {"HOME": str(home)}), patch.object(relay_app, "AGY_MCP_PATH", config):
+                with self.assertRaisesRegex(ValueError, "belongs to another configuration"):
+                    relay_app.integrate_agent("antigravity")
+            self.assertEqual(json.loads(config.read_text(encoding="utf-8")), original)
+            self.assertTrue((home / ".gemini/config/skills/compute-handoff/SKILL.md").is_file())
+
     def test_agent_integration_succeeds_without_saved_worker_pairing(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
@@ -156,6 +169,22 @@ class AgentConfigTests(unittest.TestCase):
                     relay_app.integrate_agent("antigravity")
             self.assertEqual(target.read_text(encoding="utf-8"), '{"preserve": true}')
 
+    def test_failed_skill_install_does_not_partially_register_mcp(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as outside:
+            home, outside = Path(directory), Path(outside)
+            config = home / ".gemini" / "config" / "mcp_config.json"
+            config.parent.mkdir(parents=True)
+            original = {"mcpServers": {"other": {"keep": True}}}
+            config.write_text(json.dumps(original), encoding="utf-8")
+            skills = home / ".gemini" / "config" / "skills"
+            skills.mkdir(parents=True)
+            (skills / "compute-handoff").symlink_to(outside)
+            with patch.dict(os.environ, {"HOME": str(home)}), \
+                 patch.object(relay_app, "AGY_MCP_PATH", config):
+                with self.assertRaisesRegex(ValueError, "outside the user home"):
+                    relay_app.integrate_agent("antigravity")
+            self.assertEqual(json.loads(config.read_text(encoding="utf-8")), original)
+
     def test_opencode_skill_symlink_updates_shared_user_skill(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
@@ -171,7 +200,7 @@ class AgentConfigTests(unittest.TestCase):
             opencode_config = home / ".config" / "opencode" / "opencode.json"
             opencode_config.parent.mkdir(parents=True, exist_ok=True)
             opencode_config.write_text(json.dumps({"mcp": {
-                "compute_relay": {"command": ["old"], "enabled": True},
+                "compute_relay": {"command": ["python3", "/old/compute_handoff.py", "mcp"], "enabled": True},
                 "other": {"command": ["other"]}, "timeout": 30000,
             }}))
             with patch.dict(os.environ, {"HOME": str(home)}), patch.object(relay_app, "CONFIG_PATH", relay_config):
@@ -198,7 +227,7 @@ class AgentConfigTests(unittest.TestCase):
             config = home / ".codex" / "config.toml"
             config.parent.mkdir(parents=True)
             config.write_text(
-                '[mcp_servers."compute_relay"]\ncommand = "python3"\nargs = [\n  "old.py",\n  "--legacy",\n]\nstartup_timeout_sec = 30\n\n'
+                '[mcp_servers."compute_relay"]\ncommand = "python3"\nargs = [\n  "/old/compute_handoff.py",\n  "mcp",\n]\nstartup_timeout_sec = 30\n\n'
                 '[mcp_servers.other]\ncommand = "other"\nargs = ["keep"]\n',
                 encoding="utf-8",
             )

@@ -1,0 +1,77 @@
+name: Promote accepted candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Accepted signed candidate workflow run ID
+        required: true
+      source_sha:
+        description: Full accepted source commit
+        required: true
+      version:
+        description: Accepted version
+        required: true
+      acceptance:
+        description: Reference to independent acceptance evidence
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  promote:
+    if: github.ref == 'refs/heads/main'
+    environment: public-release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate candidate provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          VERSION: ${{ inputs.version }}
+          ACCEPTANCE: ${{ inputs.acceptance }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && -n "$ACCEPTANCE" ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" | jq -e --arg sha "$SOURCE_SHA" \
+            '.head_sha == $sha and .head_branch == "main" and .conclusion == "success" and .event == "workflow_dispatch" and .path == ".github/workflows/desktop-package-smoke.yml"'
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "signed-candidate-$SOURCE_SHA" --dir candidate
+      - name: Verify signed manifest
+        env:
+          PUBLIC_KEY: ${{ vars.RELEASE_GPG_PUBLIC_KEY }}
+          KEY_FINGERPRINT: ${{ vars.RELEASE_GPG_FINGERPRINT }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          test -n "$PUBLIC_KEY" && test -n "$KEY_FINGERPRINT"
+          export GNUPGHOME="$(mktemp -d)"
+          trap 'rm -rf -- "$GNUPGHOME"' EXIT
+          chmod 700 "$GNUPGHOME"
+          printf '%s' "$PUBLIC_KEY" | gpg --batch --import
+          gpg --batch --status-fd 1 --verify candidate/manifest.json.sig candidate/manifest.json |
+            grep -F "[GNUPG:] VALIDSIG $KEY_FINGERPRINT "
+          python3 -B scripts/candidate_manifest.py verify candidate "$SOURCE_SHA" "$VERSION"
+      - name: Publish verified bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          VERSION: ${{ inputs.version }}
+          ACCEPTANCE: ${{ inputs.acceptance }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          if gh release view "$tag" >/dev/null 2>&1 || git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "Existing tag or release; refusing replacement." >&2
+            exit 1
+          fi
+          printf 'Accepted source %s\nAcceptance evidence %s\n' "$SOURCE_SHA" "$ACCEPTANCE" > notes.md
+          gh release create "$tag" --target "$SOURCE_SHA" --draft --title "Compute Relay $VERSION" --notes-file notes.md
+          gh release upload "$tag" candidate/*.dmg candidate/*.zip candidate/*.deb candidate/manifest.json candidate/manifest.json.sig
+          gh release edit "$tag" --draft=false --latest

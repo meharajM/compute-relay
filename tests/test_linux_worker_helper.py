@@ -205,6 +205,37 @@ class LinuxWorkerHelperTests(unittest.TestCase):
             self.assertFalse(thread.is_alive())
             self.assertEqual(received, [worker_helper._UPDATE_PREPARE])
 
+    def test_start_worker_refreshes_pending_service_only_when_idle(self):
+        for update_state in ("ready", "busy"):
+            with self.subTest(update_state=update_state), \
+                    patch.object(worker_helper, "trusted_install", return_value=("runtime", "app")), \
+                    patch.object(worker_helper, "_optional_lookup", return_value=None), \
+                    patch.object(worker_helper, "install_packages"), \
+                    patch.object(worker_helper, "prepare_ssh"), \
+                    patch.object(worker_helper, "validate_runtime", return_value="runtime"), \
+                    patch.object(worker_helper, "validate_protocol_script", return_value="dispatcher"), \
+                    patch.object(worker_helper, "ensure_relay_identity"), \
+                    patch.object(worker_helper, "install_unit", return_value=False), \
+                    patch.object(worker_helper, "_worker_refresh_pending", return_value=True), \
+                    patch.object(worker_helper, "_prepare_worker_refresh", return_value=update_state) as prepare, \
+                    patch.object(worker_helper, "_set_worker_refresh_pending") as pending, \
+                    patch.object(worker_helper.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
+                    patch.object(worker_helper, "run", return_value=True) as systemctl:
+                if update_state == "busy":
+                    with self.assertRaisesRegex(RuntimeError, "could not be confirmed idle"):
+                        worker_helper.start_worker_service()
+                    self.assertEqual(systemctl.call_args_list, [call(["/usr/bin/systemctl", "enable",
+                                                                     worker_helper.UNIT.name])])
+                    pending.assert_called_once_with(True)
+                else:
+                    worker_helper.start_worker_service()
+                    self.assertEqual(systemctl.call_args_list, [
+                        call(["/usr/bin/systemctl", "enable", worker_helper.UNIT.name]),
+                        call(["/usr/bin/systemctl", "restart", worker_helper.UNIT.name]),
+                    ])
+                    pending.assert_called_once_with(False)
+                prepare.assert_called_once_with()
+
     def test_relay_sshd_policy_refuses_settings_after_its_managed_block(self):
         source = worker_helper.SSHD_POLICY + b"Port 2222\n"
         with self.assertRaisesRegex(RuntimeError, "not at the end"):
@@ -910,7 +941,7 @@ class LinuxWorkerHelperTests(unittest.TestCase):
             preflight.assert_called_once_with(997, 997)
             self.assertEqual(unit.read_text(encoding="utf-8"), original)
 
-    def test_start_restarts_an_active_service_to_load_updated_worker_code(self):
+    def test_start_does_not_restart_an_unchanged_active_service(self):
         commands = []
         calls = []
         completed = subprocess.CompletedProcess(["systemctl"], 0, "", "")
@@ -929,7 +960,7 @@ class LinuxWorkerHelperTests(unittest.TestCase):
                 patch.object(worker_helper.subprocess, "run", return_value=completed):
             self.assertEqual(worker_helper.main(), None)
         self.assertEqual(calls, ["policy", "packages", "ssh", "identity", "unit"])
-        self.assertIn(["/usr/bin/systemctl", "restart", "compute-relay-worker.service"], commands)
+        self.assertNotIn(["/usr/bin/systemctl", "restart", "compute-relay-worker.service"], commands)
 
     def test_start_fails_closed_when_relay_identity_cannot_be_ensured(self):
         with patch.object(worker_helper.sys, "argv", ["worker-helper", "start"]), \

@@ -17,6 +17,8 @@ import socket
 import sys
 import tempfile
 import json
+import hashlib
+import shutil
 import time
 import types
 import fcntl
@@ -230,7 +232,7 @@ def supported_linux():
         raise RuntimeError("Worker setup supports Debian, Ubuntu, and Linux Mint only.")
 
 
-def install_packages():
+def missing_packages():
     supported_linux()
     env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C",
            "DEBIAN_FRONTEND": "noninteractive"}
@@ -251,22 +253,17 @@ def install_packages():
         if not installed or not (pathlib.Path(executable).is_file() and os.access(executable, os.X_OK)):
             missing.append(package)
             reinstall |= installed
-    if not missing:
-        return
+    return missing, reinstall
 
-    apt = ["/usr/bin/apt-get", "-o", "DPkg::Lock::Timeout=30"]
-    print("Installing required worker packages: " + ", ".join(missing), flush=True)
-    update = subprocess.run([*apt, "update"], check=False, env=env, stdin=subprocess.DEVNULL)
-    if update.returncode:
-        raise RuntimeError("Package index refresh failed. Check the network and retry.")
 
+def package_transaction(missing, reinstall):
+    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C",
+           "DEBIAN_FRONTEND": "noninteractive"}
     install = [
-        *apt, "--no-remove",
+        "/usr/bin/apt-get", "-o", "DPkg::Lock::Timeout=30", "--no-remove",
         "-o", "APT::Get::allow-downgrades=false",
         "-o", "APT::Get::allow-change-held-packages=false",
-        "-o", "APT::Ignore-Hold=false",
-        "-o", "APT::Get::force-yes=false",
-        "install",
+        "-o", "APT::Ignore-Hold=false", "-o", "APT::Get::force-yes=false", "install",
     ]
     if reinstall:
         install.append("--reinstall")
@@ -276,13 +273,35 @@ def install_packages():
         env=env, stdin=subprocess.DEVNULL,
     )
     if plan.returncode:
-        raise RuntimeError(f"Package installation simulation failed. {plan.stderr.strip()}".strip())
+        raise RuntimeError("Package installation simulation failed. Check the package repositories.")
     if re.search(
         r"^\s*(?:Remv |Purg )|\b[1-9][0-9]* to remove\b|"
         r"will be (?:REMOVED|DOWNGRADED)|held packages will be changed",
         plan.stdout + "\n" + plan.stderr, re.MULTILINE | re.IGNORECASE,
     ):
         raise RuntimeError("Package installation would remove or downgrade packages or change held packages.")
+    actions = sorted(line for line in plan.stdout.splitlines() if line.startswith(("Inst ", "Conf ")))
+    if len(actions) > 256:
+        raise RuntimeError("Package transaction exceeds the supported review size.")
+    return install, env, actions
+
+
+def install_packages(expected_transaction=None):
+    missing, reinstall = missing_packages()
+    if not missing:
+        if expected_transaction:
+            raise RuntimeError("Package state changed. Review setup again.")
+        return
+    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C",
+           "DEBIAN_FRONTEND": "noninteractive"}
+    print("Installing required worker packages: " + ", ".join(missing), flush=True)
+    update = subprocess.run(["/usr/bin/apt-get", "-o", "DPkg::Lock::Timeout=30", "update"],
+                            check=False, env=env, stdin=subprocess.DEVNULL)
+    if update.returncode:
+        raise RuntimeError("Package index refresh failed. Check the network and retry.")
+    install, env, actions = package_transaction(missing, reinstall)
+    if expected_transaction is not None and actions != expected_transaction:
+        raise RuntimeError("Package changes differ from the approved plan. Review setup again.")
     result = subprocess.run([*install, "-y"], check=False, env=env, stdin=subprocess.DEVNULL)
     if result.returncode:
         raise RuntimeError("Package installation failed. Check the package manager output and retry.")
@@ -1132,6 +1151,8 @@ def install_unit(runtime, app):
     user = _relay_user(group, create=False)
     ensure_task_tmpfs_mountpoint(user.pw_uid, group.gr_gid)
     content = service_unit(runtime, app, user.pw_uid, group.gr_gid)
+    if UNIT.exists() and UNIT.read_text(encoding="utf-8") == content:
+        return False
     UNIT.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=UNIT.name + ".", dir=UNIT.parent)
     try:
@@ -1146,6 +1167,7 @@ def install_unit(runtime, app):
             os.unlink(temporary)
     if not run(["/usr/bin/systemctl", "daemon-reload"]):
         raise RuntimeError("systemd could not reload the Relay service definition.")
+    return True
 
 
 def _optional_lookup(lookup, name):
@@ -1383,7 +1405,7 @@ def refresh_active_worker(runtime, app):
         raise
 
 
-def update_desktop():
+def update_desktop(*, repair=False):
     _, app = trusted_install()
     source = _validate_install_resource(app.parents[1], app.with_name("release_update.py"))
     # Serialize across app sessions and keep the lock through the Worker refresh.
@@ -1396,7 +1418,7 @@ def update_desktop():
         exec(compile(source.read_bytes(), str(source), "exec"), namespace)
         try:
             version = sys.stdin.buffer.read(32).decode("ascii").strip()
-            installed = namespace["install_linux_update"](version)
+            installed = namespace["install_linux_update"](version, repair=True) if repair else namespace["install_linux_update"](version)
         except ValueError as error:
             raise RuntimeError(str(error)) from error
         if not installed:
@@ -1407,12 +1429,254 @@ def update_desktop():
             print("Compute Relay: the desktop update installed; Worker refresh is waiting for you to finish current work and Stop/Start Worker.")
 
 
+def setup_plan(*, internal=False):
+    """Read-only inventory for the graphical setup approval."""
+    missing, reinstall = missing_packages()
+    result = subprocess.run(
+        ["/usr/bin/systemctl", "is-active", UNIT.name],
+        capture_output=True, text=True, timeout=5, check=False,
+    )
+    state = result.stdout.strip()
+    if state not in ("active", "inactive", "failed", "activating", "deactivating", "reloading"):
+        raise RuntimeError("Could not determine the Worker service state.")
+    if state in ("activating", "deactivating", "reloading"):
+        raise RuntimeError("The Worker service is changing state. Check setup again shortly.")
+    runtime, app = trusted_install()
+    unit_matches = False
+    group = _optional_lookup(grp.getgrnam, RELAY_USER)
+    user = _optional_lookup(pwd.getpwnam, RELAY_USER)
+    if group and user and not UNIT.is_symlink() and UNIT.is_file():
+        info = UNIT.lstat()
+        unit_matches = (info.st_uid == 0 and not info.st_mode & 0o022 and
+                        UNIT.read_text(encoding="utf-8") == service_unit(runtime, app, user.pw_uid, group.gr_gid))
+    enabled = subprocess.run(["/usr/bin/systemctl", "is-enabled", UNIT.name],
+                             capture_output=True, text=True, timeout=5, check=False)
+    ready = state == "active" and unit_matches and enabled.returncode == 0 and enabled.stdout.strip() == "enabled"
+    changes = [{"id": name, "description": ("Repair " if reinstall else "Install ") + name,
+                "privileged": True, "bytes": None} for name in missing]
+    if not ready or missing:
+        changes.append({"id": "worker-service", "description": "Configure and start the Relay Worker service",
+                        "privileged": True, "bytes": None})
+    actions = package_transaction(missing, reinstall)[2] if missing else []
+    for action in actions:
+        if action.startswith("Inst "):
+            changes.append({"id": "apt:" + action, "description": action,
+                            "privileged": True, "bytes": None})
+    plan = {"changes": changes, "state": "changes" if changes else "ready", "reason": ""}
+    identity = {"plan": plan, "service_state": state, "reinstall": reinstall,
+                "helper": hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest(), "actions": actions}
+    plan["revision"] = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return (plan, actions) if internal else plan
+
+
+def start_worker_service(expected_transaction=None):
+    runtime, app = trusted_install()
+    if _optional_lookup(pwd.getpwnam, RELAY_USER) is not None:
+        ensure_relay_sshd_policy()
+    if expected_transaction is None:
+        install_packages()
+    else:
+        install_packages(expected_transaction)
+    prepare_ssh()
+    runtime = validate_runtime(runtime)
+    dispatcher = validate_protocol_script(app)
+    ensure_relay_identity(runtime, dispatcher)
+    unit_changed = install_unit(runtime, app)
+    if not run(["/usr/bin/systemctl", "enable", UNIT.name]):
+        raise RuntimeError("The Relay worker could not be enabled at boot.")
+    active = subprocess.run(["/usr/bin/systemctl", "is-active", "--quiet", UNIT.name], check=False)
+    refresh_pending = _worker_refresh_pending()
+    if active.returncode == 0 and (unit_changed or refresh_pending):
+        if _prepare_worker_refresh() != "ready":
+            _set_worker_refresh_pending(True)
+            raise RuntimeError(
+                "The Worker is active and its tasks could not be confirmed idle. "
+                "Finish current work, then Stop and Start Worker to load the installed build."
+            )
+        if not run(["/usr/bin/systemctl", "restart", UNIT.name]):
+            raise RuntimeError("The updated Relay service could not restart. Check the service log.")
+    elif active.returncode != 0:
+        if not run(["/usr/bin/systemctl", "start", UNIT.name]):
+            raise RuntimeError("The Relay worker service could not start. Check the service log and retry.")
+    _set_worker_refresh_pending(False)
+    print("Worker started. OpenSSH remains available when Relay is stopped.")
+
+
+def install_ai_runtime(approval):
+    """Install only the independently verified, approved upstream Debian package."""
+    if (not isinstance(approval, dict) or set(approval) != {"version", "bytes", "sha256"} or
+            not isinstance(approval["version"], str) or
+            not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", approval["version"]) or
+            type(approval["bytes"]) is not int or not 0 < approval["bytes"] <= 2147483648 or
+            not isinstance(approval["sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", approval["sha256"])):
+        raise RuntimeError("Invalid runtime approval.")
+    _, app = trusted_install()
+    root = app.parents[1]
+    source = _validate_install_resource(root, root / "app" / "magnitude_release.py")
+    namespace = {"__name__": "_compute_relay_magnitude_release"}
+    exec(compile(source.read_bytes(), str(source), "exec"), namespace)
+    try:
+        offer = namespace["fetch_deb_offer"]()
+        if {key: offer[key] for key in approval} != approval:
+            raise RuntimeError("The runtime release changed. Review the new offer before installing.")
+        arch = subprocess.run(["/usr/bin/dpkg", "--print-architecture"], capture_output=True,
+                              text=True, timeout=10, check=True).stdout.strip()
+        if arch != "amd64":
+            raise RuntimeError("The approved runtime requires amd64 Linux.")
+        staging = pathlib.Path("/var/lib")
+        _validate_install_resource(pathlib.Path("/"), staging, directory=True)
+        size = offer["bytes"]
+        if shutil.disk_usage(staging).free < size * 3 + 256 * 1024 * 1024:
+            raise RuntimeError("Insufficient space to stage and install the runtime.")
+        with tempfile.TemporaryDirectory(prefix="compute-relay-runtime-", dir=staging) as directory:
+            package = pathlib.Path(directory) / "runtime.deb"
+            namespace["download_deb"](offer, package)
+            digest = hashlib.sha256()
+            with package.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            if package.stat().st_size != size or digest.hexdigest() != offer["sha256"]:
+                raise RuntimeError("The staged runtime differs from the approved release.")
+            def field(name):
+                return subprocess.run(["/usr/bin/dpkg-deb", "-f", str(package), name],
+                                      capture_output=True, text=True, timeout=15, check=True).stdout.strip()
+            version = field("Version")
+            if (field("Package") != "magnitude-desktop" or field("Architecture") != "amd64" or
+                    not re.fullmatch(re.escape(offer["version"]) + r"(?:-[0-9]+)?", version)):
+                raise RuntimeError("The runtime package identity does not match the approved release.")
+            installed = subprocess.run(
+                ["/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", "magnitude-desktop"],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            fields = installed.stdout.strip().split()
+            if installed.returncode == 0 and len(fields) == 2 and fields[0] == "installed":
+                comparison = subprocess.run(["/usr/bin/dpkg", "--compare-versions", fields[1], "gt", version],
+                                            check=False)
+                if comparison.returncode == 0:
+                    raise RuntimeError("Refusing to downgrade the installed runtime.")
+            env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C",
+                   "DEBIAN_FRONTEND": "noninteractive"}
+            command = ["/usr/bin/apt-get", "-o", "DPkg::Lock::Timeout=30", "--no-remove",
+                       "-o", "APT::Get::allow-downgrades=false",
+                       "-o", "APT::Get::allow-change-held-packages=false",
+                       "-o", "APT::Ignore-Hold=false", "install", str(package)]
+            simulation = subprocess.run([*command, "--simulate"], capture_output=True, text=True,
+                                        env=env, stdin=subprocess.DEVNULL, timeout=60, check=False)
+            output = simulation.stdout + "\n" + simulation.stderr
+            if simulation.returncode or re.search(
+                r"^\s*(?:Remv |Purg )|\b[1-9][0-9]* to remove\b|will be (?:REMOVED|DOWNGRADED)|held packages will be changed",
+                output, re.MULTILINE | re.IGNORECASE,
+            ):
+                raise RuntimeError("Runtime installation would change protected packages or could not be resolved.")
+            result = subprocess.run([*command, "-y"], env=env, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            if result.returncode:
+                raise RuntimeError("Runtime package installation failed. Check the package manager and retry.")
+        print("Verified Magnitude runtime installed. Finish local owner setup before using models.")
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError("Could not verify or install the approved runtime.") from error
+
+
+def runtime_binding(*, bind=False, previous_uid=None):
+    """Bind the desktop user's broker to the restricted Worker identity."""
+    try:
+        caller = int(os.environ["PKEXEC_UID"])
+        account = pwd.getpwuid(caller)
+    except (KeyError, ValueError) as error:
+        raise RuntimeError("Could not identify the approving desktop account.") from error
+    if not 1000 <= caller < 60000 or account.pw_uid != caller:
+        raise RuntimeError("Runtime binding requires a regular local desktop account.")
+    group = _relay_group(create=False)
+    directory = pathlib.Path("/etc/compute-relay")
+    _validate_install_resource(pathlib.Path("/"), directory, directory=True)
+    info = directory.lstat()
+    if info.st_gid != group.gr_gid or stat.S_IMODE(info.st_mode) != 0o750:
+        raise RuntimeError("The Relay configuration directory has unexpected permissions.")
+    target = directory / "runtime-owner.json"
+    with open("/run/compute-relay-runtime-binding.lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        uid = None
+        try:
+            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            pass
+        else:
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != group.gr_gid
+                        or stat.S_IMODE(info.st_mode) != 0o640 or info.st_nlink != 1):
+                    raise RuntimeError("The runtime binding has unexpected ownership or permissions.")
+                raw = stream.read(1025)
+                try:
+                    value = json.loads(raw)
+                except ValueError as error:
+                    raise RuntimeError("The runtime binding is invalid.") from error
+                if (len(raw) > 1024 or not isinstance(value, dict) or set(value) != {"uid"} or
+                        type(value["uid"]) is not int or not 1000 <= value["uid"] < 60000):
+                    raise RuntimeError("The runtime binding is invalid.")
+                uid = value["uid"]
+        if not bind:
+            return {"uid": uid, "caller_uid": caller}
+        if previous_uid is not None and type(previous_uid) is not int:
+            raise RuntimeError("Invalid prior runtime owner.")
+        if uid != previous_uid:
+            raise RuntimeError("The runtime owner changed. Review the binding again.")
+        if uid != caller:
+            fd, name = tempfile.mkstemp(prefix=".runtime-owner-", dir=directory)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    os.fchown(stream.fileno(), 0, group.gr_gid)
+                    os.fchmod(stream.fileno(), 0o640)
+                    json.dump({"uid": caller}, stream, separators=(",", ":"))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(name, target)
+                dir_fd = os.open(directory, _DIRECTORY_FLAGS)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            finally:
+                if os.path.exists(name):
+                    os.unlink(name)
+        return {"uid": caller, "caller_uid": caller}
+
+
 def main():
+    if sys.argv[1:] == ["setup-plan"]:
+        print(json.dumps(setup_plan(), separators=(",", ":")))
+        return
     if os.geteuid() != 0:
         raise RuntimeError("This helper must be opened through the Linux graphical authorization prompt.")
     action = sys.argv[1] if len(sys.argv) == 2 else ""
-    if action == "update":
-        update_desktop()
+    if action in ("runtime-binding", "runtime-bind"):
+        if action == "runtime-bind":
+            raw = sys.stdin.buffer.read(1025)
+            if len(raw) > 1024:
+                raise RuntimeError("Runtime binding approval exceeds its size limit.")
+            try:
+                request = json.loads(raw)
+            except ValueError as error:
+                raise RuntimeError("Invalid runtime binding approval.") from error
+            if not isinstance(request, dict) or set(request) != {"previous_uid"}:
+                raise RuntimeError("Invalid runtime binding approval.")
+            result = runtime_binding(bind=True, previous_uid=request["previous_uid"])
+        else:
+            result = runtime_binding()
+        print(json.dumps(result, separators=(",", ":")))
+        return
+    if action == "ai-install":
+        raw = sys.stdin.buffer.read(1025)
+        if len(raw) > 1024:
+            raise RuntimeError("Runtime approval exceeds its size limit.")
+        try:
+            approval = json.loads(raw)
+        except ValueError as error:
+            raise RuntimeError("Invalid runtime approval.") from error
+        install_ai_runtime(approval)
+        return
+    if action in ("update", "repair"):
+        update_desktop(repair=action == "repair")
         return
     if action == "refresh-active-worker":
         refresh_active_worker(*trusted_install())
@@ -1428,29 +1692,30 @@ def main():
     if action in ("credential-add", "credential-inference", "credential-revoke"):
         credential_action(action)
         return
+    if action == "setup":
+        approved = sys.stdin.buffer.read(66).decode("ascii").strip()
+        if not re.fullmatch(r"[a-f0-9]{64}", approved):
+            raise RuntimeError("Invalid setup approval.")
+        with open("/run/compute-relay-setup.lock", "a", encoding="utf-8") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise RuntimeError("Another Worker setup is in progress.") from error
+            plan, actions = setup_plan(internal=True)
+            if plan["revision"] != approved:
+                raise RuntimeError("Setup changes have changed. Check setup and approve again.")
+            if plan["state"] == "ready":
+                print("Worker service is already active.")
+                return
+            start_worker_service(actions if any(item["id"] == "openssh-server" or
+                                               item["id"] in ("avahi-daemon", "avahi-utils")
+                                               for item in plan["changes"]) else None)
+        return
     if action not in ("start", "stop"):
         raise RuntimeError("Unsupported worker setup action.")
     unit = UNIT.name
     if action == "start":
-        runtime, app = trusted_install()
-        # apt post-install scripts may start sshd. If an old Relay account is
-        # present, confine and reload that account before any package action.
-        if _optional_lookup(pwd.getpwnam, RELAY_USER) is not None:
-            ensure_relay_sshd_policy()
-        install_packages()
-        prepare_ssh()
-        runtime = validate_runtime(runtime)
-        dispatcher = validate_protocol_script(app)
-        ensure_relay_identity(runtime, dispatcher)
-        install_unit(runtime, app)
-        if not run(["/usr/bin/systemctl", "enable", unit]):
-            raise RuntimeError("The Relay worker could not be enabled at boot.")
-        active = subprocess.run(["/usr/bin/systemctl", "is-active", "--quiet", unit], check=False).returncode == 0
-        start = ["/usr/bin/systemctl", "restart" if active else "start", unit]
-        if not run(start):
-            raise RuntimeError("The Relay worker service could not start. Check the service log and retry.")
-        _set_worker_refresh_pending(False)
-        print("Worker started. OpenSSH remains available when Relay is stopped.")
+        start_worker_service()
     else:
         if not run(["/usr/bin/systemctl", "disable", "--now", unit]):
             raise RuntimeError("The Relay worker could not be stopped and disabled.")

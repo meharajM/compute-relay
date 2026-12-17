@@ -17,6 +17,16 @@ class PackagingConfigTests(unittest.TestCase):
     def test_linux_package_requires_graphical_authorization_helper(self):
         package = json.loads((Path(__file__).parents[1] / "desktop-app" / "package.json").read_text())
         self.assertIn("pkexec", package["build"]["deb"]["depends"])
+        self.assertIn("gpgv", package["build"]["deb"]["depends"])
+
+    def test_apple_signing_secrets_are_scoped_to_signed_mac_build(self):
+        workflow = (Path(__file__).parents[1] / ".github" / "workflows" /
+                    "desktop-package-smoke.yml").read_text(encoding="utf-8")
+        for name in ("CSC_LINK", "CSC_KEY_PASSWORD", "APPLE_ID",
+                     "APPLE_APP_SPECIFIC_PASSWORD", "APPLE_TEAM_ID"):
+            with self.subTest(name=name):
+                line = next(line for line in workflow.splitlines() if line.lstrip().startswith(f"{name}:"))
+                self.assertIn("matrix.target == 'mac' && inputs.signed_candidate", line)
 
     def test_linux_package_hook_refreshes_only_through_the_protected_worker_helper(self):
         root = Path(__file__).resolve().parents[1]
@@ -145,6 +155,15 @@ class BuildInfoPackagingTests(unittest.TestCase):
         self.generate(platform="darwin")
         self.assertTrue(inspect_build(self.root)["verified"])
         self.assertNotIn("linux_worker_helper.py", json.loads(self.manifest.read_text())["files"])
+
+    def test_linux_release_keyring_is_bound_to_the_build_manifest(self):
+        keyring = self.root / "release-keyring.gpg"
+        keyring.write_bytes(b"public release key")
+        self.generate()
+        self.assertTrue(inspect_build(self.root)["verified"])
+        self.assertIn("release-keyring.gpg", json.loads(self.manifest.read_text())["files"])
+        keyring.write_bytes(b"substituted key")
+        self.assertEqual(inspect_build(self.root)["status"], "mismatch")
 
     def test_missing_or_wrong_ci_commit_and_dirty_source(self):
         self.generate()

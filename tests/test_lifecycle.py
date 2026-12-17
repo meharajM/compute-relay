@@ -90,19 +90,44 @@ class WorkerLifecycleTests(unittest.TestCase):
         stopping.assert_not_called()
         credential_helper.assert_not_called()
 
-    def test_linux_start_uses_service_status_without_owner_home_markers(self):
+    def test_linux_start_uses_reviewed_plan_without_owner_home_markers(self):
         with tempfile.TemporaryDirectory() as temporary, \
                 patch.dict(os.environ, {"HOME": temporary}), \
                 patch.object(lifecycle.platform, "system", return_value="Linux"), \
-                patch.object(lifecycle, "_prepare_ssh_runtime", return_value=(True, "")), \
-                patch.object(lifecycle, "_linux_helper", return_value=(True, "started")) as helper, \
-                patch.object(lifecycle, "_wait_worker_active", return_value=True), \
-                patch.object(lifecycle, "_set_worker_stopping") as stopping:
+                patch.object(lifecycle, "setup_worker_plan", return_value={
+                    "state": "changes", "revision": "a" * 64,
+                }), patch.object(lifecycle, "setup_worker", return_value=(True, "started")) as setup:
             self.assertEqual(lifecycle.start_worker(), (True, "started"))
-
-        helper.assert_called_once_with("start")
-        stopping.assert_not_called()
+        setup.assert_called_once_with("a" * 64)
         self.assertFalse((Path(temporary) / ".local").exists())
+
+    def test_slow_start_never_stops_an_unconfirmed_service(self):
+        with patch.object(lifecycle, "_trusted_linux_helper", return_value=True), \
+                patch.object(lifecycle, "_trusted_pkexec", return_value=True), \
+                patch.object(lifecycle, "_run_bounded_credential_helper", return_value=(0, "", "", None)), \
+                patch.object(lifecycle, "_wait_worker_active", return_value=False), \
+                patch.object(lifecycle, "worker_service_state", return_value="activating"), \
+                patch.object(lifecycle, "_linux_helper") as helper:
+            ok, message = lifecycle.setup_worker("a" * 64)
+        self.assertFalse(ok)
+        self.assertIn("activating", message)
+        helper.assert_not_called()
+
+    def test_setup_rejects_invalid_approval_before_authorization(self):
+        with patch.object(lifecycle, "_trusted_linux_helper") as helper:
+            self.assertFalse(lifecycle.setup_worker("bad")[0])
+        helper.assert_not_called()
+
+    def test_setup_plan_validates_helper_output(self):
+        plan = {"state": "changes", "reason": "", "revision": "a" * 64,
+                "changes": [{"id": "worker-service", "description": "Start", "privileged": True, "bytes": None}]}
+        with patch.object(lifecycle, "_trusted_linux_helper", return_value=True), \
+                patch.object(lifecycle.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, json.dumps(plan), "")
+            self.assertEqual(lifecycle.setup_worker_plan(), plan)
+            plan["state"] = "ready"
+            run.return_value = subprocess.CompletedProcess([], 0, json.dumps(plan), "")
+            self.assertEqual(lifecycle.setup_worker_plan()["state"], "blocked")
 
     def test_linux_worker_status_uses_fixed_systemd_unit(self):
         active = subprocess.CompletedProcess(
