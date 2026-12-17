@@ -85,16 +85,26 @@ def process_start_ticks(pid: int) -> int | str | None:
         return None
 
 
+def worker_service_state() -> str:
+    """Return the observed Linux unit state, preserving failed observations."""
+    try:
+        result = subprocess.run(
+            ["/usr/bin/systemctl", "is-active", LINUX_WORKER_UNIT],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    state = result.stdout.strip()
+    if state == "active":
+        return state if result.returncode == 0 else "unknown"
+    if state in ("inactive", "activating", "deactivating", "failed", "reloading"):
+        return state
+    return "unknown"
+
+
 def worker_service_active() -> bool:
     if platform.system() == "Linux":
-        try:
-            result = subprocess.run(
-                ["/usr/bin/systemctl", "is-active", LINUX_WORKER_UNIT],
-                capture_output=True, text=True, timeout=5, check=False,
-            )
-            return result.returncode == 0 and result.stdout.strip() == "active"
-        except (OSError, subprocess.TimeoutExpired):
-            return False
+        return worker_service_state() == "active"
 
     state_dir, _, active_file = _worker_paths()
     if _worker_stopping() or state_dir.is_symlink() or active_file.is_symlink():
@@ -343,7 +353,7 @@ def _linux_helper(action: str, timeout: int = 300) -> tuple[bool, str]:
     return True, message or "Worker service is ready."
 
 
-def install_desktop_update(version: str) -> tuple[bool, str]:
+def install_desktop_update(version: str, *, repair: bool = False) -> tuple[bool, str]:
     if not _trusted_linux_helper():
         return False, "The installed update helper is unavailable or unsafe. Reinstall Compute Relay."
     if not _trusted_pkexec():
@@ -352,7 +362,7 @@ def install_desktop_update(version: str) -> tuple[bool, str]:
         with tempfile.TemporaryFile() as log:
             result = subprocess.run(
                 [str(PKEXEC), "--disable-internal-agent", "/usr/bin/python3", "-I", "-B",
-                 str(LINUX_HELPER), "update"],
+                 str(LINUX_HELPER), "repair" if repair else "update"],
                 input=version + "\n", text=True, stdout=log, stderr=log, check=False,
             )
             if result.returncode == 0:
@@ -364,6 +374,112 @@ def install_desktop_update(version: str) -> tuple[bool, str]:
     if result.returncode == 3:
         return True, "The update installed, but the Worker service could not restart. " + detail
     return False, detail or "The update was canceled or failed. Try again from Compute Relay."
+
+
+def install_desktop_repair(version: str) -> tuple[bool, str]:
+    return install_desktop_update(version, repair=True)
+
+
+def setup_worker_plan() -> dict:
+    """Read the fixed helper's inventory without requesting authorization."""
+    blocked = {"changes": [], "state": "blocked", "reason": "Worker setup could not be verified.", "revision": ""}
+    if not _trusted_linux_helper():
+        return blocked
+    try:
+        result = subprocess.run(
+            ["/usr/bin/python3", "-I", "-B", str(LINUX_HELPER), "setup-plan"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        if result.returncode or len(result.stdout) > MAX_CREDENTIAL_HELPER_IO_BYTES:
+            return blocked
+        plan = json.loads(result.stdout)
+        if (not isinstance(plan, dict) or set(plan) != {"changes", "state", "reason", "revision"} or
+                plan["state"] not in ("ready", "changes") or not isinstance(plan["changes"], list) or
+                not isinstance(plan["reason"], str) or not isinstance(plan["revision"], str) or
+                not re.fullmatch(r"[a-f0-9]{64}", plan["revision"]) or
+                (plan["state"] == "ready") != (not plan["changes"])):
+            return blocked
+        for change in plan["changes"]:
+            if (not isinstance(change, dict) or set(change) != {"id", "description", "privileged", "bytes"} or
+                    not isinstance(change["id"], str) or not isinstance(change["description"], str) or
+                    change["privileged"] is not True or change["bytes"] is not None and
+                    (type(change["bytes"]) is not int or change["bytes"] < 0)):
+                return blocked
+        return plan
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        return blocked
+
+
+def setup_worker(revision: str) -> tuple[bool, str]:
+    if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{64}", revision):
+        return False, "Invalid Worker setup approval. Check setup again."
+    if not _trusted_linux_helper() or not _trusted_pkexec():
+        return False, "The protected Worker setup or Linux authorization is unavailable."
+    code, stdout, stderr, error = _run_bounded_credential_helper(
+        [str(PKEXEC), "--disable-internal-agent", "/usr/bin/python3", "-I", "-B",
+         str(LINUX_HELPER), "setup"], revision + "\n",
+    )
+    if error or code != 0:
+        return False, error or stderr.strip() or "Worker setup was canceled or failed."
+    if not _wait_worker_active():
+        return False, (f"Worker readiness was not confirmed (service state: {worker_service_state()}). "
+                       "The service was left unchanged. Check setup before retrying.")
+    return True, stdout.strip() or "Worker service is ready."
+
+
+def _runtime_binding_action(action: str, request: dict | None = None) -> tuple[bool, dict | str]:
+    if not _trusted_linux_helper() or not _trusted_pkexec():
+        return False, "The protected Worker setup or Linux authorization is unavailable."
+    code, stdout, stderr, error = _run_bounded_credential_helper(
+        [str(PKEXEC), "--disable-internal-agent", "/usr/bin/python3", "-I", "-B",
+         str(LINUX_HELPER), action], json.dumps(request) + "\n" if request is not None else None,
+    )
+    if error or code != 0:
+        return False, error or stderr.strip() or "Runtime owner authorization was canceled."
+    try:
+        value = json.loads(stdout)
+        if (not isinstance(value, dict) or set(value) != {"uid", "caller_uid"} or
+                type(value["caller_uid"]) is not int or value["caller_uid"] < 1000 or
+                value["uid"] is not None and (type(value["uid"]) is not int or value["uid"] < 1000)):
+            raise ValueError()
+    except (ValueError, TypeError):
+        return False, "The protected Worker helper returned an invalid binding."
+    return True, value
+
+
+def runtime_binding() -> tuple[bool, dict | str]:
+    return _runtime_binding_action("runtime-binding")
+
+
+def bind_runtime_owner(previous_uid: int | None) -> tuple[bool, str]:
+    if previous_uid is not None and (type(previous_uid) is not int or not 1000 <= previous_uid < 60000):
+        return False, "Invalid prior runtime owner."
+    ok, value = _runtime_binding_action("runtime-bind", {"previous_uid": previous_uid})
+    return (True, "Runtime owner binding verified.") if ok else (False, str(value))
+
+
+def ai_runtime_offer() -> dict:
+    from app.magnitude_release import fetch_deb_offer
+    offer = fetch_deb_offer()
+    return {key: offer[key] for key in ("version", "bytes", "sha256")}
+
+
+def install_ai_runtime(offer: dict) -> tuple[bool, str]:
+    if (not isinstance(offer, dict) or set(offer) != {"version", "bytes", "sha256"} or
+            not isinstance(offer["version"], str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", offer["version"]) or
+            type(offer["bytes"]) is not int or not 0 < offer["bytes"] <= 2147483648 or
+            not isinstance(offer["sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", offer["sha256"])):
+        return False, "Invalid runtime approval. Check the release again."
+    if not _trusted_linux_helper() or not _trusted_pkexec():
+        return False, "The protected Worker setup or Linux authorization is unavailable."
+    code, stdout, stderr, error = _run_bounded_credential_helper(
+        [str(PKEXEC), "--disable-internal-agent", "/usr/bin/python3", "-I", "-B",
+         str(LINUX_HELPER), "ai-install"], json.dumps(offer, separators=(",", ":")) + "\n",
+        timeout=3600,
+    )
+    if error or code != 0:
+        return False, error or stderr.strip() or "Runtime installation was canceled or failed."
+    return True, stdout.strip() or "Verified runtime installed."
 
 
 def _linux_credential_helper(action: str, request: dict | None = None) -> tuple[bool, dict | str]:
@@ -532,15 +648,12 @@ def _write_launch_agent() -> tuple[bool, str]:
 
 def start_worker() -> tuple[bool, str]:
     if platform.system() == "Linux":
-        ready, message = _prepare_ssh_runtime()
-        if not ready:
-            return False, message
-        started, message = _linux_helper("start")
-        if started:
-            if not _wait_worker_active():
-                _linux_helper("stop")
-                return False, "Worker service started but did not report readiness. Check the service log and retry."
-        return (started, message)
+        plan = setup_worker_plan()
+        if plan["state"] == "blocked":
+            return False, plan["reason"]
+        if plan["state"] == "ready":
+            return True, "Worker service is already ready."
+        return setup_worker(plan["revision"])
     if platform.system() == "Darwin":
         ready, message = _prepare_ssh_runtime()
         if not ready:

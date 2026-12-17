@@ -102,6 +102,7 @@
         "avahi-utils",
         "bubblewrap",
         "ca-certificates",
+        "gpgv",
         "libseccomp2",
         "openssh-client",
         "pkexec",

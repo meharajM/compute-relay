@@ -70,3 +70,25 @@ class DesktopReleaseUpdateTests(unittest.TestCase):
              ]), patch.object(release_update.subprocess, "run", side_effect=install) as run:
             self.assertTrue(release_update.install_linux_update("0.2.13"))
         run.assert_called_once()
+
+
+class RepairTests(unittest.TestCase):
+    def test_repair_rejects_different_installed_version(self):
+        with patch.object(release_update, "linux_package_state", return_value=("0.2.14", True)), \
+             patch.object(release_update, "release_for_version") as fetch:
+            with self.assertRaisesRegex(RuntimeError, "installed version"):
+                release_update.install_linux_update("0.2.13", repair=True)
+            fetch.assert_not_called()
+
+    def test_repair_reinstalls_exact_verified_package(self):
+        def install(argv, **kwargs):
+            self.assertIn("--reinstall", argv)
+            self.assertIn("--no-remove", argv)
+            self.assertEqual(Path(argv[-1]).read_bytes(), b"package")
+        with patch.object(release_update, "linux_package_state", return_value=("0.2.13", True)), \
+             patch.object(release_update, "release_for_version", return_value={"version": "0.2.13"}), \
+             patch.object(release_update, "download_package", side_effect=lambda _, p: p.write_bytes(b"package")), \
+             patch.object(release_update.subprocess, "check_output", side_effect=[
+                 "compute-relay-desktop", "0.2.13", "amd64"]), \
+             patch.object(release_update.subprocess, "run", side_effect=install):
+            self.assertTrue(release_update.install_linux_update("0.2.13", repair=True))

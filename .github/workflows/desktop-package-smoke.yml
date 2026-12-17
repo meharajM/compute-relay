@@ -3,8 +3,8 @@ name: Desktop package smoke
 on:
   workflow_dispatch:
     inputs:
-      publish:
-        description: Publish verified packages as a release
+      signed_candidate:
+        description: Build a signed candidate using configured signing credentials
         type: boolean
         default: false
 
@@ -23,6 +23,7 @@ jobs:
           - runner: ubuntu-24.04
             target: linux
             arch: x86_64
+    environment: ${{ inputs.signed_candidate && 'release-signing' || 'preview' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     defaults:
@@ -45,10 +46,33 @@ jobs:
           test "$(uname -m)" = "$EXPECTED_ARCH"
           python -m pip install "uv==$(cat uv-build-version)"
           npm ci
+      - name: Prepare signed Linux update verifier
+        if: matrix.target == 'linux' && inputs.signed_candidate
+        env:
+          PUBLIC_KEY: ${{ vars.RELEASE_GPG_PUBLIC_KEY }}
+          KEY_FINGERPRINT: ${{ vars.RELEASE_GPG_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          test -n "$PUBLIC_KEY" && [[ "$KEY_FINGERPRINT" =~ ^[A-F0-9]{40,64}$ ]]
+          export GNUPGHOME="$(mktemp -d)"
+          trap 'rm -rf -- "$GNUPGHOME"' EXIT
+          chmod 700 "$GNUPGHOME"
+          printf '%s' "$PUBLIC_KEY" | gpg --batch --import
+          actual=$(gpg --batch --with-colons --fingerprint "$KEY_FINGERPRINT" |
+            awk -F: '$1 == "fpr" { print $10; exit }')
+          test "$actual" = "$KEY_FINGERPRINT"
+          mkdir -p build
+          gpg --batch --export "$KEY_FINGERPRINT" > build/release-keyring.gpg
+          test -s build/release-keyring.gpg
       - name: Build preview packages
         env:
           PACKAGE_TARGET: ${{ matrix.target }}
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          CSC_IDENTITY_AUTO_DISCOVERY: ${{ matrix.target == 'mac' && inputs.signed_candidate && 'true' || 'false' }}
+          CSC_LINK: ${{ matrix.target == 'mac' && inputs.signed_candidate && secrets.MAC_CSC_LINK || '' }}
+          CSC_KEY_PASSWORD: ${{ matrix.target == 'mac' && inputs.signed_candidate && secrets.MAC_CSC_KEY_PASSWORD || '' }}
+          APPLE_ID: ${{ matrix.target == 'mac' && inputs.signed_candidate && secrets.APPLE_ID || '' }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ matrix.target == 'mac' && inputs.signed_candidate && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ matrix.target == 'mac' && inputs.signed_candidate && secrets.APPLE_TEAM_ID || '' }}
         run: npm run "build:$PACKAGE_TARGET" -- --publish never
       - name: Verify macOS artifacts
         if: matrix.target == 'mac'
@@ -63,6 +87,15 @@ jobs:
           relay="$app/Contents/Resources/relay"
           PYTHONPATH="$relay" "$relay/runtime/bin/python3" -B -c 'import os; from app.build_info import inspect_build; r=inspect_build(os.environ["PYTHONPATH"]); assert r["verified"] and r["commit"] == os.environ["GITHUB_SHA"], r'
           (cd dist && shasum -a 256 "${dmg#dist/}" "${zip#dist/}" > SHA256SUMS)
+      - name: Verify signed and notarized Mac candidate
+        if: matrix.target == 'mac' && inputs.signed_candidate
+        run: |
+          app="dist/mac-arm64/Compute Relay.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          spctl --assess --type execute --verbose=2 "$app"
+          xcrun stapler validate "$app"
+          test -n "${{ vars.MAC_TEAM_ID }}"
+          codesign -d --verbose=4 "$app" 2>&1 | grep -Fx "TeamIdentifier=${{ vars.MAC_TEAM_ID }}"
       - name: Verify Linux artifact
         if: matrix.target == 'linux'
         run: |
@@ -72,6 +105,7 @@ jobs:
           test "$(dpkg-deb -f "$deb" Version)" = "$version"
           test "$(dpkg-deb -f "$deb" Architecture)" = amd64
           dpkg-deb -f "$deb" Depends | grep -Eq '(^|, *)pkexec([ ,(]|$)'
+          dpkg-deb -f "$deb" Depends | grep -Eq '(^|, *)gpgv([ ,(]|$)'
           extracted=$(mktemp -d)
           trap 'rm -rf -- "$extracted"' EXIT
           dpkg-deb -x "$deb" "$extracted"
@@ -79,6 +113,11 @@ jobs:
           test "$(stat -c %a "$relay/linux_worker_helper.py")" = 644
           "$relay/runtime/bin/python3" -B "$relay/app/relay_app.py" --help
           PYTHONPATH="$relay" "$relay/runtime/bin/python3" -B -c 'import os; from app.build_info import inspect_build; r=inspect_build(os.environ["PYTHONPATH"]); assert r["verified"] and r["commit"] == os.environ["GITHUB_SHA"], r'
+          if [[ "${{ inputs.signed_candidate }}" == "true" ]]; then
+            test -s "$relay/release-keyring.gpg"
+          else
+            test ! -e "$relay/release-keyring.gpg"
+          fi
           (cd dist && sha256sum "${deb#dist/}" > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
@@ -91,12 +130,14 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  release:
-    if: inputs.publish && github.ref == 'refs/heads/main'
+
+  sign-candidate:
+    if: inputs.signed_candidate && github.ref == 'refs/heads/main'
     needs: package
     runs-on: ubuntu-24.04
+    environment: release-signing
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -104,45 +145,28 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: desktop-preview-mac-${{ github.sha }}
-          path: release/mac
+          path: candidate/mac
       - uses: actions/download-artifact@v4
         with:
           name: desktop-preview-linux-${{ github.sha }}
-          path: release/linux
-      - name: Verify and publish packages
+          path: candidate/linux
+      - name: Sign candidate manifest
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          SIGNING_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
+          KEY_FINGERPRINT: ${{ vars.RELEASE_GPG_FINGERPRINT }}
         run: |
           set -euo pipefail
+          test -n "$SIGNING_KEY" && test -n "$KEY_FINGERPRINT"
+          export GNUPGHOME="$(mktemp -d)"
+          trap 'rm -rf -- "$GNUPGHOME"' EXIT
+          chmod 700 "$GNUPGHOME"
+          printf '%s' "$SIGNING_KEY" | gpg --batch --import
           version=$(node -p 'require("./desktop-app/package.json").version')
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          tag="v$version"
-          if gh release view "$tag" >/dev/null 2>&1 || git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
-            echo "Release or tag $tag already exists; refusing to replace it." >&2
-            exit 1
-          fi
-          (cd release/mac && sha256sum -c SHA256SUMS)
-          (cd release/linux && sha256sum -c SHA256SUMS)
-          mkdir release/assets
-          shopt -s nullglob
-          dmg=(release/mac/*.dmg)
-          zip=(release/mac/*-mac.zip)
-          deb=(release/linux/*.deb)
-          [[ ${#dmg[@]} == 1 && ${#zip[@]} == 1 && ${#deb[@]} == 1 ]]
-          cp "${dmg[0]}" "release/assets/Compute.Relay-$version-arm64.dmg"
-          cp "${zip[0]}" "release/assets/Compute.Relay-$version-arm64-mac.zip"
-          cp "${deb[0]}" "release/assets/compute-relay-desktop_${version}_amd64.deb"
-          (cd release/assets && sha256sum * > SHA256SUMS)
-          cat > release/notes.md <<EOF
-          Native macOS Apple silicon and Linux amd64 desktop packages, built from $GITHUB_SHA.
-
-          Linux: open the DEB in your software installer. If its Install button does not respond, run sudo apt install ./compute-relay-desktop_${version}_amd64.deb from the download directory.
-
-          macOS: open the DMG and drag Compute Relay to Applications. This build is not notarized.
-
-          Use matching versions for Host and Worker. Local AI requires an existing Magnitude installation and model. Physical two-machine acceptance remains pending.
-          EOF
-          gh release create "$tag" --target "$GITHUB_SHA" --draft --title "Compute Relay $version" --notes-file release/notes.md
-          gh release upload "$tag" release/assets/*
-          gh release edit "$tag" --draft=false --latest
+          python3 -B scripts/candidate_manifest.py create candidate "$GITHUB_SHA" "$version"
+          gpg --batch --yes --local-user "$KEY_FINGERPRINT" --detach-sign candidate/publish/manifest.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-candidate-${{ github.sha }}
+          path: candidate/publish/
+          if-no-files-found: error
+          compression-level: 0

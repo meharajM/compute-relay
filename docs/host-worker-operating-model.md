@@ -155,6 +155,6 @@ See the [consolidated research on distributed inference and RDMA](research/mac-l
 
 ## Source-preview model handoff
 
-The Host must be running in the desktop app. Its process holds a local session lock, so a saved running preference alone cannot authorize model tools after a crash. Discover the Worker with `remote_models` and submit its returned `worker_fingerprint` with the selected model and approved text. The Host rechecks the pairing before sending. If the Worker changes, rediscover and obtain approval for that Worker.
+The Host must be running in the desktop app. Its process holds a local session lock, so a saved running preference alone cannot authorize model tools after a crash. Discover the Worker with `remote_models` and submit its returned `worker_fingerprint` with the selected model and approved text. The Host rechecks the pairing while every SSH exchange is active, including the internal read-only receipt lookup after a lost submit acknowledgement. It never resends the prompt during recovery. If the Worker changes, rediscover and obtain approval for that Worker.
 
 A Worker owner can revoke inference independently of status. Changing permission invalidates older task generations, including when access is quickly re-enabled. When the desktop cannot confirm a helper result, it displays an unknown permission state and offers removal. Installed Linux behavior and real model streaming still require acceptance on the paired hardware.

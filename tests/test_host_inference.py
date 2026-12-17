@@ -102,6 +102,65 @@ class HostInferenceTests(unittest.TestCase):
                 host_session.release(fd)
             self.assertFalse(compute_handoff.host_target_ready(path, config))
 
+    def test_lost_submit_reply_uses_only_readonly_lookup(self):
+        config = {"worker_host_fingerprint": "SHA256:" + "a" * 43}
+        calls = []
+        def exchange(config, request, cancel, discovery):
+            calls.append(request)
+            if request["operation"] == "worker.capabilities":
+                return {"ok": True, "models": ["small"]}
+            if request["operation"] == "task.submit":
+                return {"ok": False, "code": "timeout"}
+            return {"ok": True, "id": "b" * 32}
+        with patch.object(compute_handoff, "_exchange_worker_frame", side_effect=exchange):
+            result = compute_handoff.request_worker(config, {
+                "op": "task.submit", "model": "small", "text": "test",
+                "worker_fingerprint": config["worker_host_fingerprint"],
+            })
+        self.assertTrue(result["ok"])
+        self.assertEqual([r["operation"] for r in calls], ["worker.capabilities", "task.submit", "task.lookup"])
+        self.assertEqual(calls[2]["payload"]["submission_id"], calls[1]["request_id"])
+        self.assertNotIn("test", str(calls[2]["payload"]))
+
+    def test_lost_reply_without_receipt_is_uncertain(self):
+        config = {"worker_host_fingerprint": "SHA256:" + "a" * 43}
+        def exchange(config, request, cancel, discovery):
+            if request["operation"] == "worker.capabilities":
+                return {"ok": True, "models": ["small"]}
+            return {"ok": False, "code": "timeout"}
+        with patch.object(compute_handoff, "_exchange_worker_frame", side_effect=exchange):
+            result = compute_handoff.request_worker(config, {
+                "op": "task.submit", "model": "small", "text": "test",
+                "worker_fingerprint": config["worker_host_fingerprint"],
+            })
+        self.assertEqual(result["code"], "submission_unknown")
+
+    def test_controls_require_original_worker_before_transport(self):
+        config = {"worker_host_fingerprint": "SHA256:" + "a" * 43}
+        for operation in ("task.get", "task.cancel"):
+            for fingerprint in (None, "SHA256:" + "b" * 43):
+                with self.subTest(operation=operation, fingerprint=fingerprint), \
+                     patch.object(compute_handoff, "_exchange_worker_frame") as exchange:
+                    payload = {"op": operation, "task_id": "a" * 32}
+                    if fingerprint is not None:
+                        payload["worker_fingerprint"] = fingerprint
+                    result = compute_handoff.request_worker(config, payload)
+                    self.assertEqual(result["code"], "worker_changed")
+                    exchange.assert_not_called()
+
+    def test_controls_allow_original_worker(self):
+        config = {"worker_host_fingerprint": "SHA256:" + "a" * 43}
+        for operation in ("task.get", "task.cancel"):
+            with self.subTest(operation=operation), patch.object(
+                compute_handoff, "_exchange_worker_frame", return_value={"ok": True}
+            ) as exchange:
+                result = compute_handoff.request_worker(config, {
+                    "op": operation, "task_id": "a" * 32,
+                    "worker_fingerprint": config["worker_host_fingerprint"],
+                })
+                self.assertTrue(result["ok"])
+                self.assertEqual(exchange.call_args.args[1]["operation"], operation)
+
     def test_submit_rejects_changed_worker_before_transport(self):
         config = {"worker_host_fingerprint": "SHA256:" + "a" * 43}
         with patch.object(compute_handoff, "_exchange_worker_frame") as exchange:

@@ -1,5 +1,15 @@
 # Compute Relay no-terminal setup
 
+## Implementation checkpoint — 2026-12-18
+
+- Implementation started from source `21d9953` with desktop package metadata 0.2.17. Final macOS source suite passes 430 tests with 27 platform skips. Linux-focused setup, protocol, packaging, handoff and task suites pass 192 tests in the disposable Docker image as an unprivileged Linux user. Python compilation, Electron syntax, workflow YAML parsing and `git diff --check` pass.
+- Final reviews found and fixed the lost-ack receipt target recheck, Mac-only scope for Apple signing secrets, Host Start prerequisite review, approved Debian revision verification, setup timeout terminal state, packaged Magnitude open path, and ordering that prevents a failed skill install from leaving an MCP entry. Regression tests cover these fixes.
+- A disposable Docker Host paired with a synthetic Linux Worker using pinned SSH identity and returned authenticated `worker.status`. This verifies the status path only. The physical Worker still times out on `192.168.29.126:22` before authentication; no physical machine was changed.
+- The full Linux suite inside local Colima Docker failed in Bubblewrap tests because the container cannot configure its loopback network namespace (`RTM_NEWADDR: Operation not permitted`): 11 failures and 1 error. Linux CI on its supported runner remains necessary.
+- Independent code review confirms `app/magnitude_broker.py` is not connected to the inference path and does not isolate the desktop user's files. The Worker still calls the unauthenticated loopback Magnitude API directly. Runtime review also omits the APT dependency transaction that installation can perform. No real model task or AI security claim is verified; RLY-09/14 remain blocked.
+- Added source packaging for the configured GPG public release key and `gpgv`; the Linux updater can verify future signed manifests only when a signed DEB is built with that key. No key value, package build, signing workflow or release was tested. Runtime APT dependency review and model acquisition also remain open.
+- Harness² selected the role-reconcile task and its checker passed control tests, but the solver returned HTTP 401 due to a revoked Codex token. No candidate patch or score exists. Full evidence and packet status are in the [single plan](plans/single-install-setup.md#implementation-tracker).
+
 ## Planning rules — 2026-12-18
 
 Added [agent instructions](agent.json) and linked them from `AGENTS.md`. The [master plan](plans/single-install-setup.md) owns priorities, conflicts and completion evidence. Agents must notify the user of new plans and update affected documentation before committing and pushing authorized changes.

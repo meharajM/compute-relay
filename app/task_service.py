@@ -110,7 +110,7 @@ class TaskService:
 
     def handle(self, request, credential_id):
         op, payload = request["operation"], request["payload"]
-        initial_epoch = self._authorize(credential_id, op).get("inference_epoch")
+        initial_epoch = self._authorize(credential_id, "task.get" if op == "task.lookup" else op).get("inference_epoch")
         with self._changed:
             if self._closed:
                 raise ProtocolError("worker_stopped", "Worker task service has stopped.")
@@ -124,6 +124,15 @@ class TaskService:
                 return {"models": models}
             complete = all(name in grants for name in INFERENCE_OPERATIONS)
             return {"operations": list(INFERENCE_OPERATIONS) if models and complete else [], "models": models if complete else []}
+        if op == "task.lookup":
+            with self._changed:
+                for task in self._tasks.values():
+                    if (task.owner == credential_id and task.request_id == payload["submission_id"]
+                            and task.digest.hex() == payload["digest"]):
+                        if self._authorize(credential_id, "task.get").get("inference_epoch") != task.epoch:
+                            break
+                        return task.snapshot()
+            raise ProtocolError("task_not_found", "Submission receipt is unavailable.")
         if op == "task.submit":
             validated = _submit_payload(payload)
             deadline = time.monotonic() + validated["timeout"]

@@ -79,6 +79,24 @@ class TaskServiceTests(unittest.TestCase):
         self.assertEqual((result["text"], result["sequence"], result["state"]), ("world", 11, "succeeded"))
         self.assertEqual(self.model.calls, 1)
 
+    def test_receipt_lookup_is_read_only_scoped_and_epoch_bound(self):
+        submit = self.submit()
+        first = self.service.handle(submit, self.owner)
+        from hashlib import sha256
+        from app.task_service import _submit_payload
+        digest = sha256(json.dumps(_submit_payload(submit["payload"]), sort_keys=True).encode()).hexdigest()
+        lookup = self.request("task.lookup", {"submission_id": submit["request_id"], "digest": digest})
+        self.assertEqual(self.service.handle(lookup, self.owner)["id"], first["id"])
+        with self.assertRaisesRegex(ProtocolError, "unavailable"):
+            self.service.handle(lookup, self.other)
+        bad = {**lookup, "payload": {**lookup["payload"], "digest": "0" * 64}}
+        with self.assertRaisesRegex(ProtocolError, "unavailable"):
+            self.service.handle(bad, self.owner)
+        self.records[self.owner]["inference_epoch"] = str(uuid.uuid4())
+        with self.assertRaisesRegex(ProtocolError, "unavailable"):
+            self.service.handle(lookup, self.owner)
+        self.assertLessEqual(self.model.calls, 1)
+
     def test_queue_bound_and_cross_host_cancel(self):
         first = self.service.handle(self.submit(), self.owner)
         self.assertTrue(self.model.emitted.wait(1))

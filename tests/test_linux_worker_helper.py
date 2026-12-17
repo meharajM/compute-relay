@@ -812,7 +812,7 @@ class LinuxWorkerHelperTests(unittest.TestCase):
             preflight.assert_called_once_with(997, 997)
             self.assertEqual(unit.read_text(encoding="utf-8"), original)
 
-    def test_start_restarts_an_active_service_to_load_updated_worker_code(self):
+    def test_start_does_not_restart_an_unchanged_active_service(self):
         commands = []
         calls = []
         completed = subprocess.CompletedProcess(["systemctl"], 0, "", "")
@@ -831,7 +831,7 @@ class LinuxWorkerHelperTests(unittest.TestCase):
                 patch.object(worker_helper.subprocess, "run", return_value=completed):
             self.assertEqual(worker_helper.main(), None)
         self.assertEqual(calls, ["policy", "packages", "ssh", "identity", "unit"])
-        self.assertIn(["/usr/bin/systemctl", "restart", "compute-relay-worker.service"], commands)
+        self.assertNotIn(["/usr/bin/systemctl", "restart", "compute-relay-worker.service"], commands)
 
     def test_start_fails_closed_when_relay_identity_cannot_be_ensured(self):
         with patch.object(worker_helper.sys, "argv", ["worker-helper", "start"]), \

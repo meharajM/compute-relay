@@ -12,9 +12,15 @@ function protectRelayResources(entry) {
 }
 
 const { build, version } = require("./package.json");
+const linuxExtraResources = [...build.linux.extraResources];
+const releaseKeyring = path.join(__dirname, "build/release-keyring.gpg");
+if (fs.existsSync(releaseKeyring)) {
+  linuxExtraResources.push({ from: releaseKeyring, to: "relay/release-keyring.gpg" });
+}
 
 module.exports = {
   ...build,
+  linux: { ...build.linux, extraResources: linuxExtraResources },
   afterPack: async ({ appOutDir, arch, electronPlatformName, packager }) => {
     if (!["linux", "darwin"].includes(electronPlatformName)) return;
 

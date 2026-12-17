@@ -40,6 +40,7 @@ from app import release_update
 from app.pairing_transfer import HostKeyShare, PairingReview, SHARE_TTL_SECONDS, fetch_host_key, review_host_request
 from app import sandbox_runtime
 from app import worker_credentials
+from app.setup_operations import SetupOperations, operations as setup_operations
 
 CONFIG_PATH = pathlib.Path.home() / ".config" / "compute-handoff" / "config.json"
 AGY_MCP_PATH = pathlib.Path.home() / ".gemini" / "config" / "mcp_config.json"
@@ -63,6 +64,47 @@ WORKER_PAIRING_REVIEW = None
 ROLE_OPERATION_LOCK = threading.Lock()
 PAIRING_OPERATION_LOCK = threading.Lock()
 WORKER_PAIRING_REVIEW_LOCK = threading.Lock()
+RUNTIME_OPERATIONS = SetupOperations()
+
+
+def review_runtime(role: str) -> dict:
+    if role != "worker" or STATE["mode"] != "worker" or platform.system() != "Linux":
+        return {"state": "blocked", "reason": "Select the Linux Worker role first.", "changes": []}
+    from app.magnitude_release import VERSION
+    result = subprocess.run(
+        ["/usr/bin/dpkg-query", "-W", "-f=${Status} ${Version}", "magnitude-desktop"],
+        capture_output=True, text=True, timeout=5, check=False,
+    )
+    executable = pathlib.Path("/usr/lib/magnitude-desktop/resources/magnitude")
+    fields = result.stdout.strip().split()
+    installed_version = (len(fields) == 4 and fields[:3] == ["install", "ok", "installed"] and
+                         re.fullmatch(re.escape(VERSION) + r"(?:-[0-9]+)?", fields[3]))
+    if result.returncode == 0:
+        if installed_version and executable.is_file():
+            return {"state": "ready", "reason": "Magnitude package is installed. Model readiness is checked separately.",
+                    "changes": [], "revision": VERSION}
+        return {"state": "blocked", "reason": "An incompatible or damaged Magnitude installation exists. Review its repair before changing it.",
+                "changes": []}
+    offer = lifecycle.ai_runtime_offer()
+    return {"state": "changes", "reason": "Install the verified Magnitude desktop package.",
+            "changes": [{"id": "magnitude", "description": "Magnitude " + offer["version"],
+                         "privileged": True, "bytes": offer["bytes"]}],
+            "revision": offer["sha256"], "offer": offer}
+
+
+def apply_runtime(plan: dict) -> tuple[bool, str]:
+    with ROLE_OPERATION_LOCK:
+        if STATE["mode"] != "worker":
+            return False, "Role changed. Review runtime setup again."
+        return lifecycle.install_ai_runtime(plan["offer"])
+
+
+def installed_clients() -> list[dict]:
+    # GUI applications may have a different PATH. Detection never reads login credentials.
+    clients = {"Codex": "codex", "Claude": "claude", "Antigravity": "agy",
+               "VS Code Copilot": "code", "OpenCode": "opencode"}
+    return [{"name": name, "detected": bool(shutil.which(command))}
+            for name, command in clients.items()]
 
 
 def stop_pairing_review() -> None:
@@ -230,6 +272,12 @@ HTML = """<!doctype html>
       <p class="role-copy muted" id="roleDescription">Pick how this computer will take part in your work.</p>
       <button type="button" id="checkSetup" onclick="checkSetup()" aria-controls="setupStatus" disabled>Check setup</button>
       <div class="setup-note" id="setupStatus" role="status" aria-live="polite" aria-atomic="true"></div>
+      <div class="pair-actions">
+        <button type="button" id="reviewSetup" onclick="reviewSetupChanges()">Review setup</button>
+        <button type="button" class="primary" id="applySetup" onclick="applySetupChanges()" hidden>Apply reviewed changes</button>
+        <button type="button" id="cancelSetup" onclick="cancelSetupChanges()" hidden>Cancel setup</button>
+      </div>
+      <div id="setupProgress" class="setup-note" role="status" aria-live="polite"></div>
       <p class="setup-note" id="roleIssue" role="status" aria-live="polite"></p>
     </div>
     <div class="role-actions">
@@ -298,6 +346,9 @@ HTML = """<!doctype html>
     </section>
     <div class="card">
       <h2>AI Agent Integrations</h2>
+      <p class="muted">Connect a client you have installed and signed in to. Configuration and local bridge checks do not verify that the client has loaded the tools.</p>
+      <button type="button" onclick="checkAgentClients()">Check installed clients</button>
+      <p id="agentDetection" role="status" aria-live="polite"></p>
       <div class="muted" style="margin-bottom:10px;">Apply Compute Relay settings to an AI platform. Existing platform settings are preserved.</div>
       <div id="integrationButtons" style="display:flex;flex-wrap:wrap;gap:8px;">
         <button class="primary" onclick="integrateAgent('antigravity')">Apply to Antigravity</button>
@@ -322,6 +373,9 @@ HTML = """<!doctype html>
       <h2 id="runtimeTitle">Local models</h2>
       <p class="muted">Choose the model on this Linux computer. Magnitude keeps inference local to the Worker. Network access can stay off.</p>
       <div class="pair-actions">
+        <button type="button" id="reviewRuntime" onclick="reviewRuntimeInstall()">Review Magnitude setup</button>
+        <button type="button" class="primary" id="installRuntime" onclick="installRuntime()" hidden>Install verified Magnitude</button>
+        <button type="button" id="cancelRuntime" onclick="cancelRuntimeInstall()" hidden>Cancel setup</button>
         <button type="button" class="primary" id="openMagnitude" onclick="openMagnitude()">Open Magnitude</button>
         <button type="button" id="checkRuntime" onclick="checkRuntime()">Check local models</button>
       </div>
@@ -549,6 +603,80 @@ async function revokeWorkerCredential(credentialId, button) {
     button.disabled = false;
   }
 }
+let setupReview = null;
+let setupOperation = null;
+let setupBusy = false;
+async function reviewSetupChanges() {
+  if (setupBusy || setupOperation) return;
+  const status = document.getElementById('setupProgress');
+  const apply = document.getElementById('applySetup');
+  setupBusy = true;
+  setupReview = null;
+  apply.hidden = true;
+  status.textContent = 'Reviewing local setup…';
+  try {
+    const plan = await api('/api/setup/plan');
+    if (plan.state === 'busy' && plan.id) {
+      setupOperation = plan.id;
+      document.getElementById('cancelSetup').hidden = false;
+      await pollSetupChanges(plan.id);
+      return;
+    }
+    status.replaceChildren();
+    const summary = document.createElement('p');
+    summary.textContent = plan.reason || (plan.state === 'ready' ? 'Setup is already ready.' : 'Review the changes before applying.');
+    status.append(summary);
+    for (const change of plan.changes || []) {
+      const row = document.createElement('div');
+      row.textContent = change.description + (change.privileged ? ' · Administrator approval required' : '') +
+        (Number.isFinite(change.bytes) && change.bytes > 0 ? ' · ' + change.bytes + ' bytes' : '');
+      status.append(row);
+    }
+    if (plan.state === 'changes' && plan.review) {
+      setupReview = plan.review;
+      apply.hidden = false;
+    }
+  } catch (error) {
+    status.textContent = error.message;
+  } finally { setupBusy = false; setupOperation = null; document.getElementById('cancelSetup').hidden = true; }
+}
+async function applySetupChanges() {
+  if (!setupReview || setupBusy || setupOperation) return;
+  const id = setupReview;
+  setupReview = null;
+  setupBusy = true;
+  document.getElementById('applySetup').hidden = true;
+  const status = document.getElementById('setupProgress');
+  try {
+    const result = await api('/api/setup/start', {method:'POST', body:JSON.stringify({id})});
+    setupOperation = result.id;
+    document.getElementById('cancelSetup').hidden = false;
+    await pollSetupChanges(result.id);
+  } catch (error) { status.textContent = error.message + ' Review setup again.'; }
+  finally { setupBusy = false; setupOperation = null; document.getElementById('cancelSetup').hidden = true; }
+}
+async function pollSetupChanges(id) {
+  const status = document.getElementById('setupProgress');
+  while (setupOperation === id) {
+    const result = await api('/api/setup/status', {method:'POST', body:JSON.stringify({id})});
+    status.textContent = result.message;
+    if (['done', 'failed'].includes(result.state)) {
+      await refresh();
+      return;
+    }
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+}
+async function cancelSetupChanges() {
+  if (!setupOperation) return;
+  const button = document.getElementById('cancelSetup');
+  button.disabled = true;
+  try {
+    const result = await api('/api/setup/cancel', {method:'POST', body:JSON.stringify({id:setupOperation})});
+    document.getElementById('setupProgress').textContent = result.message;
+  } catch (error) { document.getElementById('setupProgress').textContent = error.message; }
+  finally { button.disabled = false; }
+}
 async function checkSetup() {
   const button = document.getElementById('checkSetup');
   const status = document.getElementById('setupStatus');
@@ -578,6 +706,9 @@ async function setMode(mode) {
     return;
   }
   try {
+    setupReview = null;
+    document.getElementById('applySetup').hidden = true;
+    document.getElementById('setupProgress').textContent = '';
     await api('/api/mode', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -590,13 +721,17 @@ async function setMode(mode) {
 }
 async function toggleRole() {
   const running = document.getElementById('roleAction').dataset.running === 'true';
+  if (!running) {
+    await reviewSetupChanges();
+    return;
+  }
   const button = document.getElementById('roleAction');
   const issue = document.getElementById('roleIssue');
   button.disabled = true;
   issue.textContent = running ? 'Stopping…' : 'Starting…';
   let resultMessage = '';
   try {
-    const result = await api(running ? '/api/role/stop' : '/api/role/start', { method: 'POST' });
+    const result = await api('/api/role/stop', { method: 'POST' });
     resultMessage = result.message || '';
   } catch (error) {
     resultMessage = error.message;
@@ -838,6 +973,16 @@ async function loadWorkerActivity() {
     activityLoading = false;
   }
 }
+async function checkAgentClients() {
+  const status = document.getElementById('agentDetection');
+  status.textContent = 'Checking local client executables…';
+  try {
+    const result = await api('/api/integrations/status');
+    status.textContent = result.clients.map(client => client.name + ' · ' +
+      (client.detected ? 'Executable detected' : 'Not detected on app PATH')).join(' | ') +
+      '. Sign-in and tool loading must be checked in each client.';
+  } catch (error) { status.textContent = error.message; }
+}
 async function integrateAgent(agent) {
   const el = document.getElementById('integrateStatus');
   const buttons = document.querySelectorAll('#integrationButtons button');
@@ -849,7 +994,7 @@ async function integrateAgent(agent) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ agent })
     });
-    el.textContent = d.message + (d.ok ? ' Restart this client to load the tools.' : '');
+    el.textContent = d.message + (d.ok ? ' Restart the client, check its tool list, and run a synthetic task to verify it.' : '');
   } catch (error) {
     el.textContent = 'Could not configure ' + agent + ': ' + error.message;
   } finally {
@@ -1096,6 +1241,66 @@ function finishModelTask() {
   document.getElementById('agentResume').hidden = true;
   document.getElementById('agentSend').disabled = false;
   document.getElementById('agentPrompt').disabled = false;
+}
+let runtimeReview = null;
+let runtimeBusy = false;
+let runtimeOperation = null;
+async function reviewRuntimeInstall() {
+  if (runtimeBusy) return;
+  runtimeBusy = true;
+  runtimeReview = null;
+  const status = document.getElementById('runtimeStatus');
+  const install = document.getElementById('installRuntime');
+  install.hidden = true;
+  status.textContent = 'Checking the signed Magnitude release…';
+  try {
+    const plan = await api('/api/worker-runtime/offer');
+    if (plan.state === 'busy' && plan.id) {
+      await pollRuntimeInstall(plan.id);
+    } else if (plan.state === 'changes' && plan.review) {
+      runtimeReview = plan.review;
+      status.textContent = plan.reason + ' ' + plan.offer.version + ' · ' + plan.offer.bytes +
+        ' bytes. Administrator approval required. Model downloads need separate approval.';
+      install.hidden = false;
+    } else status.textContent = plan.reason;
+  } catch (error) { status.textContent = error.message; }
+  finally { runtimeBusy = false; }
+}
+async function installRuntime() {
+  if (!runtimeReview || runtimeBusy) return;
+  const id = runtimeReview;
+  runtimeReview = null;
+  runtimeBusy = true;
+  document.getElementById('installRuntime').hidden = true;
+  const status = document.getElementById('runtimeStatus');
+  try {
+    const result = await api('/api/worker-runtime/install', {method:'POST', body:JSON.stringify({id})});
+    await pollRuntimeInstall(result.id);
+  } catch (error) { status.textContent = error.message + ' Review setup again.'; }
+  finally { runtimeBusy = false; }
+}
+async function pollRuntimeInstall(id) {
+  const status = document.getElementById('runtimeStatus');
+  runtimeOperation = id;
+  document.getElementById('cancelRuntime').hidden = false;
+  try {
+    for (;;) {
+      const result = await api('/api/worker-runtime/status', {method:'POST', body:JSON.stringify({id})});
+      status.textContent = result.message;
+      if (['done', 'failed'].includes(result.state)) return;
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+  } finally {
+    runtimeOperation = null;
+    document.getElementById('cancelRuntime').hidden = true;
+  }
+}
+async function cancelRuntimeInstall() {
+  if (!runtimeOperation) return;
+  try {
+    const result = await api('/api/worker-runtime/cancel', {method:'POST', body:JSON.stringify({id:runtimeOperation})});
+    document.getElementById('runtimeStatus').textContent = result.message;
+  } catch (error) { document.getElementById('runtimeStatus').textContent = error.message; }
 }
 async function checkRuntime() {
   const status = document.getElementById('runtimeStatus');
@@ -1736,6 +1941,46 @@ def apply_mode(mode: str) -> tuple[bool, str]:
         return True, f"Selected {mode.title()} mode."
 
 
+def review_setup(role: str) -> dict:
+    """Inspect the selected role without making system changes."""
+    from app.setup_checks import inspect_setup
+    if role == "worker":
+        if platform.system() != "Linux":
+            return {"state": "blocked", "reason": "Worker requires Linux.", "changes": []}
+        return lifecycle.setup_worker_plan()
+    report = inspect_setup("host")
+    missing = [c for c in report["components"] if c["required"] and
+               c["state"] not in ("ready", "consistent")]
+    if missing:
+        return {"state": "blocked", "changes": [],
+                "reason": "Repair the Compute Relay installation before starting Host."}
+    changes = [] if _role_is_running("host") else [
+        {"id": "host-start", "description": "Start Host discovery and its local session.",
+         "privileged": False, "bytes": 0}]
+    return {"state": "changes" if changes else "ready", "changes": changes,
+            "reason": "", "revision": "host-running" if not changes else "host-stopped"}
+
+
+def apply_setup(role: str, plan: dict) -> tuple[bool, str]:
+    with ROLE_OPERATION_LOCK:
+        if STATE["mode"] != role:
+            return False, "Role changed. Review setup again."
+        if role == "host":
+            return _start_role()
+        ok, message = lifecycle.setup_worker(plan["revision"])
+        if not ok:
+            STATE["issue"] = message
+            return False, message
+        try:
+            persist_role_state("worker", True)
+        except (OSError, ValueError):
+            STATE.update(running=lifecycle.worker_is_running(),
+                         issue="Worker started, but its role preference could not be saved.")
+            return False, STATE["issue"]
+        STATE.update(running=lifecycle.worker_is_running(), issue="")
+        return STATE["running"], message
+
+
 def _role_is_running(mode: str) -> bool:
     return STATE["running"] if mode == "host" else lifecycle.worker_is_running()
 
@@ -1913,6 +2158,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
+        if path == "/api/integrations/status":
+            if self.path != path:
+                self._send_json({"error": "Client check takes no parameters."}, status=400)
+            else:
+                self._send_json({"clients": installed_clients()})
+            return
+
+        if path == "/api/worker-runtime/offer":
+            if self.path != path:
+                self._send_json({"error": "Runtime review takes no parameters."}, status=400)
+                return
+            try:
+                self._send_json(RUNTIME_OPERATIONS.plan(STATE["mode"], review_runtime))
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                self._send_json({"error": "Could not verify the Magnitude release."}, status=503)
+            return
+
+        if path == "/api/setup/plan":
+            if self.path != path:
+                self._send_json({"error": "Setup review takes no parameters."}, status=400)
+                return
+            try:
+                self._send_json(setup_operations.plan(STATE["mode"], review_setup))
+            except (OSError, RuntimeError, ValueError):
+                self._send_json({"error": "Could not review setup."}, status=503)
+            return
+
         if path == "/api/setup/check":
             if self.client_address[0] != "127.0.0.1":
                 self._send_json({"error": "Local requests only."}, status=403)
@@ -2085,17 +2357,49 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "/api/worker-credentials/inference",
                 "/api/pair/approve", "/api/pair/fetch-host-key", "/api/pair/inspect-host-key",
             }
+            setup_routes = {
+                "/api/setup/start", "/api/setup/status", "/api/setup/cancel",
+                "/api/worker-runtime/install", "/api/worker-runtime/status", "/api/worker-runtime/cancel",
+            }
             pair_routes = {"/api/pair/prepare", "/api/pair/request", "/api/pair/review", "/api/pair/verify", "/api/pair/share-start"}
             max_length = 16 * 1024 if path in credential_routes | pair_routes else 65536
             if length < 0 or length > max_length:
                 raise ValueError("Request is too large")
             raw = self.rfile.read(length).decode("utf-8", errors="strict") if length else "{}"
-            parse_options = {"object_pairs_hook": _unique_request_object} if path in credential_routes | pair_routes else {}
+            parse_options = {"object_pairs_hook": _unique_request_object} if path in credential_routes | pair_routes | setup_routes else {}
             payload = json.loads(raw or "{}", **parse_options)
             if not isinstance(payload, dict):
                 raise ValueError("Request must be a JSON object")
         except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as error:
             self._send_json({"ok": False, "error": str(error)}, status=400)
+            return
+
+        if path in ("/api/worker-runtime/install", "/api/worker-runtime/status", "/api/worker-runtime/cancel"):
+            try:
+                if set(payload) != {"id"} or not isinstance(payload["id"], str):
+                    raise ValueError("A runtime operation or review ID is required.")
+                if path.endswith("/install"):
+                    result = RUNTIME_OPERATIONS.start(payload["id"], STATE["mode"], review_runtime, apply_runtime)
+                else:
+                    result = RUNTIME_OPERATIONS.status(payload["id"], cancel=path.endswith("/cancel"))
+                self._send_json(result)
+            except (ValueError, OSError, RuntimeError) as error:
+                self._send_json({"error": str(error)}, status=409)
+            return
+
+        if path in ("/api/setup/start", "/api/setup/status", "/api/setup/cancel"):
+            try:
+                if set(payload) != {"id"} or not isinstance(payload["id"], str):
+                    raise ValueError("A setup operation or review ID is required.")
+                if path == "/api/setup/start":
+                    role = STATE["mode"]
+                    result = setup_operations.start(payload["id"], role, review_setup,
+                                                    lambda plan: apply_setup(role, plan))
+                else:
+                    result = setup_operations.status(payload["id"], cancel=path.endswith("/cancel"))
+                self._send_json(result)
+            except (ValueError, OSError, RuntimeError) as error:
+                self._send_json({"error": str(error)}, status=409)
             return
 
         if path == "/api/pair/approve":
@@ -2170,11 +2474,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             ok, message = apply_mode(mode)
             self._send_json({"ok": ok, "mode": STATE["mode"], "message": message}, status=200 if ok else 409)
-            return
-
-        if path == "/api/role/start":
-            ok, message = start_role()
-            self._send_json({"ok": ok, "message": message}, status=200 if ok else 409)
             return
 
         if path == "/api/role/stop":
@@ -2289,9 +2588,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             magnitude = shutil.which("magnitude")
             if not magnitude:
-                candidate = pathlib.Path("/usr/bin/magnitude")
-                if candidate.is_file() and os.access(candidate, os.X_OK):
-                    magnitude = str(candidate)
+                for candidate in (
+                    pathlib.Path("/usr/lib/magnitude-desktop/resources/magnitude"),
+                    pathlib.Path("/usr/bin/magnitude"),
+                ):
+                    if candidate.is_file() and os.access(candidate, os.X_OK):
+                        magnitude = str(candidate)
+                        break
             if not magnitude:
                 self._send_json({"ok": False, "error": "Install the Magnitude desktop app on this Linux Worker, then reopen Compute Relay."}, status=503)
                 return
@@ -2612,7 +2915,7 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
 
     def _copy_skill(dest_dir: pathlib.Path) -> str:
         if not skill_src.exists():
-            return f"skill source missing at {skill_src}"
+            raise ValueError("The packaged Compute Handoff skill is missing. Repair Compute Relay.")
         if dest_dir.is_symlink():
             dest_dir = _resolve_user_symlink(dest_dir, directory=True)
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -2650,6 +2953,7 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
             previous = section.get("compute_relay", {})
             if not isinstance(previous, dict):
                 raise ValueError(f"compute_relay entry must be an object in {cfg_path}")
+            _check_owned_entry(previous)
             section["compute_relay"] = {**previous, **entry}
             atomic_write_json(cfg_path, data)
         return f"mcp -> {cfg_path}"
@@ -2669,11 +2973,24 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
             previous = servers.get("compute_relay", {})
             if not isinstance(previous, dict):
                 raise ValueError(f"compute_relay entry must be an object in {cfg_path}")
+            _check_owned_entry(previous)
             entry = {**previous, "type": "local", "command": [sys.executable, *mcp_args], "disabled": False}
             entry.pop("enabled", None)
             servers["compute_relay"] = entry
             atomic_write_json(cfg_path, data)
         return f"mcp -> {cfg_path}"
+
+    def _check_owned_entry(previous: dict) -> None:
+        command = previous.get("command")
+        arguments = previous.get("args", [])
+        if isinstance(command, list):
+            command, arguments = (command[0], command[1:]) if command else (None, [])
+        if command is None:
+            return
+        if (not isinstance(command, str) or not isinstance(arguments, list) or
+                not any(isinstance(arg, str) and pathlib.Path(arg).name == "compute_handoff.py"
+                        for arg in arguments) or "mcp" not in arguments):
+            raise ValueError("An existing compute_relay entry belongs to another configuration. Review it before connecting.")
 
     def _update_codex_toml(cfg_path: pathlib.Path, command: str, arguments: list[str]) -> None:
         try:
@@ -2689,6 +3006,7 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
             previous = servers.get("compute_relay", {})
             if not isinstance(previous, dict):
                 raise ValueError(f"compute_relay must be a TOML table in {cfg_path}")
+            _check_owned_entry(previous)
 
             lines = existing.splitlines()
             section = re.compile(r'^\s*\[mcp_servers\.(?:"compute_relay"|compute_relay)\]\s*(?:#.*)?$')
@@ -2751,10 +3069,10 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
             atomic_write_text(cfg_path, candidate)
 
     if agent == "antigravity":
-        s_msg = _copy_skill(home / ".gemini" / "config" / "skills" / "compute-handoff")
         antigravity_config = AGY_MCP_PATH
         if antigravity_config.is_symlink():
             antigravity_config = _resolve_user_symlink(antigravity_config, directory=False)
+        s_msg = _copy_skill(home / ".gemini" / "config" / "skills" / "compute-handoff")
         m_msg = _update_json(
             antigravity_config,
             "mcpServers",
@@ -2779,8 +3097,8 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
 
     if agent == "vscode":
         copilot_home = pathlib.Path(os.environ.get("COPILOT_HOME") or home / ".copilot").expanduser()
-        s_msg = _copy_skill(copilot_home / "skills" / "compute-handoff")
         copilot_mcp = copilot_home / "mcp-config.json"
+        s_msg = _copy_skill(copilot_home / "skills" / "compute-handoff")
         m_msg = _update_json(
             copilot_mcp,
             "mcpServers",

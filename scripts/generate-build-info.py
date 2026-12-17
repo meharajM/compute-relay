@@ -48,7 +48,7 @@ def generate(source, root, version, platform, arch, commit, required):
         if not expected or packaged != expected or any(name.count("/") != 1 for name in expected):
             raise ValueError("packaged app script inventory differs from the CI commit")
 
-        scripts = {name: name for name in expected | (_TOP_LEVEL - {"linux_worker_helper.py"})}
+        scripts = {name: name for name in expected | (_TOP_LEVEL - {"linux_worker_helper.py", "release-keyring.gpg"})}
         if platform == "linux":
             scripts["linux_worker_helper.py"] = "packaging/linux/worker_helper.py"
         files = {}
@@ -60,6 +60,12 @@ def generate(source, root, version, platform, arch, commit, required):
             if payload != git(source, "cat-file", "blob", f"{commit}:{original}"):
                 raise ValueError(f"packaged bytes differ from the CI commit: {name}")
             files[name] = hashlib.sha256(payload).hexdigest()
+
+        keyring = root / "release-keyring.gpg"
+        if platform == "linux" and keyring.exists():
+            if keyring.is_symlink() or not keyring.is_file() or keyring.stat().st_size > _MAX_FILE:
+                raise ValueError("missing, unsafe or oversized release keyring")
+            files["release-keyring.gpg"] = hashlib.sha256(keyring.read_bytes()).hexdigest()
 
         data = dict(version=version, commit=commit, platform=platform, arch=arch,
                     protocol=1, files=files)

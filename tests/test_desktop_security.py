@@ -75,12 +75,16 @@ class SetupUITests(unittest.TestCase):
         html = relay_app.HTML
         self.assertIn('onclick="checkSetup()"', html)
         self.assertIn('id="setupStatus" role="status"', html)
+        start = html[html.index("async function toggleRole"):html.index("let pairingDraftRevision")]
+        self.assertIn("if (!running)", start)
+        self.assertIn("await reviewSetupChanges()", start)
         renderer = html[html.index("async function checkSetup"):html.index("async function setMode")]
         check = routes + renderer + r"""
 const assert = require('assert');
 const route = '/api/setup/check';
 assert(API_ROUTES.has('GET ' + route));
 assert(!API_ROUTES.has('POST ' + route));
+assert(!API_ROUTES.has('POST /api/role/start'));
 const checkSetupButton = {dataset: {role: 'host'}};
 const rows = [];
 const setupStatus = {append(row) { rows.push(row.textContent); }};
@@ -181,6 +185,53 @@ class DesktopBackendSecurityTests(unittest.TestCase):
         self.assertIn("role_running", state)
         self.assertEqual(state["app_version"], "0.2.0")
 
+    def test_setup_and_runtime_routes_require_auth_and_a_review_id(self):
+        setup = Mock()
+        setup.plan.return_value = {
+            "state": "changes", "reason": "Review setup.", "revision": "a" * 64,
+            "changes": [{"id": "worker", "description": "Start Worker", "privileged": True, "bytes": 0}],
+            "review": "setup-review",
+        }
+        setup.start.return_value = {"id": "setup-operation", "state": "applying"}
+        runtime = Mock()
+        runtime.plan.return_value = {
+            "state": "changes", "reason": "Review Magnitude.", "changes": [],
+            "revision": "b" * 64, "review": "runtime-review", "offer": {"version": "0.3.37"},
+        }
+        runtime.start.return_value = {"id": "runtime-operation", "state": "applying"}
+        with patch.object(relay_app, "STATE", {"mode": "worker", "running": False}), \
+             patch.object(relay_app, "setup_operations", setup), \
+             patch.object(relay_app, "RUNTIME_OPERATIONS", runtime):
+            self.assertEqual(self.request("/api/setup/plan")[0], 403)
+            self.assertEqual(self.request("/api/worker-runtime/offer")[0], 403)
+            self.assertEqual(self.request("/api/setup/plan?unexpected=1", {
+                "X-Compute-Relay-Token": self.token,
+            })[0], 400)
+            status, _, body = self.request("/api/setup/plan", {
+                "X-Compute-Relay-Token": self.token,
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["review"], "setup-review")
+            self.assertEqual(self.post("/api/setup/start", {"id": "setup-review"})[0], 403)
+            self.assertEqual(self.post("/api/setup/start", {"id": "setup-review", "extra": True}, {
+                "X-Compute-Relay-Token": self.token,
+            })[0], 409)
+            self.assertEqual(self.post("/api/setup/start", {"id": "setup-review"}, {
+                "X-Compute-Relay-Token": self.token,
+            }), (200, {"id": "setup-operation", "state": "applying"}))
+            status, _, body = self.request("/api/worker-runtime/offer", {
+                "X-Compute-Relay-Token": self.token,
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["review"], "runtime-review")
+            self.assertEqual(self.post("/api/worker-runtime/install", {"id": "runtime-review"}, {
+                "X-Compute-Relay-Token": self.token,
+            }), (200, {"id": "runtime-operation", "state": "applying"}))
+        setup.plan.assert_called_once_with("worker", relay_app.review_setup)
+        self.assertEqual(setup.start.call_args.args[:2], ("setup-review", "worker"))
+        runtime.plan.assert_called_once_with("worker", relay_app.review_runtime)
+        self.assertEqual(runtime.start.call_args.args[:2], ("runtime-review", "worker"))
+
     def test_worker_model_check_uses_local_runtime_only_in_worker_mode(self):
         with patch.object(relay_app, "STATE", {"mode": "worker", "running": False}), \
              patch.object(relay_app.platform, "system", return_value="Linux"), \
@@ -196,6 +247,32 @@ class DesktopBackendSecurityTests(unittest.TestCase):
             status, _, body = self.request("/api/worker-models", {"X-Compute-Relay-Token": self.token})
         self.assertEqual(status, 503)
         self.assertIn("Open Magnitude", json.loads(body)["error"])
+
+    def test_runtime_review_accepts_approved_debian_revision_suffix(self):
+        for version in ("0.3.37", "0.3.37-1"):
+            with self.subTest(version=version), \
+                 patch.object(relay_app, "STATE", {"mode": "worker"}), \
+                 patch.object(relay_app.platform, "system", return_value="Linux"), \
+                 patch.object(relay_app.subprocess, "run", return_value=subprocess.CompletedProcess(
+                     ["dpkg-query"], 0, f"install ok installed {version}\n", "")), \
+                 patch.object(pathlib.Path, "is_file", return_value=True):
+                self.assertEqual(relay_app.review_runtime("worker")["state"], "ready")
+
+    def test_open_magnitude_uses_packaged_executable_path(self):
+        with patch.object(relay_app, "STATE", {"mode": "worker"}), \
+             patch.object(relay_app.platform, "system", return_value="Linux"), \
+             patch.object(relay_app.shutil, "which", return_value=None), \
+             patch.object(pathlib.Path, "is_file", return_value=True), \
+             patch.object(relay_app.os, "access", return_value=True), \
+             patch.object(relay_app.subprocess, "Popen") as open_magnitude:
+            status, body = self.post("/api/worker-runtime/open", {}, {
+                "X-Compute-Relay-Token": self.token,
+            })
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(open_magnitude.call_args.args[0], [
+            "/usr/lib/magnitude-desktop/resources/magnitude", "app", "open",
+        ])
 
     def test_host_model_check_requires_running_verified_host_and_returns_model_ids(self):
         with tempfile.TemporaryDirectory() as directory:
