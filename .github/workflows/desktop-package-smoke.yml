@@ -1,6 +1,12 @@
 name: Desktop package smoke
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish verified packages as a release
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -84,3 +90,59 @@ jobs:
             desktop-app/dist/SHA256SUMS
           if-no-files-found: error
           compression-level: 0
+
+  release:
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-preview-mac-${{ github.sha }}
+          path: release/mac
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-preview-linux-${{ github.sha }}
+          path: release/linux
+      - name: Verify and publish packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./desktop-app/package.json").version')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          if gh release view "$tag" >/dev/null 2>&1 || git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "Release or tag $tag already exists; refusing to replace it." >&2
+            exit 1
+          fi
+          (cd release/mac && sha256sum -c SHA256SUMS)
+          (cd release/linux && sha256sum -c SHA256SUMS)
+          mkdir release/assets
+          shopt -s nullglob
+          dmg=(release/mac/*.dmg)
+          zip=(release/mac/*-mac.zip)
+          deb=(release/linux/*.deb)
+          [[ ${#dmg[@]} == 1 && ${#zip[@]} == 1 && ${#deb[@]} == 1 ]]
+          cp "${dmg[0]}" "release/assets/Compute.Relay-$version-arm64.dmg"
+          cp "${zip[0]}" "release/assets/Compute.Relay-$version-arm64-mac.zip"
+          cp "${deb[0]}" "release/assets/compute-relay-desktop_${version}_amd64.deb"
+          (cd release/assets && sha256sum * > SHA256SUMS)
+          cat > release/notes.md <<EOF
+          Native macOS Apple silicon and Linux amd64 desktop packages, built from $GITHUB_SHA.
+
+          Linux: open the DEB in your software installer. If its Install button does not respond, run sudo apt install ./compute-relay-desktop_${version}_amd64.deb from the download directory.
+
+          macOS: open the DMG and drag Compute Relay to Applications. This build is not notarized.
+
+          Use matching versions for Host and Worker. Local AI requires an existing Magnitude installation and model. Physical two-machine acceptance remains pending.
+          EOF
+          gh release create "$tag" --target "$GITHUB_SHA" --draft --title "Compute Relay $version" --notes-file release/notes.md
+          gh release upload "$tag" release/assets/*
+          gh release edit "$tag" --draft=false --latest
