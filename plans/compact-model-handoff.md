@@ -2,7 +2,7 @@
 
 Implementation plan and agent handoff · Reviewed 17 December 2026
 
-**Source integrated into main at `688e0f1`.** The renderer, permission, Host targeting, recovery and runtime fixes passed macOS source checks. Packaging and live acceptance remain open. The owner deferred the paired Linux run and measurements. See the [source review](#review-findings-and-implementation-status) and [Google Harness² evaluation](#google-harness2-workflow).
+**Source integrated into main at `688e0f1`.** [CI on main at `45b4e25`](https://github.com/meharajM/compute-relay/actions/runs/49978450849) passed. Packaging and live acceptance remain open. Start with the [Linux hardware test plan](linux-hardware-test-plan.md). The latest read-only checks timed out before SSH authentication. See the [source review](#review-findings-and-implementation-status) and [Google Harness² evaluation](#google-harness2-workflow).
 
 ## Outcome
 
@@ -17,6 +17,8 @@ Codex or Claude Code on the Mac owns the coding task. The user authorizes the le
 A useful answer identifies missing authentication in both requests and suggests checking the shared test setup. The lead must distinguish this hypothesis from a verified cause. Use the same example in the desktop journey, agent run and short. Do not hardcode the answer.
 
 ## Reviewed baseline
+
+This table records the earlier pre-merge review. For current device evidence and the integrated revision, see the [hardware review](linux-hardware-test-plan.md#what-the-review-established).
 
 | Area | Evidence at review | What remains open |
 | --- | --- | --- |
@@ -171,8 +173,8 @@ The prior concept was removed from main and Pages. The pending action is native 
 | 1 · Source complete | I + H + W | Merge `688e0f1` reconciles main, preserves parser deadline coverage and includes the source fixes. |
 | 2 · Open | Independent reviewer | Attach evidence for the emitted renderer, Host, protocol, credential, socket, model, lifecycle and desktop cases. Record full Python discovery on macOS and Linux, the Linux sandbox job and all skips for the integrated SHA. Link any Harness² comparison separately, including rejected changes. |
 | 3 | Packaging owner | Build matching arm64 Mac and amd64 Linux artifacts. Record checksums, signing, notarization, Gatekeeper, installation, upgrade, running version, service identity and restart. Do not replace an existing installation without owner authorization. |
-| 4 · Deferred by owner | Hardware owner | When the paired Linux Worker is online again, verify installed paths, versions, SSH reachability and pinned identity. Reuse the pairing if valid. Compare five digits for a new pairing. With Magnitude on loopback, verify status before granting inference, exact inventory afterward, and the 401 journey from both desktop and a lead agent. Observe cancellation, revoke during generation, denial, independent status and service restart. |
-| 5 · Deferred by owner | Hardware owner | Use the [fixed compiler fixture](../docs/inference-fixture/README.md) for one cold and at least five warm runs **per route**, direct and through Relay. Record named hardware, model revision, quantization, context, placement, memory, correctness, time to first text, total latency and tokens/s. Report warm medians and ranges against [C1 targets](release-and-local-inference.md#c1-measure-the-complete-interaction). Keep these measurements separate from agent evaluation time. |
+| 4 · Blocked at SSH | Hardware owner | Follow the [Linux hardware test plan](linux-hardware-test-plan.md) from N1. Verify files before restart, reuse the trusted pairing and test the installed candidate, real generation, cancellation, revocation and recovery. |
+| 5 · Planned | Hardware owner | Follow B1–B3 in the hardware plan with the [fixed compiler fixture](../docs/inference-fixture/README.md). Report cold runs and warm medians and ranges per route against [C1 targets](release-and-local-inference.md#c1-measure-the-complete-interaction). Keep these measurements separate from agent evaluation time. |
 | 6 | I + V | Release only the candidate that passed. Confirm the repository URL and setup guide match that version. Store video links and platform IDs after publication, check the rendered captions and preserve the earlier app tour. |
 
 **Recovery.** If a model stalls, cancel the owned task and wait for cleanup. If the connection drops, query the same ID when it returns. If capability checks fail, use status and remove inference permission from the affected Host. If trust is in doubt, revoke that credential. Never alter unrelated keys, disable SSH safeguards or silently fall back to a different model. Preserve the last known good installer and record unresolved gates in [progress](../progress.md).

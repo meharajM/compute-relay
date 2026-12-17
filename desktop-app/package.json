@@ -1,6 +1,6 @@
 {
   "name": "compute-relay-desktop",
-  "version": "0.2.14",
+  "version": "0.2.15",
   "description": "Compute Relay Host & Worker Desktop App",
   "homepage": "https://github.com/meharajM/compute-relay",
   "author": {
@@ -104,6 +104,7 @@
         "ca-certificates",
         "libseccomp2",
         "openssh-client",
+        "pkexec",
         "policykit-1",
         "python3"
       ],

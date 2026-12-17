@@ -228,6 +228,8 @@ HTML = """<!doctype html>
       <div class="eyebrow">This computer</div>
       <h2 id="roleHeading">Choose a role</h2>
       <p class="role-copy muted" id="roleDescription">Pick how this computer will take part in your work.</p>
+      <button type="button" id="checkSetup" onclick="checkSetup()" aria-controls="setupStatus" disabled>Check setup</button>
+      <div class="setup-note" id="setupStatus" role="status" aria-live="polite" aria-atomic="true"></div>
       <p class="setup-note" id="roleIssue" role="status" aria-live="polite"></p>
     </div>
     <div class="role-actions">
@@ -547,6 +549,29 @@ async function revokeWorkerCredential(credentialId, button) {
     await loadWorkerCredentials();
   } catch (error) {
     status.textContent = error.message;
+    button.disabled = false;
+  }
+}
+async function checkSetup() {
+  const button = document.getElementById('checkSetup');
+  const status = document.getElementById('setupStatus');
+  const role = button.dataset.role;
+  button.disabled = true;
+  status.textContent = 'Checking setup…';
+  try {
+    const report = await api('/api/setup/check');
+    if (button.dataset.role !== role) return;
+    if (report.role !== role) throw new Error('Role changed');
+    status.textContent = (role === 'host' ? 'Host' : 'Worker') + ' setup checked. No changes made.';
+    for (const component of report.components) {
+      const row = document.createElement('div');
+      const label = component.required ? 'required' : 'optional';
+      row.textContent = component.id + ' (' + label + ') — ' + component.state + '. ' + component.detail;
+      status.append(row);
+    }
+  } catch {
+    if (button.dataset.role === role) status.textContent = 'Could not check setup. Try again.';
+  } finally {
     button.disabled = false;
   }
 }
@@ -1186,6 +1211,12 @@ async function refresh() {
   document.getElementById('btnWorker').title = s.worker_mode_supported === true
     ? 'Use this computer as a Linux Worker'
     : 'Worker mode is unavailable on this platform; use a Linux Worker';
+  const setupButton = document.getElementById('checkSetup');
+  if (setupButton.dataset.role !== s.mode) {
+    if (!setupButton.dataset.role) setupButton.disabled = false;
+    setupButton.dataset.role = s.mode;
+    document.getElementById('setupStatus').textContent = '';
+  }
   const roleName = s.mode === 'host' ? 'Host' : 'Worker';
   document.getElementById('roleHeading').textContent = roleName;
   document.getElementById('roleDescription').textContent = s.mode === 'host'
@@ -1724,12 +1755,17 @@ def _start_role() -> tuple[bool, str]:
         persist_role_state(mode, True)
     except (OSError, ValueError) as error:
         if mode == "worker":
-            lifecycle.stop_worker()
+            stopped, detail = lifecycle.stop_worker()
+            if not stopped:
+                STATE.update(running=lifecycle.worker_is_running(),
+                             issue=f"Worker state could not be saved: {error}. Stop failed: {detail}")
+                return False, STATE["issue"]
         else:
             SCANNER.stop()
             host_session.release(HOST_SESSION)
             HOST_SESSION = None
-        return False, f"{mode.title()} did not start because its state could not be saved: {error}"
+        STATE.update(running=False, issue=f"{mode.title()} did not start because its state could not be saved: {error}")
+        return False, STATE["issue"]
     STATE.update(running=True, issue="")
     return True, f"{mode.title()} is running."
 
@@ -1745,11 +1781,8 @@ def _stop_role() -> tuple[bool, str]:
     if mode == "worker":
         ok, message = lifecycle.stop_worker()
         if not ok:
-            try:
-                persist_role_state(mode, False)
-            except (OSError, ValueError) as error:
-                message += f" The stopped state could not be saved: {error}"
-            STATE.update(running=False, issue=message)
+            # A failed stop may leave the service running or only fail during cleanup.
+            STATE.update(running=lifecycle.worker_is_running(), issue=message)
             return False, message
     else:
         host_session.release(HOST_SESSION)
@@ -1862,6 +1895,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+
+        if path == "/api/setup/check":
+            if self.client_address[0] != "127.0.0.1":
+                self._send_json({"error": "Local requests only."}, status=403)
+                return
+            if self.path != path:
+                self._send_json({"error": "Setup checks take no parameters."}, status=400)
+                return
+            try:
+                from app.setup_checks import inspect_setup
+                report = inspect_setup(STATE["mode"])
+            except (ImportError, OSError, RuntimeError, ValueError):
+                self._send_json({"error": "Could not check setup."}, status=503)
+                return
+            self._send_json(report)
             return
 
         if path == "/api/update/check":

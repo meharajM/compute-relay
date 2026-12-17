@@ -10,7 +10,6 @@ import re
 import fnmatch
 import glob
 import shlex
-import shutil
 import stat
 import subprocess
 import selectors
@@ -222,22 +221,66 @@ def supported_linux():
             values[key] = value.strip('"')
     except OSError as error:
         raise RuntimeError("Could not identify this Linux distribution.") from error
-    family = values.get("ID", "") + " " + values.get("ID_LIKE", "")
-    if not any(item in family for item in ("debian", "ubuntu", "linuxmint")):
+    if values.get("ID") not in {"debian", "ubuntu", "linuxmint"}:
         raise RuntimeError("Worker setup supports Debian, Ubuntu, and Linux Mint only.")
 
 
 def install_packages():
     supported_linux()
+    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C",
+           "DEBIAN_FRONTEND": "noninteractive"}
     missing = []
-    if not shutil.which("sshd"):
-        missing.append("openssh-server")
-    if missing:
-        print("Installing required worker packages: " + ", ".join(missing), flush=True)
-        if not run(["/usr/bin/apt-get", "update"]):
-            raise RuntimeError("Package index refresh failed. Check the network and retry.")
-        if not run(["/usr/bin/apt-get", "install", "-y", *missing]):
-            raise RuntimeError("Package installation failed. Existing SSH settings were not changed.")
+    reinstall = False
+    for package, executable in (("openssh-server", SSHD), ("avahi-daemon", "/usr/sbin/avahi-daemon"),
+                                ("avahi-utils", "/usr/bin/avahi-browse")):
+        state = subprocess.run(
+            ["/usr/bin/dpkg-query", "-W", "-f=${db:Status-Status}", package],
+            capture_output=True, text=True, check=False, env=env,
+        )
+        if state.returncode != 0 and not (
+            state.returncode == 1 and not state.stdout
+            and state.stderr.strip() == f"dpkg-query: no packages found matching {package}"
+        ):
+            raise RuntimeError(f"Could not determine package state for {package}.")
+        installed = state.returncode == 0 and state.stdout == "installed"
+        if not installed or not (pathlib.Path(executable).is_file() and os.access(executable, os.X_OK)):
+            missing.append(package)
+            reinstall |= installed
+    if not missing:
+        return
+
+    apt = ["/usr/bin/apt-get", "-o", "DPkg::Lock::Timeout=30"]
+    print("Installing required worker packages: " + ", ".join(missing), flush=True)
+    update = subprocess.run([*apt, "update"], check=False, env=env, stdin=subprocess.DEVNULL)
+    if update.returncode:
+        raise RuntimeError("Package index refresh failed. Check the network and retry.")
+
+    install = [
+        *apt, "--no-remove",
+        "-o", "APT::Get::allow-downgrades=false",
+        "-o", "APT::Get::allow-change-held-packages=false",
+        "-o", "APT::Ignore-Hold=false",
+        "-o", "APT::Get::force-yes=false",
+        "install",
+    ]
+    if reinstall:
+        install.append("--reinstall")
+    install.extend(missing)
+    plan = subprocess.run(
+        [*install, "--simulate"], capture_output=True, text=True, check=False,
+        env=env, stdin=subprocess.DEVNULL,
+    )
+    if plan.returncode:
+        raise RuntimeError(f"Package installation simulation failed. {plan.stderr.strip()}".strip())
+    if re.search(
+        r"^\s*(?:Remv |Purg )|\b[1-9][0-9]* to remove\b|"
+        r"will be (?:REMOVED|DOWNGRADED)|held packages will be changed",
+        plan.stdout + "\n" + plan.stderr, re.MULTILINE | re.IGNORECASE,
+    ):
+        raise RuntimeError("Package installation would remove or downgrade packages or change held packages.")
+    result = subprocess.run([*install, "-y"], check=False, env=env, stdin=subprocess.DEVNULL)
+    if result.returncode:
+        raise RuntimeError("Package installation failed. Check the package manager output and retry.")
 
 
 def _read_sshd_config_xattrs(fd):

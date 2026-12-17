@@ -41,6 +41,25 @@ class WorkerLifecycleTests(unittest.TestCase):
                 ),
             )
 
+    def test_linux_service_helper_uses_trusted_fixed_command(self):
+        with patch.object(lifecycle, "_trusted_linux_helper", return_value=True), \
+                patch.object(lifecycle, "_trusted_pkexec", return_value=True), \
+                patch.object(lifecycle.subprocess, "run",
+                             return_value=subprocess.CompletedProcess([], 0, "Started", "")) as run:
+            self.assertEqual(lifecycle._linux_helper("start"), (True, "Started"))
+            self.assertEqual(run.call_args.args[0], [
+                str(lifecycle.PKEXEC), "--disable-internal-agent", "/usr/bin/python3",
+                "-I", "-B", str(lifecycle.LINUX_HELPER), "start",
+            ])
+            run.reset_mock()
+            self.assertFalse(lifecycle._linux_helper("update")[0])
+            run.assert_not_called()
+        with patch.object(lifecycle, "_trusted_linux_helper", return_value=True), \
+                patch.object(lifecycle, "_trusted_pkexec", return_value=False), \
+                patch.object(lifecycle.subprocess, "run") as run:
+            self.assertFalse(lifecycle._linux_helper("stop")[0])
+            run.assert_not_called()
+
     def test_worker_stop_keeps_approved_status_credentials_until_explicit_revoke(self):
         with patch.object(lifecycle.platform, "system", return_value="Linux"), \
              patch.object(lifecycle, "_set_worker_stopping") as stopping, \

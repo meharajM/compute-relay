@@ -29,7 +29,9 @@ def _stream_lines(response):
         buffer.extend(chunk)
         lines = buffer.split(b"\n")
         buffer = lines.pop()
-        yield from lines
+        for line in lines:
+            # SSE permits CRLF as well as LF. A CR may arrive in a separate read.
+            yield line.removesuffix(b"\r")
 
 
 class MagnitudeBackend:

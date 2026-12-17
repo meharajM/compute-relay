@@ -1,12 +1,23 @@
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
+
+from app.build_info import inspect_build
 
 
 class PackagingConfigTests(unittest.TestCase):
+    def test_linux_package_requires_graphical_authorization_helper(self):
+        package = json.loads((Path(__file__).parents[1] / "desktop-app" / "package.json").read_text())
+        self.assertIn("pkexec", package["build"]["deb"]["depends"])
+
     def test_extra_python_resources_exclude_bytecode(self):
         package = json.loads((Path(__file__).parents[1] / "desktop-app" / "package.json").read_text())
         resources = {item["from"]: item for item in package["build"]["extraResources"]}
@@ -58,6 +69,122 @@ class PackagingConfigTests(unittest.TestCase):
             '["POST /api/pair/inspect-host-key", true]',
         ):
             self.assertIn(route, main)
+
+
+class BuildInfoPackagingTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        workspace = Path(temporary.name)
+        self.source = workspace / "source"
+        self.source.mkdir()
+        self.root = workspace / "relay"
+        scripts = {
+            "app/relay_app.py": "app/relay_app.py",
+            "app/build_info.py": "app/build_info.py",
+            "compute_handoff.py": "compute_handoff.py",
+            "doctor.py": "doctor.py",
+            "setup.sh": "setup.sh",
+            "packaging/linux/worker_helper.py": "linux_worker_helper.py",
+        }
+        for original, packaged in scripts.items():
+            source_file = self.source / original
+            source_file.parent.mkdir(parents=True, exist_ok=True)
+            source_file.write_text(f"# {original}\n", encoding="utf-8")
+            resource = self.root / packaged
+            resource.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source_file, resource)
+
+        self.git("init", "-q")
+        self.git("add", ".")
+        tree = self.git("write-tree")
+        self.commit = self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.org",
+                               "commit-tree", tree, "-m", "Fixture")
+        self.git("update-ref", "HEAD", self.commit)
+
+        generator = Path(__file__).resolve().parents[1] / "scripts/generate-build-info.py"
+        spec = importlib.util.spec_from_file_location("generate_build_info", generator)
+        self.generator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.generator)
+        self.manifest = self.root / "build-info.json"
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.source), *args], text=True).strip()
+
+    def generate(self, *, commit=None, required=True, platform="linux"):
+        self.generator.generate(self.source, self.root, "0.2.14", platform, "arm64",
+                                self.commit if commit is None else commit, required)
+
+    def test_packaged_scripts_verify_and_tampering_is_detected(self):
+        self.generate()
+        data = json.loads(self.manifest.read_text())
+        self.assertEqual(set(data["files"]), {
+            "app/build_info.py", "app/relay_app.py", "compute_handoff.py", "doctor.py",
+            "setup.sh", "linux_worker_helper.py",
+        })
+        result = inspect_build(self.root)
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["commit"], self.commit)
+        (self.root / "app/relay_app.py").write_text("# changed\n")
+        self.assertEqual(inspect_build(self.root)["status"], "mismatch")
+        with self.assertRaisesRegex(ValueError, "packaged bytes differ"):
+            self.generate()
+        self.assertFalse(self.manifest.exists())
+
+    def test_mac_resources_verify_without_linux_helper(self):
+        (self.root / "linux_worker_helper.py").unlink()
+        self.generate(platform="darwin")
+        self.assertTrue(inspect_build(self.root)["verified"])
+        self.assertNotIn("linux_worker_helper.py", json.loads(self.manifest.read_text())["files"])
+
+    def test_missing_or_wrong_ci_commit_and_dirty_source(self):
+        self.generate()
+        self.generate(commit="", required=False)
+        self.assertEqual(inspect_build(self.root)["status"], "missing")
+        with self.assertRaisesRegex(ValueError, "full CI commit"):
+            self.generate(commit="")
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            self.generate(commit="0" * 40)
+        (self.source / "app/relay_app.py").write_text("# dirty\n")
+        with self.assertRaisesRegex(ValueError, "modified tracked source"):
+            self.generate()
+        self.assertFalse(self.manifest.exists())
+
+    def test_untracked_source_and_wrong_package_inventory_fail(self):
+        extra = self.source / "app/extra.py"
+        extra.touch()
+        with self.assertRaisesRegex(ValueError, "untracked source"):
+            self.generate()
+        extra.unlink()
+        (self.root / "app/extra.py").touch()
+        with self.assertRaisesRegex(ValueError, "inventory differs"):
+            self.generate()
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required to exercise afterPack")
+    def test_after_pack_requires_ci_sha_and_omits_dev_manifest(self):
+        config = Path(__file__).resolve().parents[1] / "desktop-app/electron-builder.config.js"
+        app_out_dir = self.root.parent
+        resources = app_out_dir / "Compute Relay.app/Contents/Resources"
+        resources.mkdir(parents=True)
+        self.root.rename(resources / "relay")
+        manifest = resources / "relay/build-info.json"
+        manifest.write_text("{}")
+        code = """
+            require(process.argv[1]).afterPack({
+                appOutDir: process.argv[2], arch: 3, electronPlatformName: "darwin",
+                packager: { appInfo: { productFilename: "Compute Relay" } },
+            }).catch(() => process.exitCode = 1);
+        """
+        env = {**os.environ, "GITHUB_SHA": "", "GITHUB_ACTIONS": "", "COMPUTE_RELAY_RELEASE": ""}
+        command = ["node", "-e", code, str(config), str(app_out_dir)]
+        dev = subprocess.run(command, env={**env, "CI": ""}, capture_output=True, text=True)
+        self.assertEqual(dev.returncode, 0, dev.stderr)
+        self.assertIn("unverified", dev.stderr)
+        self.assertFalse(manifest.exists())
+        ci = subprocess.run(command, env={**env, "CI": "true"}, capture_output=True, text=True)
+        self.assertNotEqual(ci.returncode, 0)
+        self.assertIn("full CI commit", ci.stderr)
+        self.assertFalse(manifest.exists())
 
 
 if __name__ == "__main__":

@@ -60,7 +60,7 @@ ipcMain.handle("compute-relay:retry", async () => {
 const API_ROUTES = new Map([
   ["GET /api/state", true], ["GET /api/workers", true], ["GET /api/status", true],
   ["GET /api/worker-credentials", true], ["GET /api/pair/requests", true], ["GET /api/pair/review-code", true],
-  ["GET /api/host-identity", true],
+  ["GET /api/host-identity", true], ["GET /api/setup/check", true],
   ["GET /api/processes", true], ["GET /api/tasks", true], ["GET /api/gpu", true], ["GET /api/local-models", true],
   ["GET /api/worker-models", true],
   ["POST /api/mode", true], ["POST /api/role/start", true], ["POST /api/role/stop", true],

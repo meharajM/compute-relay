@@ -1,3 +1,4 @@
+const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -10,13 +11,30 @@ function protectRelayResources(entry) {
   }
 }
 
-module.exports = {
-  ...require("./package.json").build,
-  afterPack: async ({ appOutDir, electronPlatformName }) => {
-    if (electronPlatformName !== "linux") return;
+const { build, version } = require("./package.json");
 
-    const resourceRoot = path.join(appOutDir, "resources");
+module.exports = {
+  ...build,
+  afterPack: async ({ appOutDir, arch, electronPlatformName, packager }) => {
+    if (!["linux", "darwin"].includes(electronPlatformName)) return;
+
+    const resourceRoot = electronPlatformName === "darwin"
+      ? path.join(appOutDir, packager.appInfo.productFilename + ".app", "Contents", "Resources")
+      : path.join(appOutDir, "resources");
     const helperRoot = path.join(resourceRoot, "relay");
+    // Electron Builder's Arch enum uses 1 for x64 and 3 for arm64.
+    const architecture = { 1: "x64", 3: "arm64" }[arch] ?? String(arch);
+    const args = [
+      path.join(__dirname, "../scripts/generate-build-info.py"),
+      helperRoot, version, electronPlatformName, architecture,
+    ];
+    if ([process.env.CI, process.env.GITHUB_ACTIONS, process.env.COMPUTE_RELAY_RELEASE]
+        .some(value => value === "true" || value === "1")) {
+      args.push("--required");
+    }
+    execFileSync("python3", ["-B", ...args], { stdio: "inherit" });
+
+    if (electronPlatformName !== "linux") return;
     const helper = path.join(helperRoot, "linux_worker_helper.py");
     protectRelayResources(helperRoot);
     fs.chmodSync(helper, 0o644);

@@ -319,16 +319,18 @@ def _run_bounded_credential_helper(
 
 
 def _linux_helper(action: str, timeout: int = 300) -> tuple[bool, str]:
+    if action not in ("start", "stop"):
+        return False, "Unsupported Worker service action."
     if not _trusted_linux_helper():
         return False, (
             "The protected Worker helper is missing or has unsafe permissions. "
             "Reinstall Compute Relay and retry."
         )
-    if not shutil.which("pkexec"):
-        return False, "This Linux desktop does not provide a graphical authorization service."
+    if not _trusted_pkexec():
+        return False, "The trusted graphical authorization service is missing or unsafe."
     try:
         result = subprocess.run(
-            ["pkexec", "/usr/bin/python3", str(LINUX_HELPER), action],
+            [str(PKEXEC), "--disable-internal-agent", "/usr/bin/python3", "-I", "-B", str(LINUX_HELPER), action],
             capture_output=True, text=True, timeout=timeout, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as error:

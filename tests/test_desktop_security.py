@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import pathlib
 import shutil
@@ -14,7 +15,7 @@ from http.server import ThreadingHTTPServer
 import unittest
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 from app import pairing_transfer
 from app import relay_app
@@ -24,6 +25,92 @@ from app import worker_credentials
 def host_public_key(seed=b"h" * 32):
     blob = struct.pack(">I", 11) + b"ssh-ed25519" + struct.pack(">I", 32) + seed
     return "ssh-ed25519 " + base64.b64encode(blob).decode("ascii")
+
+
+class SetupUITests(unittest.TestCase):
+    def test_setup_check_only_inspects_selected_role_for_local_authenticated_get(self):
+        checks = Mock()
+
+        def request(method="GET", suffix="", token="session", origin="", client="127.0.0.1"):
+            connection = Mock()
+            connection.makefile.return_value = io.BytesIO((
+                f"{method} /api/setup/check{suffix} HTTP/1.0\r\n"
+                f"Host: 127.0.0.1:8766\r\nX-Compute-Relay-Token: {token}\r\n"
+                f"Origin: {origin}\r\n\r\n"
+            ).encode())
+            relay_app.Handler(connection, (client, 1234), Mock(server_address=("127.0.0.1", 8766)))
+            response = b"".join(c.args[0] for c in connection.sendall.call_args_list)
+            head, body = response.split(b"\r\n\r\n", 1)
+            return int(head.split()[1]), body
+
+        with patch.dict("sys.modules", {"app.setup_checks": checks}), patch.dict(relay_app.STATE), \
+                patch.dict("os.environ", {"COMPUTE_RELAY_SESSION_TOKEN": "session"}):
+            self.assertEqual(request(token="")[0], 403)
+            self.assertEqual(request(origin="https://example.org")[0], 403)
+            self.assertEqual(request(client="192.0.2.1")[0], 403)
+            self.assertEqual(request(suffix="?role=worker")[0], 400)
+            self.assertEqual(request(method="POST")[0], 404)
+            checks.inspect_setup.assert_not_called()
+            for role in ("host", "worker"):
+                relay_app.STATE["mode"] = role
+                before = relay_app.STATE.copy()
+                report = {"role": role, "components": [
+                    {"id": "ssh", "state": "ready", "detail": "Found", "required": True},
+                ]}
+                checks.inspect_setup.return_value = report
+                status, body = request()
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body), report)
+                self.assertEqual(relay_app.STATE, before)
+            self.assertEqual(checks.inspect_setup.call_args_list, [call("host"), call("worker")])
+            checks.inspect_setup.side_effect = OSError("private path")
+            status, body = request()
+            self.assertEqual(status, 503)
+            self.assertNotIn(b"private path", body)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for UI behavior checks")
+    def test_setup_renderer_and_electron_allowlist(self):
+        main = (pathlib.Path(__file__).resolve().parents[1] / "desktop-app/main.js").read_text()
+        routes = main[main.index("const API_ROUTES"):main.index("function authorizeRelayDocument")]
+        html = relay_app.HTML
+        self.assertIn('onclick="checkSetup()"', html)
+        self.assertIn('id="setupStatus" role="status"', html)
+        renderer = html[html.index("async function checkSetup"):html.index("async function setMode")]
+        check = routes + renderer + r"""
+const assert = require('assert');
+const route = '/api/setup/check';
+assert(API_ROUTES.has('GET ' + route));
+assert(!API_ROUTES.has('POST ' + route));
+const checkSetupButton = {dataset: {role: 'host'}};
+const rows = [];
+const setupStatus = {append(row) { rows.push(row.textContent); }};
+const document = {
+  getElementById(id) { return {checkSetup: checkSetupButton, setupStatus}[id]; },
+  createElement() { return {}; }
+};
+const calls = [];
+async function api(...args) {
+  calls.push(args);
+  return {role: 'host', components: [
+    {id: 'ssh', required: true, state: 'ready', detail: '<test>'},
+    {id: 'ai', required: false, state: 'missing', detail: 'Unavailable'}
+  ]};
+}
+(async () => {
+  await checkSetup();
+  assert.deepStrictEqual(calls, [[route]]);
+  assert.match(rows[0], /ssh.*required.*ready.*<test>/);
+  assert.match(rows[1], /ai.*optional.*missing.*Unavailable/);
+  assert.strictEqual(checkSetupButton.disabled, false);
+  const pending = checkSetup();
+  checkSetupButton.dataset.role = 'worker';
+  setupStatus.textContent = '';
+  await pending;
+  assert.strictEqual(setupStatus.textContent, '');
+  assert.strictEqual(rows.length, 2);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        subprocess.run([shutil.which("node"), "-e", check], check=True)
 
 
 class DesktopBackendSecurityTests(unittest.TestCase):
@@ -640,6 +727,30 @@ check().catch(error => { console.error(error); process.exitCode = 1; });
         self.assertEqual(saved["ssh_host"], pending["host"])
         self.assertIs(saved["role_running"], False)
         self.assertNotIn("relay_pairing_pending", saved)
+
+    def test_failed_worker_stop_preserves_saved_state_and_reports_observation(self):
+        for running in (True, False):
+            with self.subTest(running=running), \
+                    patch.dict(relay_app.STATE, {"mode": "worker", "running": True}), \
+                    patch.object(relay_app.lifecycle, "stop_worker", return_value=(False, "Stop failed")), \
+                    patch.object(relay_app.lifecycle, "worker_is_running", return_value=running), \
+                    patch.object(relay_app, "persist_role_state") as persist:
+                self.assertEqual(relay_app.stop_role(), (False, "Stop failed"))
+                self.assertIs(relay_app.STATE["running"], running)
+                self.assertEqual(relay_app.STATE["issue"], "Stop failed")
+                persist.assert_not_called()
+
+    def test_worker_start_save_failure_reports_failed_rollback(self):
+        with patch.dict(relay_app.STATE, {"mode": "worker", "running": False}), \
+                patch.object(relay_app.platform, "system", return_value="Linux"), \
+                patch.object(relay_app.lifecycle, "worker_is_running", side_effect=[False, True]), \
+                patch.object(relay_app.lifecycle, "start_worker", return_value=(True, "Started")), \
+                patch.object(relay_app.lifecycle, "stop_worker", return_value=(False, "Stop failed")), \
+                patch.object(relay_app, "persist_role_state", side_effect=OSError("Disk full")):
+            ok, message = relay_app.start_role()
+            self.assertFalse(ok)
+            self.assertIn("Stop failed", message)
+            self.assertIs(relay_app.STATE["running"], True)
 
     def test_overlapping_host_start_waits_for_stop_to_persist(self):
         stopping = threading.Event()

@@ -1,5 +1,40 @@
 # Compute Relay no-terminal setup
 
+## v0.2.15 release preparation — 2026-12-17
+
+- Bumped desktop package version and added an explicit Linux `pkexec` dependency. Native package smoke now checks the dependency and embedded resource manifest.
+- The public v0.2.6 desktop predates the in-app updater. The reported Linux installer widget failure could not be reproduced here. The README documents an `apt` fallback that resolves dependencies.
+- macOS source suite passed 399 tests with 27 skips. Native package and physical Linux installation checks remain separate.
+
+## One-install implementation — 2026-12-17
+
+- Parallel source work added a read-only setup view, local resource-manifest checks, fixed-package Linux preflight and safer Worker lifecycle reporting. Optional AI inventory reports advertised models without verifying generation or service ownership.
+- Full macOS source suite passed 398 tests with 27 skips. Electron syntax and whitespace checks passed. Package transactions were mocked. No native package, real installation, live Worker or model generation was tested.
+- The isolated Harness² run `compute-relay-stream-20261217T063115Z` graded baseline and selected patches 1/1. Both fixed CRLF framing. The source uses the baseline regression tests, which also cover output limits. One case establishes no improvement over baseline.
+- One isolated Graphify invocation began Gemini extraction before local-only settings were applied. Whether source content reached Gemini is unconfirmed. Subsequent Graphify runs used `GRAPHIFY_BACKEND=none`.
+- Remaining work is tracked in the [single-install plan](plans/single-install-setup.md), including verified AI provisioning, setup transactions and recovery, native packaging and physical acceptance.
+
+## Setup plan review — 2026-12-17
+
+- The [reviewed setup plan](plans/single-install-setup.md#review-outcome) now defines dependency decisions, interrupted setup, role and permission changes, same-version repair and [decisions awaiting evidence](plans/single-install-setup.md#decisions-that-still-need-evidence).
+- The [installation case catalog](plans/linux-hardware-test-plan.md#installation-case-catalog) contains 45 cases in nine groups plus six combined failures. Desktop-only use and each agent integration have separate acceptance criteria. This was a documentation review. The new cases remain unrun.
+
+## One-install setup planning — 2026-12-17
+
+- The [implementation plan](plans/single-install-setup.md) covers one Compute Relay download per machine, automatic reuse or installation of role dependencies, verified Magnitude provisioning, owner-approved model acquisition and recovery. The [hardware plan](plans/linux-hardware-test-plan.md#one-install-acceptance) now includes clean, partial, repeat and interrupted setup.
+- Today's Worker helper installs a missing OpenSSH server. The AI screen still expects an existing Magnitude installation. First milestone is a clean Mint install through paired status, followed by a second setup run with no extra changes. Planning only. No new build, installation or live hardware pass.
+
+## Linux hardware test execution — 2026-12-17
+
+- Started the [hardware test plan](plans/linux-hardware-test-plan.md). Mac source suite ran 362 tests with 27 skips and no failures. Desktop syntax checks passed.
+- DNS resolved the saved target, but TCP and both authenticated-status attempts timed out before SSH authentication. A 15-second passive listen saw no Relay beacons. N1–N4 need Linux console and connectivity verification.
+- Installed Mac 0.2.12 and the local 0.2.14 Mac archive lack the new inference modules. Local Linux DEBs are 0.2.10 variants. Matching candidate packages and real Linux model tests remain open. No device settings, packages or permissions changed.
+
+## Linux hardware acceptance planning — 2026-12-17
+
+- The [Linux hardware test plan](plans/linux-hardware-test-plan.md) covers the installed Mac and Linux pair, direct Magnitude and Relay trials, access removal, recovery and measurements. [CI on main at 45b4e25](https://github.com/meharajM/compute-relay/actions/runs/49978450849) succeeded on Ubuntu and macOS, including 48 Linux sandbox tests with no skips in that job.
+- The saved name resolved, but MCP and CLI status both timed out on the saved SSH endpoint. A nine-second listen saw no beacon. Start at N1–N3 on the Linux console and verify the installed files before stopping the service. The running Mac app is 0.2.12. Current Linux installation, real inference and performance remain unverified.
+- A synthetic stream passed with LF separators and failed with CRLF separators. M2 checks what the actual runtime emits. P4 covers older credential readers that reject records after a permission generation has been written. No package, pairing or permission was changed during planning.
 
 ## Handoff hardening — 2026-12-17
 

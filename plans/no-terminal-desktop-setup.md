@@ -1,5 +1,7 @@
 # Plan: install, pair, and work without terminal commands
 
+**Current implementation plan — 17 December 2026.** Follow [Install Compute Relay once on each computer](single-install-setup.md) for dependency detection, automatic provisioning, local AI, repair and acceptance. This earlier plan records the wider desktop roadmap. For the next build, the supported roles under test are Mac or Linux Host and Linux Worker. The active handoff uses approved text tasks. Earlier proposals for Mac Workers, arbitrary commands, tunnels and browser control are outside this installation milestone.
+
 Status: implementation in progress; the no-terminal completion standard is not met yet. Role controls, safe configuration updates, local API authentication, Linux/macOS Worker service setup, bounded discovery, fingerprint-checked OpenSSH pairing, managed per-Worker keys, strict known-host pinning, a fail-closed Worker stop gate, tracked job-group cancellation, and MCP initialize/tool-list checks are implemented. Updated Stop and pairing paths need Linux package and live-session verification. Linux desktop authorization, real cross-OS pairing, managed tunnel readiness, signed release packaging, and clean-machine acceptance remain unverified or incomplete.
 
 Date: 2026-12-03.
@@ -43,7 +45,7 @@ On a clean supported Mac and Linux machine, a person can complete this entire se
 | One-shot command worker | Executes jobs over SSH with resource gates and cancellation; Relay records process identities and can cancel only recorded job groups | Linux cancellation test and identity checks are implemented; verify real SSH-child ownership, bounded shutdown, and reconnect on supported desktops |
 | Background lifecycle and A2A | Linux systemd and macOS LaunchAgent run the Worker; Start waits for a verified service process; Stop writes a fail-closed gate, cancels recorded Relay jobs, stops the service, and removes only Relay-labeled keys | Unit and Linux-helper coverage exists; verify graphical authorization, actual service restart/reboot behavior, and unrelated SSH session preservation on clean machines |
 | Browser and accessibility bridges | Depend on additional packages and an accessible X11 session | App-driven optional installation, capability checks, shared SSH trust, session-aware availability |
-| Local model capability | Assumes Ollama and a model were installed and started elsewhere | Optional in-app runtime/model setup and service checks; downloads explicitly selected by user |
+| Local model capability | The app can open an existing Magnitude installation and inspect models | Detect or install the runtime, obtain the selected model and verify an actual paired answer |
 | Configuration and agent registration | Safe atomic JSON/TOML edits preserve unrelated fields; integration verifies local MCP initialize and tool-list responses before writing the agent entry; managed MCP calls follow saved Host Start/Stop state | Verify agent reload, a live paired-Worker operation, and stable runtime paths after app relocation |
 | Legacy monitor UI | Separate unauthenticated configuration writer | Forward users into the canonical app; eliminate duplicate unsafe setup/configuration writes |
 | Doctor, shell installer, examples, skills, README | Describe manual setup and system SSH assumptions | Reuse setup checks, support managed and legacy connections, document graphical release behavior accurately |
@@ -220,13 +222,13 @@ Base dependencies include OpenSSH server, Python, Bash, Git, certificate tooling
 
 ### Phase 8: optional local model setup through the app
 
-**User story:** Selecting the local model feature does not send the user to a terminal to install or start Ollama.
+**User story** — Choosing local AI during Worker setup prepares the runtime and a suitable model without a separate installer search or terminal command.
 
-**What to build:** Offer a deliberate install/configure action, verified runtime download or trusted package installation, background availability checks, and an explicitly selected model download with size/resource information. Reuse an existing compatible local Ollama instance rather than replacing it. Keep inference endpoints local and show actual model readiness.
+Follow the [single-install plan](single-install-setup.md#5-provision-local-ai-from-compute-relay). Reuse a compatible local Magnitude installation and weights. Install missing components after the owner selects AI, keep inference local and verify a real result.
 
 **Acceptance criteria:**
 
-- [ ] From a clean supported worker, the user can enable the runtime, select/download a suitable model, and run one bounded worktree task through the app.
+- [ ] From a clean supported Worker, the user can enable the runtime, approve a suitable model and run one bounded text task from the paired Host.
 - [ ] Download failure, insufficient resources, cancellation, and an incompatible existing install preserve previous working data and offer retry.
 - [ ] No model is downloaded silently, and optional model failure does not make SSH setup look broken.
 
@@ -306,6 +308,4 @@ Current documentation was fetched through Context7 for the planning decisions be
 
 ## Resume instructions
 
-Continue implementation from the current working tree; do not reset pre-existing changes. Reuse the existing implementation where it satisfies these decisions. Keep the plan's checkboxes and changed architectural decisions current as phases finish. The user selected system OpenSSH safely (preserve configuration, host keys, unrelated keys and sessions) and confirmed either OS can run either role.
-
-User-selected direction: macOS and Linux both support Host and Worker; Worker runs as an automatic background service; Linux privileged operations use graphical OS authorization; LAN or an existing VPN is the network boundary; system OpenSSH is used without replacing settings or keys. This implementation pass has changed app code and tests; it has not installed packages, changed machine SSH/firewall/service settings, signed or notarized installers, or published artifacts.
+Resume with the [single-install milestones](single-install-setup.md#delivery-and-verification). Preserve pre-existing changes, existing OpenSSH settings, host keys, unrelated keys and sessions. Use graphical authorization and the current LAN or VPN. Record source, installer and live acceptance evidence separately.

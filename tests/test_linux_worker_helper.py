@@ -641,18 +641,78 @@ class LinuxWorkerHelperTests(unittest.TestCase):
         ensure.assert_called_once_with()
         run.assert_not_called()
 
-    def test_status_only_install_requires_only_openssh_server(self):
+    def _package_commands(self, results, executables=True):
         commands = []
-        with patch.object(worker_helper, "supported_linux"), \
-             patch.object(worker_helper.shutil, "which", return_value=None) as which, \
-             patch.object(worker_helper, "run", side_effect=lambda argv: commands.append(argv) or True):
-            worker_helper.install_packages()
+        pending = iter(results)
 
-        which.assert_called_once_with("sshd")
-        self.assertEqual(commands, [
-            ["/usr/bin/apt-get", "update"],
-            ["/usr/bin/apt-get", "install", "-y", "openssh-server"],
-        ])
+        def command(argv, **kwargs):
+            commands.append(argv)
+            self.assertEqual(kwargs["env"]["LC_ALL"], "C")
+            code, stdout, stderr = next(pending)
+            return subprocess.CompletedProcess(argv, code, stdout, stderr)
+
+        return commands, patch.object(worker_helper, "supported_linux"), patch.object(worker_helper.subprocess, "run", side_effect=command), patch.object(
+            Path, "is_file", return_value=executables,
+        ), patch.object(worker_helper.os, "access", return_value=executables)
+
+    def test_install_packages_requires_only_missing_packages(self):
+        ok = (0, "", "")
+        installed = (0, "installed", "")
+        absent = (1, "", "dpkg-query: no packages found matching avahi-daemon")
+        utils = (0, "installed", "")
+        for states, executables, expected in (
+            ([installed, installed], True, []),
+            ([installed, absent], True, ["avahi-daemon"]),
+            ([(0, "config-files", ""), installed], True, ["openssh-server"]),
+            ([(0, "config-files", ""), absent], True, ["openssh-server", "avahi-daemon"]),
+            ([installed, installed], False, ["openssh-server", "avahi-daemon", "avahi-utils"]),
+        ):
+            with self.subTest(states=states, executables=executables):
+                results = states + [utils] + ([ok, ok, ok] if expected else [])
+                commands, distro, run, files, access = self._package_commands(results, executables)
+                with distro, run, files, access:
+                    worker_helper.install_packages()
+                self.assertEqual([argv[-1] for argv in commands[:3]], ["openssh-server", "avahi-daemon", "avahi-utils"])
+                self.assertTrue(all(argv[0] == "/usr/bin/dpkg-query" for argv in commands[:3]))
+                if not expected:
+                    self.assertEqual(len(commands), 3)
+                    continue
+                self.assertEqual(commands[3], ["/usr/bin/apt-get", "-o", "DPkg::Lock::Timeout=30", "update"])
+                simulation, install = commands[4:]
+                self.assertEqual(simulation[:-1], install[:-1])
+                self.assertEqual(simulation[-1], "--simulate")
+                self.assertEqual(install[-1], "-y")
+                self.assertEqual(install[-len(expected) - 1:-1], expected)
+                for option in ("--no-remove", "APT::Get::allow-downgrades=false",
+                               "APT::Get::allow-change-held-packages=false"):
+                    self.assertIn(option, install)
+                self.assertEqual("--reinstall" in install, not executables)
+
+    def test_install_packages_stops_at_failed_or_unsafe_transaction(self):
+        ok = (0, "", "")
+        states = [(0, "installed", ""), (0, "config-files", ""), (0, "installed", "")]
+        for results, error in (
+            ([(2, "", "database error")], "package state"),
+            (states + [(100, "", "")], "index refresh failed"),
+            (states + [ok, (100, "", "Could not get lock")], "simulation failed"),
+            (states + [ok, (0, "Remv avahi-utils [1.0]", "")], "would remove"),
+            (states + [ok, (0, "Purg avahi-utils [1.0]", "")], "would remove"),
+            (states + [ok, (0, "The following packages will be DOWNGRADED:", "")], "downgrade"),
+            (states + [ok, (0, "", "The following held packages will be changed:")], "held packages"),
+            (states + [ok, ok, (100, "", "")], "installation failed"),
+        ):
+            with self.subTest(error=error):
+                commands, distro, run, files, access = self._package_commands(results)
+                with distro, run, files, access, self.assertRaisesRegex(RuntimeError, error):
+                    worker_helper.install_packages()
+                self.assertEqual(len(commands), len(results))
+
+    def test_install_packages_rejects_unsupported_distribution_before_queries(self):
+        with patch.object(Path, "read_text", return_value='ID=notubuntu\nID_LIKE=debian\n'), \
+                patch.object(worker_helper.subprocess, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "supports Debian"):
+                worker_helper.install_packages()
+        run.assert_not_called()
 
     def test_system_service_uses_relay_identity_and_isolates_filesystem_and_network(self):
         unit = worker_helper.service_unit(
@@ -751,18 +811,19 @@ class LinuxWorkerHelperTests(unittest.TestCase):
         completed = subprocess.CompletedProcess(["systemctl"], 0, "", "")
         with patch.object(worker_helper.sys, "argv", ["worker-helper", "start"]), \
                 patch.object(worker_helper.os, "geteuid", return_value=0), \
-                patch.object(worker_helper.pwd, "getpwnam", side_effect=KeyError), \
+                patch.object(worker_helper.pwd, "getpwnam", return_value=object()), \
                 patch.object(worker_helper, "trusted_install", return_value=(Path("/runtime"), Path("/app"))), \
                 patch.object(worker_helper, "validate_runtime", return_value=Path("/runtime")), \
                 patch.object(worker_helper, "validate_protocol_script", return_value=Path("/dispatcher")), \
                 patch.object(worker_helper, "ensure_relay_identity", side_effect=lambda *_: calls.append("identity")), \
-                patch.object(worker_helper, "install_packages"), \
-                patch.object(worker_helper, "prepare_ssh"), \
+                patch.object(worker_helper, "ensure_relay_sshd_policy", side_effect=lambda: calls.append("policy")), \
+                patch.object(worker_helper, "install_packages", side_effect=lambda: calls.append("packages")), \
+                patch.object(worker_helper, "prepare_ssh", side_effect=lambda: calls.append("ssh")), \
                 patch.object(worker_helper, "install_unit", side_effect=lambda *_: calls.append("unit")), \
                 patch.object(worker_helper, "run", side_effect=lambda argv: commands.append(argv) or True), \
                 patch.object(worker_helper.subprocess, "run", return_value=completed):
             self.assertEqual(worker_helper.main(), None)
-        self.assertEqual(calls, ["identity", "unit"])
+        self.assertEqual(calls, ["policy", "packages", "ssh", "identity", "unit"])
         self.assertIn(["/usr/bin/systemctl", "restart", "compute-relay-worker.service"], commands)
 
     def test_start_fails_closed_when_relay_identity_cannot_be_ensured(self):

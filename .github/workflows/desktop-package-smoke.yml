@@ -54,6 +54,8 @@ jobs:
           hdiutil verify "$dmg"
           unzip -tq "$zip"
           test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$version"
+          relay="$app/Contents/Resources/relay"
+          PYTHONPATH="$relay" "$relay/runtime/bin/python3" -B -c 'import os; from app.build_info import inspect_build; r=inspect_build(os.environ["PYTHONPATH"]); assert r["verified"] and r["commit"] == os.environ["GITHUB_SHA"], r'
           (cd dist && shasum -a 256 "${dmg#dist/}" "${zip#dist/}" > SHA256SUMS)
       - name: Verify Linux artifact
         if: matrix.target == 'linux'
@@ -63,12 +65,14 @@ jobs:
           test "$(dpkg-deb -f "$deb" Package)" = compute-relay-desktop
           test "$(dpkg-deb -f "$deb" Version)" = "$version"
           test "$(dpkg-deb -f "$deb" Architecture)" = amd64
+          dpkg-deb -f "$deb" Depends | grep -Eq '(^|, *)pkexec([ ,(]|$)'
           extracted=$(mktemp -d)
           trap 'rm -rf -- "$extracted"' EXIT
           dpkg-deb -x "$deb" "$extracted"
           relay="$extracted/opt/Compute Relay/resources/relay"
           test "$(stat -c %a "$relay/linux_worker_helper.py")" = 644
           "$relay/runtime/bin/python3" -B "$relay/app/relay_app.py" --help
+          PYTHONPATH="$relay" "$relay/runtime/bin/python3" -B -c 'import os; from app.build_info import inspect_build; r=inspect_build(os.environ["PYTHONPATH"]); assert r["verified"] and r["commit"] == os.environ["GITHUB_SHA"], r'
           (cd dist && sha256sum "${deb#dist/}" > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
