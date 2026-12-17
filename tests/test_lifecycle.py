@@ -16,6 +16,19 @@ from app import lifecycle
 
 
 class WorkerLifecycleTests(unittest.TestCase):
+    def test_linux_update_surfaces_a_deferred_worker_refresh(self):
+        def install(argv, *, stdout, **kwargs):
+            stdout.write(b"Compute Relay: Worker refresh deferred because task is active.\n")
+            return subprocess.CompletedProcess(argv, 0)
+
+        with patch.object(lifecycle, "_trusted_linux_helper", return_value=True), \
+                patch.object(lifecycle, "_trusted_pkexec", return_value=True), \
+                patch.object(lifecycle.subprocess, "run", side_effect=install):
+            ok, message = lifecycle.install_desktop_update("0.2.18")
+        self.assertTrue(ok)
+        self.assertIn("finish any current task", message)
+        self.assertIn("Stop and Start Worker", message)
+
     def test_macos_launch_agent_disables_bytecode_writes(self):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {"HOME": temporary}):
             agent = Path(temporary) / "Library" / "LaunchAgents" / "worker.plist"

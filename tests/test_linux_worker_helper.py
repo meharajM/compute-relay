@@ -4,10 +4,13 @@ import sys
 import os
 import errno
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
+import threading
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging" / "linux"))
 import worker_helper
@@ -95,6 +98,8 @@ class LinuxWorkerHelperTests(unittest.TestCase):
             unit = Path(directory) / "compute-relay-worker.service"
             unit.write_text(worker_helper.MARKER, encoding="utf-8")
             with patch.object(worker_helper, "UNIT", unit), \
+                 patch.object(worker_helper, "_prepare_worker_refresh", return_value="ready"), \
+                 patch.object(worker_helper, "_set_worker_refresh_pending") as pending, \
                  patch.object(worker_helper.subprocess, "run") as subprocess_run, \
                  patch.object(worker_helper, "install_unit") as install_unit, \
                  patch.object(worker_helper, "run", return_value=True) as systemctl:
@@ -106,6 +111,99 @@ class LinuxWorkerHelperTests(unittest.TestCase):
                 worker_helper.refresh_active_worker("runtime", "app")
                 install_unit.assert_called_once_with("runtime", "app")
                 systemctl.assert_called_once_with(["/usr/bin/systemctl", "try-restart", unit.name])
+                self.assertEqual(pending.call_args_list, [call(False), call(False)])
+
+    def test_upgrade_leaves_an_unmanaged_unit_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            unit = Path(directory) / "compute-relay-worker.service"
+            unit.write_text("A different service owns this name.\n", encoding="utf-8")
+            with patch.object(worker_helper, "UNIT", unit), \
+                    patch.object(worker_helper, "_set_worker_refresh_pending") as pending, \
+                    patch.object(worker_helper.subprocess, "run") as subprocess_run, \
+                    patch.object(worker_helper, "install_unit") as install_unit, \
+                    patch.object(worker_helper, "run") as systemctl:
+                worker_helper.refresh_active_worker("runtime", "app")
+                subprocess_run.assert_not_called()
+                install_unit.assert_not_called()
+                systemctl.assert_not_called()
+                pending.assert_not_called()
+
+    def test_fresh_install_does_not_create_or_start_a_worker_unit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            unit = Path(directory) / "compute-relay-worker.service"
+            with patch.object(worker_helper, "UNIT", unit), \
+                    patch.object(worker_helper, "_set_worker_refresh_pending") as pending, \
+                    patch.object(worker_helper.subprocess, "run") as subprocess_run, \
+                    patch.object(worker_helper, "install_unit") as install_unit, \
+                    patch.object(worker_helper, "run") as systemctl:
+                worker_helper.refresh_active_worker("runtime", "app")
+                self.assertFalse(unit.exists())
+                subprocess_run.assert_not_called()
+                install_unit.assert_not_called()
+                systemctl.assert_not_called()
+                pending.assert_called_once_with(False)
+
+    def test_upgrade_defers_when_task_state_is_busy_or_unknown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            unit = Path(directory) / "compute-relay-worker.service"
+            unit.write_text(worker_helper.MARKER, encoding="utf-8")
+            for update_state in ("busy", "unknown"):
+                with self.subTest(update_state=update_state), \
+                        patch.object(worker_helper, "UNIT", unit), \
+                        patch.object(worker_helper, "_prepare_worker_refresh", return_value=update_state), \
+                        patch.object(worker_helper, "_set_worker_refresh_pending") as pending, \
+                        patch.object(worker_helper.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as subprocess_run, \
+                        patch.object(worker_helper, "install_unit") as install_unit, \
+                        patch.object(worker_helper, "run") as systemctl:
+                    worker_helper.refresh_active_worker("runtime", "app")
+                    pending.assert_called_once_with(True)
+                    install_unit.assert_not_called()
+                    systemctl.assert_not_called()
+                    subprocess_run.assert_called_once()
+
+    def test_worker_refresh_pending_marker_is_private_to_root_and_removable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "pending"
+            owner = os.getuid()
+            self.assertFalse(worker_helper._worker_refresh_pending(path=marker, owner_uid=owner))
+            worker_helper._set_worker_refresh_pending(True, path=marker, owner_uid=owner)
+            self.assertTrue(worker_helper._worker_refresh_pending(path=marker, owner_uid=owner))
+            self.assertEqual(marker.read_text(encoding="utf-8"), "Worker refresh pending\n")
+            self.assertEqual(marker.stat().st_mode & 0o777, 0o644)
+            worker_helper._set_worker_refresh_pending(False, path=marker, owner_uid=owner)
+            self.assertFalse(marker.exists())
+
+    def test_worker_refresh_gate_uses_the_private_task_socket(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory) / "runtime"
+            runtime.mkdir(mode=0o700)
+            runtime.chmod(0o700)
+            path = runtime / "tasks.sock"
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(path))
+            path.chmod(0o600)
+            listener.listen(1)
+            received = []
+
+            def respond():
+                connection, _ = listener.accept()
+                with connection:
+                    frame = bytearray()
+                    while chunk := connection.recv(32):
+                        frame.extend(chunk)
+                    received.append(bytes(frame))
+                    connection.sendall(b"ready\n")
+
+            thread = threading.Thread(target=respond)
+            thread.start()
+            with patch.object(worker_helper, "TASK_SOCKET", path), \
+                    patch.object(worker_helper.pwd, "getpwnam",
+                                 return_value=SimpleNamespace(pw_uid=os.getuid())):
+                self.assertEqual(worker_helper._prepare_worker_refresh(), "ready")
+            thread.join(2)
+            listener.close()
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(received, [worker_helper._UPDATE_PREPARE])
 
     def test_relay_sshd_policy_refuses_settings_after_its_managed_block(self):
         source = worker_helper.SSHD_POLICY + b"Port 2222\n"

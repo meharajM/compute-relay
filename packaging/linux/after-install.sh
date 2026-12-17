@@ -52,3 +52,8 @@ if [ -L "$helper" ] || [ ! -f "$helper" ]; then
 fi
 chown root:root -- "$helper"
 chmod 0644 -- "$helper"
+
+# Package upgrades must move an already-running managed Worker onto the new
+# runtime. The helper does nothing on a fresh install, for an unmarked unit, or
+# when the owner has explicitly stopped the Worker.
+"$relay_dir/runtime/bin/python3" -I -B "$helper" refresh-active-worker

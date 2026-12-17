@@ -17,6 +17,58 @@ const macUpdate = process.platform === "darwin" && process.arch === "arm64";
 const updatesSupported = app.isPackaged && (linuxUpdate || macUpdate);
 let update = { phase: updatesSupported ? "idle" : "unsupported", message: "" };
 
+function installedBuildIdentity() {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(
+      path.join(process.resourcesPath, "relay", "build-info.json"), "utf8",
+    ));
+    if (typeof manifest.version !== "string" || typeof manifest.commit !== "string" ||
+        !/^\d{1,9}(?:\.\d{1,9}){2}$/.test(manifest.version) || !/^[0-9a-f]{40}$/.test(manifest.commit)) return null;
+    const appInfo = fs.statSync(app.getAppPath());
+    const identity = crypto.createHash("sha256").update(JSON.stringify([
+      manifest.version, manifest.commit, appInfo.dev, appInfo.ino, appInfo.size, appInfo.mtimeMs,
+    ])).digest("hex");
+    return { identity, version: manifest.version, commit: manifest.commit };
+  } catch {
+    return null;
+  }
+}
+
+const runningBuild = linuxUpdate ? installedBuildIdentity() : null;
+let promptedBuildIdentity = "";
+let checkingInstalledBuild = false;
+
+async function checkInstalledBuild() {
+  if (!linuxUpdate || !runningBuild || !mainWindow || mainWindow.isDestroyed() || checkingInstalledBuild ||
+      ["installing", "restarting"].includes(update.phase)) return;
+  const installedBuild = installedBuildIdentity();
+  if (!installedBuild || installedBuild.identity === runningBuild.identity) return;
+  mainWindow.setTitle("Compute Relay — restart required");
+  if (promptedBuildIdentity === installedBuild.identity) return;
+  promptedBuildIdentity = installedBuild.identity;
+  checkingInstalledBuild = true;
+  try {
+    const { response } = await dialog.showMessageBox(mainWindow, {
+      type: "info",
+      title: "Compute Relay was updated",
+      message: "A new Compute Relay build is installed on this computer.",
+      detail: `This window is running ${runningBuild.version} (${runningBuild.commit.slice(0, 12)}); the installed build is ${installedBuild.version} (${installedBuild.commit.slice(0, 12)}). Relaunch Compute Relay to load the installed version and keep Worker controls in sync.`,
+      buttons: ["Relaunch now", "Later"],
+      defaultId: 0,
+      cancelId: 1,
+      noLink: true,
+    });
+    if (response === 0) {
+      app.relaunch();
+      app.quit();
+    }
+  } catch {
+    // A closing window will be checked again by the next app launch.
+  } finally {
+    checkingInstalledBuild = false;
+  }
+}
+
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
@@ -27,7 +79,13 @@ if (!app.requestSingleInstanceLock()) {
     mainWindow.focus();
   });
 
-  app.whenReady().then(createWindow);
+  app.whenReady().then(() => {
+    createWindow();
+    if (linuxUpdate) {
+      const timer = setInterval(() => { checkInstalledBuild(); }, 5000);
+      timer.unref();
+    }
+  });
   app.on("activate", () => {
     if (!mainWindow) createWindow();
   });
@@ -287,6 +345,7 @@ async function createWindow() {
     if (!isErrorPage && url !== `http://127.0.0.1:${backendPort}/`) event.preventDefault();
   });
   mainWindow.on("closed", () => { mainWindow = null; });
+  mainWindow.on("focus", () => { checkInstalledBuild(); });
 
   try {
     const port = await startBackend();

@@ -356,6 +356,13 @@ def install_desktop_update(version: str) -> tuple[bool, str]:
                 input=version + "\n", text=True, stdout=log, stderr=log, check=False,
             )
             if result.returncode == 0:
+                log.seek(max(0, log.tell() - 2000))
+                detail = log.read().decode("utf-8", errors="replace").strip()
+                if "Compute Relay: Worker refresh deferred" in detail:
+                    return True, (
+                        "The desktop update installed. Worker is still running the previous build; "
+                        "finish any current task, then Stop and Start Worker."
+                    )
                 return True, ""
             log.seek(max(0, log.tell() - 2000))
             detail = log.read().decode("utf-8", errors="replace").strip()

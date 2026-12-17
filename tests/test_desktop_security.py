@@ -28,6 +28,19 @@ def host_public_key(seed=b"h" * 32):
 
 
 class SetupUITests(unittest.TestCase):
+    def test_worker_refresh_pending_message_tracks_running_state(self):
+        pending = Mock()
+        pending.lstat.side_effect = FileNotFoundError
+        with patch.object(relay_app, "WORKER_UPDATE_PENDING", pending), \
+                patch.object(pending, "lstat", side_effect=FileNotFoundError):
+            self.assertEqual(relay_app._worker_update_pending_message(True), "")
+        regular_file = Mock()
+        info = type("Info", (), {"st_mode": relay_app.stat.S_IFREG | 0o644, "st_uid": 0})()
+        with patch.object(relay_app, "WORKER_UPDATE_PENDING", regular_file), \
+                patch.object(regular_file, "lstat", return_value=info):
+            self.assertIn("Finish any current task", relay_app._worker_update_pending_message(True))
+            self.assertIn("Start Worker", relay_app._worker_update_pending_message(False))
+
     def test_setup_check_only_inspects_selected_role_for_local_authenticated_get(self):
         checks = Mock()
 

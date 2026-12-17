@@ -77,6 +77,7 @@ class TaskService:
         self._pending = deque()
         self._active = None
         self._closed = False
+        self._draining = False
         self._stop = threading.Event()
         self._runner = threading.Thread(target=self._run, name="relay-model", daemon=True)
         self._monitor = threading.Thread(target=self._watch, name="relay-task-monitor", daemon=True)
@@ -142,6 +143,8 @@ class TaskService:
                     return existing.snapshot()
                 if self._closed:
                     raise ProtocolError("worker_stopped", "Worker task service has stopped.")
+                if self._draining:
+                    raise ProtocolError("worker_updating", "Worker is preparing an update.")
                 if (len(self._pending) + int(self._active is not None) >= MAX_QUEUE + 1 or
                     len(self._tasks) >= MAX_RECORDS):
                     raise ProtocolError("queue_full", "Worker task capacity is full.")
@@ -174,6 +177,20 @@ class TaskService:
                 self._authorize_task(task)
                 return task
         return None
+
+    def prepare_for_update(self):
+        """Block new tasks only when the queue and active generation are idle."""
+        with self._changed:
+            if self._closed or self._active is not None or self._pending:
+                return False
+            self._draining = True
+            return True
+
+    def cancel_update(self):
+        """Resume task submissions if the package manager cannot restart us."""
+        with self._changed:
+            self._draining = False
+            self._changed.notify_all()
 
     def _cancel(self, task, reason):
         if task.finished is None and task.stop_reason is None:

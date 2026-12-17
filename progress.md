@@ -4,6 +4,12 @@
 
 Added [agent instructions](agent.json) and linked them from `AGENTS.md`. The [master plan](plans/single-install-setup.md) owns priorities, conflicts and completion evidence. Agents must notify the user of new plans and update affected documentation before committing and pushing authorized changes.
 
+## Linux Worker upgrade and version mismatch — 2026-12-18
+
+- The installed desktop reported `0.2.16` while `dpkg-query` reported `0.2.17`; the Worker process still had its 2026-12-17 start time after a successful `0.2.17` reinstall. `/usr/bin/pkexec` is root-owned mode `4755`. No Magnitude process or active model task was found. This confirms that the running window and service can remain older than package files after an external APT transaction.
+- The `0.2.18` source candidate adds a Debian install/reinstall hook, a root-only task-idle drain protocol, deferral and a user-visible pending-refresh notice for busy/legacy services, and a running-window build mismatch prompt. Fresh installs do not start Worker; stopped managed Workers are left stopped. Exact-version in-app repair remains open in the master plan.
+- Verification so far: focused update/service tests pass; the full suite ran 415 tests and passed. Shell, Python, Electron syntax and `git diff --check` passed. The `0.2.18` DEB has not yet been built or installed, so post-install behavior remains unverified.
+
 ## Plan consolidation — 2026-12-18
 
 [The master plan](plans/single-install-setup.md) now contains the implementation order, security decisions, deferred capabilities, Harness² workflow and full hardware test catalog. Superseded plan files were removed and links updated. Legacy owner-account pairings require fresh restricted pairing. Compatible restricted builds may use verified upgrades. Documentation links and whitespace were checked. No hardware tests or application changes were performed for this consolidation.

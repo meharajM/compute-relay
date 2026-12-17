@@ -15,6 +15,8 @@ SOCKET = Path("/run/compute-relay-worker/tasks.sock")
 MAX_FRAME = 512 * 1024
 TIMEOUT = 5
 SERVICE_CGROUP = "0::/system.slice/compute-relay-worker.service/manager"
+_UPDATE_PREPARE = b"COMPUTE_RELAY_UPDATE_PREPARE 1\n"
+_UPDATE_ABORT = b"COMPUTE_RELAY_UPDATE_ABORT 1\n"
 
 
 def _peer(sock):
@@ -165,7 +167,16 @@ class TaskSocketServer:
         from app.worker_protocol import _error_response, parse_request_frame, ProtocolError
         try:
             with sock:
-                if _peer(sock)[1] != os.geteuid():
+                peer_uid = _peer(sock)[1]
+                if peer_uid == 0:
+                    command = _receive(sock)
+                    if command == _UPDATE_PREPARE:
+                        sock.sendall(b"ready\n" if self.service.prepare_for_update() else b"busy\n")
+                    elif command == _UPDATE_ABORT:
+                        self.service.cancel_update()
+                        sock.sendall(b"aborted\n")
+                    return
+                if peer_uid != os.geteuid():
                     return
                 request_id = None
                 try:

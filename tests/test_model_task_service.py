@@ -79,6 +79,50 @@ class TaskServiceTests(unittest.TestCase):
         self.assertEqual((result["text"], result["sequence"], result["state"]), ("world", 11, "succeeded"))
         self.assertEqual(self.model.calls, 1)
 
+    def test_update_drain_blocks_new_tasks_and_can_be_cancelled(self):
+        self.assertTrue(self.service.prepare_for_update())
+        with self.assertRaisesRegex(ProtocolError, "preparing an update"):
+            self.service.handle(self.submit(), self.owner)
+        self.service.cancel_update()
+        first = self.service.handle(self.submit(), self.owner)
+        self.assertTrue(self.model.emitted.wait(1))
+        self.model.release.set()
+        self.assertEqual(self.wait_finished(first["id"])["state"], "succeeded")
+
+    def test_update_drain_refuses_queued_or_running_tasks(self):
+        first = self.service.handle(self.submit(), self.owner)
+        self.assertTrue(self.model.emitted.wait(1))
+        self.assertFalse(self.service.prepare_for_update())
+        self.model.release.set()
+        self.assertEqual(self.wait_finished(first["id"])["state"], "succeeded")
+
+    def test_root_update_control_is_restricted_and_can_abort(self):
+        server = task_socket.TaskSocketServer(self.service)
+
+        def command(frame, peer_uid):
+            client, worker = socket.socketpair()
+            self.assertTrue(server.slots.acquire(False))
+            with patch.object(task_socket, "_peer", return_value=(123, peer_uid, 0)):
+                thread = threading.Thread(target=server._handle, args=(worker,))
+                thread.start()
+                client.sendall(frame)
+                client.shutdown(socket.SHUT_WR)
+                response = client.recv(32)
+                thread.join(1)
+            client.close()
+            self.assertFalse(thread.is_alive())
+            return response
+
+        self.assertEqual(command(task_socket._UPDATE_PREPARE, 0), b"ready\n")
+        with self.assertRaisesRegex(ProtocolError, "preparing an update"):
+            self.service.handle(self.submit(), self.owner)
+        self.assertEqual(command(task_socket._UPDATE_ABORT, 0), b"aborted\n")
+        self.assertEqual(command(task_socket._UPDATE_PREPARE, 1000), b"")
+        first = self.service.handle(self.submit(), self.owner)
+        self.assertTrue(self.model.emitted.wait(1))
+        self.model.release.set()
+        self.assertEqual(self.wait_finished(first["id"])["state"], "succeeded")
+
     def test_queue_bound_and_cross_host_cancel(self):
         first = self.service.handle(self.submit(), self.owner)
         self.assertTrue(self.model.emitted.wait(1))

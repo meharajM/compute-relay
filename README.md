@@ -17,6 +17,8 @@ Use a spare Linux computer for builds and tests while you work in **Codex on you
 
 Open Compute Relay on Linux, select **Worker**, start it and approve the system authorization prompt. On the Mac select **Host**, start it, and pair using the matching five-digit codes. Local AI still requires an existing Magnitude installation and model. Full automatic AI provisioning and physical two-machine acceptance remain pending.
 
+The current source is preparing an unreleased `0.2.18` Linux installation fix. Public downloads remain at `0.2.17` until the new package passes release checks; do not use a locally built candidate as a public release.
+
 The older instructions below describe the v0.2.6 public release and its broader SSH access. Use the v0.2.17 pairing flow for the restricted Worker.
 
 [Download v0.2.6](https://github.com/meharajM/compute-relay/releases/tag/v0.2.6) · [AI handoff overview](https://meharajm.github.io/compute-relay/#ai-handoff) · [Pair two computers](#public-release-v026) · [Set up Codex](#set-up-codex-on-a-mac) · [Agent guide](site/llms.txt) · [Compare tools](#related-projects)

@@ -18,6 +18,15 @@ class PackagingConfigTests(unittest.TestCase):
         package = json.loads((Path(__file__).parents[1] / "desktop-app" / "package.json").read_text())
         self.assertIn("pkexec", package["build"]["deb"]["depends"])
 
+    def test_linux_package_hook_refreshes_only_through_the_protected_worker_helper(self):
+        root = Path(__file__).resolve().parents[1]
+        package = json.loads((root / "desktop-app" / "package.json").read_text())
+        self.assertEqual(package["build"]["deb"]["afterInstall"], "../packaging/linux/after-install.sh")
+        hook = (root / "packaging/linux/after-install.sh").read_text(encoding="utf-8")
+        self.assertIn('"$relay_dir/runtime/bin/python3" -I -B "$helper" refresh-active-worker', hook)
+        self.assertLess(hook.index("chmod 0644 -- \"$helper\""),
+                        hook.index('"$relay_dir/runtime/bin/python3" -I -B "$helper" refresh-active-worker'))
+
     def test_extra_python_resources_exclude_bytecode(self):
         package = json.loads((Path(__file__).parents[1] / "desktop-app" / "package.json").read_text())
         resources = {item["from"]: item for item in package["build"]["extraResources"]}

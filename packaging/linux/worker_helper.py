@@ -13,6 +13,7 @@ import shlex
 import stat
 import subprocess
 import selectors
+import socket
 import sys
 import tempfile
 import json
@@ -26,6 +27,10 @@ RELAY_USER = "compute-relay"
 RELAY_HOME = "/var/lib/compute-relay"
 RELAY_STATE_DIR = "/var/lib/compute-relay-worker"
 RELAY_TASKS_DIR = f"{RELAY_STATE_DIR}/tasks"
+TASK_SOCKET = pathlib.Path("/run/compute-relay-worker/tasks.sock")
+WORKER_UPDATE_PENDING = pathlib.Path("/var/lib/compute-relay-worker-update-pending")
+_UPDATE_PREPARE = b"COMPUTE_RELAY_UPDATE_PREPARE 1\n"
+_UPDATE_ABORT = b"COMPUTE_RELAY_UPDATE_ABORT 1\n"
 TASK_TMPFS_SIZE = 2 * 1024 * 1024 * 1024
 TASK_TMPFS_INODES = 65536
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -1232,6 +1237,92 @@ def validate_runtime(runtime):
     return _validate_install_resource(path.parents[2], path)
 
 
+def _worker_refresh_pending(*, path=WORKER_UPDATE_PENDING, owner_uid=0):
+    path = pathlib.Path(path)
+    parent = path.parent.lstat()
+    if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != owner_uid or parent.st_mode & 0o022):
+        raise RuntimeError("The Worker update marker directory is not trusted.")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner_uid or info.st_mode & 0o022):
+        raise RuntimeError("The Worker update marker is not trusted.")
+    return True
+
+
+def _set_worker_refresh_pending(pending, *, path=WORKER_UPDATE_PENDING, owner_uid=0):
+    path = pathlib.Path(path)
+    _worker_refresh_pending(path=path, owner_uid=owner_uid)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        info = None
+    if not pending:
+        if info is not None:
+            path.unlink()
+        return
+    flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    flags |= os.O_TRUNC if info is not None else os.O_CREAT | os.O_EXCL
+    descriptor = os.open(path, flags, 0o644)
+    try:
+        current = os.fstat(descriptor)
+        if not stat.S_ISREG(current.st_mode) or current.st_uid != owner_uid:
+            raise RuntimeError("The Worker update marker changed during the write.")
+        os.fchmod(descriptor, 0o644)
+        os.write(descriptor, b"Worker refresh pending\n")
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _prepare_worker_refresh():
+    """Return ready, busy, or unknown; only the new task service speaks this protocol."""
+    try:
+        service_uid = pwd.getpwnam(RELAY_USER).pw_uid
+        directory = TASK_SOCKET.parent.lstat()
+    except FileNotFoundError:
+        return "ready"  # Older status-only services have no task socket.
+    except KeyError:
+        return "unknown"
+    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != service_uid or
+            stat.S_IMODE(directory.st_mode) != 0o700):
+        return "unknown"
+    try:
+        info = TASK_SOCKET.lstat()
+    except FileNotFoundError:
+        return "ready"  # A status-only service has no inference task broker.
+    if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != service_uid or
+            stat.S_IMODE(info.st_mode) != 0o600):
+        return "unknown"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(2)
+            client.connect(str(TASK_SOCKET))
+            client.sendall(_UPDATE_PREPARE)
+            client.shutdown(socket.SHUT_WR)
+            response = client.recv(32)
+    except OSError:
+        return "unknown"
+    if response == b"ready\n":
+        return "ready"
+    if response == b"busy\n":
+        return "busy"
+    return "unknown"
+
+
+def _cancel_worker_refresh():
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(1)
+            client.connect(str(TASK_SOCKET))
+            client.sendall(_UPDATE_ABORT)
+            client.shutdown(socket.SHUT_WR)
+            return client.recv(32) == b"aborted\n"
+    except OSError:
+        return False
+
+
 def credential_action(action):
     runtime, app = trusted_install()
     runtime = validate_runtime(runtime)
@@ -1264,15 +1355,32 @@ def credential_action(action):
 
 
 def refresh_active_worker(runtime, app):
-    if not UNIT.is_file() or UNIT.is_symlink() or MARKER not in UNIT.read_text(encoding="utf-8"):
+    if UNIT.is_symlink():
+        return
+    if not UNIT.exists():
+        _set_worker_refresh_pending(False)
+        return
+    if not UNIT.is_file() or MARKER not in UNIT.read_text(encoding="utf-8"):
         return
     systemctl = ["/usr/bin/systemctl"]
     active = subprocess.run([*systemctl, "is-active", "--quiet", UNIT.name], check=False)
     if active.returncode != 0:
+        _set_worker_refresh_pending(False)
         return
-    install_unit(runtime, app)
-    if not run([*systemctl, "try-restart", UNIT.name]):
-        raise RuntimeError("The update installed, but the Worker service could not restart.")
+    update_state = _prepare_worker_refresh()
+    if update_state != "ready":
+        _set_worker_refresh_pending(True)
+        print("Compute Relay: Worker refresh deferred because a task is active or its state could not be confirmed. Finish active work, then Stop and Start Worker in the app.")
+        return
+    try:
+        install_unit(runtime, app)
+        if not run([*systemctl, "try-restart", UNIT.name]):
+            raise RuntimeError("The update installed, but the Worker service could not restart.")
+        _set_worker_refresh_pending(False)
+    except Exception:
+        _cancel_worker_refresh()
+        _set_worker_refresh_pending(True)
+        raise
 
 
 def update_desktop():
@@ -1293,13 +1401,10 @@ def update_desktop():
             raise RuntimeError(str(error)) from error
         if not installed:
             return
-        # Run the replacement helper so a runtime or unit change takes effect now.
-        result = subprocess.run(
-            ["/usr/bin/python3", "-I", "-B", str(pathlib.Path(__file__)), "refresh-active-worker"],
-            stdin=subprocess.DEVNULL, check=False,
-        )
-        if result.returncode:
-            raise SystemExit(3)
+        # Debian's after-install hook already refreshed an active managed
+        # Worker. A second restart here could interrupt newly submitted work.
+        if _worker_refresh_pending():
+            print("Compute Relay: the desktop update installed; Worker refresh is waiting for you to finish current work and Stop/Start Worker.")
 
 
 def main():
@@ -1344,6 +1449,7 @@ def main():
         start = ["/usr/bin/systemctl", "restart" if active else "start", unit]
         if not run(start):
             raise RuntimeError("The Relay worker service could not start. Check the service log and retry.")
+        _set_worker_refresh_pending(False)
         print("Worker started. OpenSSH remains available when Relay is stopped.")
     else:
         if not run(["/usr/bin/systemctl", "disable", "--now", unit]):

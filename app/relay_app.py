@@ -17,6 +17,7 @@ import select
 import signal
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -63,6 +64,24 @@ WORKER_PAIRING_REVIEW = None
 ROLE_OPERATION_LOCK = threading.Lock()
 PAIRING_OPERATION_LOCK = threading.Lock()
 WORKER_PAIRING_REVIEW_LOCK = threading.Lock()
+WORKER_UPDATE_PENDING = pathlib.Path("/var/lib/compute-relay-worker-update-pending")
+
+
+def _worker_update_pending_message(running: bool) -> str:
+    try:
+        info = WORKER_UPDATE_PENDING.lstat()
+    except FileNotFoundError:
+        return ""
+    except OSError:
+        return "Worker update state could not be checked."
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        return "Worker update state is unsafe; use Check setup before starting Worker."
+    if running:
+        return (
+            "The desktop updated, but Worker refresh was deferred to protect active work. "
+            "Finish any current task, then Stop and Start Worker to load the installed build."
+        )
+    return "Worker refresh is pending. Start Worker to load the installed build."
 
 
 def stop_pairing_review() -> None:
@@ -1955,10 +1974,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 pending = {}
             mode = STATE["mode"]
             role_running = _role_is_running(mode)
+            role_issue = STATE["issue"]
+            if mode == "worker" and platform.system() == "Linux":
+                pending_message = _worker_update_pending_message(role_running)
+                if pending_message:
+                    role_issue = " ".join(part for part in (role_issue, pending_message) if part)
             self._send_json({
                 "mode": mode,
                 "role_running": role_running,
-                "role_issue": STATE["issue"],
+                "role_issue": role_issue,
                 "app_version": os.environ.get("COMPUTE_RELAY_APP_VERSION", ""),
                 "hostname": socket.gethostname(),
                 "os": f"{platform.system()} {platform.release()}",
