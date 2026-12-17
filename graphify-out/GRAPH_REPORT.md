@@ -9,7 +9,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `21d9953a`
+- Built from commit: `3447cdec`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -570,8 +570,8 @@ _Questions this graph is uniquely positioned to answer:_
   _High betweenness centrality (0.024) - this node is a cross-community bridge._
 - **Should `compute_relay_worker.py` be split into smaller, more focused modules?**
   _Cohesion score 0.07552447552447553 - nodes in this community are weakly interconnected._
-- **Why does `_create_task_workspace()` connect `TaskWorkspaceStorageTests` to `re`, `run_process`, `Compute Relay UI Design System`, `Response`?**
-  _High betweenness centrality (0.020) - this node is a cross-community bridge._
+- **Why does `request_worker()` connect `TaskCgroup` to `CredentialStore`, `discovery.py`, `BuildInfoPackagingTests`, `Compute Relay • Mac lead agent and Linux model handoff`, `with`, `code-review-2026-12-03.md`, `worker_protocol.py`, `main`, `progress.md`, `.test_closed_stdio_wait_does_not_busy_spin`, `Compute Relay`?**
+  _High betweenness centrality (0.021) - this node is a cross-community bridge._
 - **Should `CredentialStore` be split into smaller, more focused modules?**
   _Cohesion score 0.08326530612244898 - nodes in this community are weakly interconnected._
 - **Should `shutil` be split into smaller, more focused modules?**
