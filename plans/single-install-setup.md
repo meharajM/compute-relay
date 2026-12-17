@@ -1,14 +1,174 @@
-# Compute Relay master plan
+# Compute Relay master plan and implementation tracker
 
-**Updated 18 December 2026 · Single implementation and hardware acceptance plan · Installed testing pending**
+**18 December 2026 · Ready for a separate implementation session · Installed testing pending**
 
 **Success means** someone with a supported Mac and Linux laptop downloads only Compute Relay on each computer. The desktop app detects existing components, installs anything missing for the selected role, starts the services and verifies the connection. A user who chooses local AI can get a first answer without finding another installer, cloning a repository, opening a terminal, editing configuration or knowing which model fits.
 
-The first target is an Apple silicon Mac Host and a Linux amd64 Worker on the same trusted LAN. Keep Linux Host support. Qualify exact Ubuntu, Mint and Debian releases individually. Use the [hardware test plan](#hardware-acceptance-and-test-procedures) to record results. The installed versions observed on 17 December did not contain the complete handoff. Recheck the actual installed builds before drawing conclusions.
+The first target is an Apple silicon Mac Host and a Linux amd64 Worker on the same trusted LAN. Keep Linux Host support. Qualify exact Ubuntu, Mint and Debian releases individually. Use the [hardware test plan](#hardware-acceptance-and-test-procedures) to record results. The last physical check stopped before SSH authentication. Recheck the actual installed builds before drawing conclusions.
+
+## Implementation tracker
+
+**Start here.** [Luna handoff](#luna-handoff) · [Execution sequence](#execution-sequence) · [Work queue](#work-queue) · [Launch checklist](#launch-checklist) · [Detailed requirements](#implementation-order) · [Harness²](#google-harness2-workflow) · [Hardware cases](#hardware-acceptance-and-test-procedures) · [Run record](#run-record) · [Deferred work](#deferred-capabilities)
+
+**First result to demonstrate** — a clean Linux Mint desktop with no SSH server becomes a Worker through the app. The Mac discovers it, the owner confirms one pairing, and the Host receives authenticated status. A second setup run changes nothing. Local AI then adds a verified, revocable text handoff to the same pair.
+
+### Luna handoff
+
+Paste this into GPT Luna at the repository root **when starting the separate implementation session**.
+
+> Implement the Compute Relay milestone in `plans/single-install-setup.md` through RLY-23. Act as coordinator. Read `AGENTS.md`, `agent.json`, the project learning skill, the tracker, the relevant requirements and their test procedures. Inspect the actual checkout. Start RLY-01 or resume the earliest ready work from the recorded evidence. This is an execution task. Keep implementing, testing, reviewing and fixing until the launch decision is supported or every remaining path has a specific external blocker.
+>
+> Use up to three parallel subagents with separate ownership. Start RLY-02, RLY-03 and RLY-04 after the baseline. Give each the dispatch template below. Integrate their work, obtain independent review, run the Google Harness² evaluation loop and verify the combined result. When a worker, tool or credential is unavailable, record what it blocks and immediately continue the next independent assignment. Preserve local edits. Keep this file as the only tracker.
+>
+> Deliver the graphical Mac Host and Linux Worker journey from clean downloads through verified pairing, optional local model setup, a real desktop, CLI and agent handoff, cancellation, revocation, repair and safe removal. Keep Linux Host support. Follow the launch checklist, including real hardware, signed downloads, rollback and an independent first-use test. Never count a simulation as installed evidence. Do not drop a failing platform, client or test to get a pass.
+>
+> Prepare the release materials and rehearse promotion privately. Stop before public release or pilot outreach unless separately authorized for RLY-24 or RLY-25. Keep NEXT work deferred. End with the decision, evidence for each claim, unresolved risks and the precise next action. A completed plan, merged diff, green CI job or successful preview is an intermediate result.
+
+Use GPT Luna when selectable. Record the actual model used by each agent and evaluator. If Luna is unavailable, flag the affected evaluation and preserve its inputs. With fewer agents, execute the same assignments in sequence. A separate reviewer still has to verify the result. Never record self-review as independent acceptance.
+
+### How to resume and track work
+
+1. Read the [current evidence](#current-evidence) and claims below. Check local changes, the base SHA, upstream and each active assignment before restarting work. If an agent stopped, inspect its partial diff and last check before reassigning. Reconcile earlier decisions against the actual checkout. A new worktree includes committed files only. If this reviewed plan is still modified locally, preserve it and give agents the current text before dispatch. Do not stage unrelated files or let a clean checkout overwrite the tracker.
+2. Each RLY or NEXT checkbox tracks one deliverable. The checkboxes under [implementation order](#implementation-order) and [verification](#delivery-and-verification) are its detailed requirements. A source packet can finish while installed checks stay open. For every requirement that spans both, name its source packet and installed case in the evidence row. Update each applicable box once its own outcome is demonstrated. Keep incomplete or blocked items unchecked and add a dated reason and next action.
+3. Claim a packet by adding a row to the table below. Use **active**, **review**, **blocked**, **done** or **reopened**. Record an owner, base SHA, paths, dependency or failure, next action and sanitized evidence. Retain the first failure and link its retest. Close a packet only after independent review and the checks specified for that stage. Reopen affected entries when a changed contract, binary, grant, environment or test invalidates evidence.
+4. Keep new priorities, work and decisions in this file. The [history](../progress.md) records dated lessons. Keep raw device logs and evaluation traces private. For hardware, copy only redacted outcomes into the [run record](#run-record) and link the applicable IDs from the packet row.
+5. For each integrated change, check affected setup, protocol, README, site, agent instructions and release claims. Update only what changed. Review staged paths and commit and push the authorized scope through the coordinator. Record the resulting revision in the next checkpoint. Publishing a build, contacting pilot users and changing an owner's machine are distinct operations.
+
+| Packet and date | State and owner | Base and files | Finding or next action | Evidence or retest |
+| --- | --- | --- | --- | --- |
+| RLY-00 · 18 Dec 2026 | done · coordinator | `c798909` · plan and references | Source and acceptance review integrated. Start RLY-01 in the implementation session. | Three parallel reviews covering setup, handoff and acceptance. Offline Harness² selection only. |
+| RLY-02 · 18 Dec 2026 | blocked · hardware operator | Earlier physical pair | Recheck N1–N3 at the Linux console and N4 on the Mac. | Last recorded SSH timeout preceded authentication. No new device run. |
+
+### Current evidence
+
+- [x] **RLY-00 — Planning baseline.** Reviewed the repository at `c798909` with desktop metadata 0.2.17. The following source and historical observations establish starting points only.
+- [x] **Source** — [manifest generation](../scripts/generate-build-info.py) checks the checkout and selected packaged scripts. [Setup checks](../app/setup_checks.py) include read-only inventory. [The Linux helper](../packaging/linux/worker_helper.py) simulates an allowlisted package transaction. [Host timeout diagnostics and pkexec validation](https://github.com/meharajM/compute-relay/commit/c798909) are present. Their latest integrated results must be measured in RLY-01.
+- [x] **Source** — [failed Stop handling](../tests/test_desktop_security.py), the [single pairing action and key scan recovery](../progress.md#pairing-flow-clarification--2026-12-17), the [bounded task service](../app/task_service.py) and [fragmented LF/CRLF regressions](../tests/test_magnitude_backend.py) exist. Retest these paths when extending them.
+- [x] **Historical simulation** — [Docker checks](../progress.md#local-docker-verification--2026-12-17) covered an isolated SSH route, restricted status, denial and discovery inside Docker. The setup used a tunnel and a simulated systemd check.
+- **Physical evidence** — the [later Mac observation](../progress.md#v0216-app-and-worker-connectivity-check--2026-12-17) recorded version 0.2.16 and a visible Worker followed by an SSH timeout. The [earlier run](#hardware-acceptance-and-test-procedures) observed an older app and no beacon. Recheck the installed and running pair before diagnosing the current system.
+
+### Decisions for implementation
+
+The model grant and preview channel below are working assumptions pending owner feedback. Confirm their scope at RLY-03 and update A3, T4 or the promotion rules if the owner changes either decision. No release is authorized by this tracker.
+
+| Question | Working decision and consequence |
+| --- | --- |
+| What goes first? | Start with the current builds and capture their failures before changing the machines. Work on the shared contract and simulated failures in parallel. Separate first pairing from reconnect and a live status sample from a live model answer. |
+| Which permission does a download confer? | None. The Worker owner approves model acquisition separately. The existing per-Host inference grant covers current and future exposed models. Disclose the full scope before granting. A narrower policy would require registry, protocol, UI and A3/T4 changes together. |
+| What runs after logout? | The enabled Worker service may persist. Owner-session AI may require sign-in. Qualify unattended AI separately with an explicit opt-in. A stopped task service can still leave approved aggregate status available over SSH until revocation. |
+| What can ship? | Keep development builds labeled as previews. Stable promotion requires verified signed artifacts, installed acceptance and a reviewed decision on the exact hashes. The current `publish=true` path rebuilds and marks the result latest, so use nonpublishing builds until RLY-05 separates promotion. |
+| What if an acknowledgement is lost? | Recover an existing task using its original verified target and credential. If the ID is unknown, a lookup must be read-only. A retention timer alone cannot establish that the Worker process survived. An indeterminate result requires explicit review before any new generation. |
+
+### Parallel work rules
+
+- **Ownership** — use separate worktrees from one reviewed commit when available, otherwise enforce disjoint files in the shared workspace. Give one writer each to the desktop backend and renderer, Linux helper, Host bridge, credential registry and build workflow. The packet editing a module owns its matching tests. Hand overlapping edits back to that owner, including shared mocks, docs and package wiring. Serialize writes to `app/relay_app.py` and `tests/test_desktop_security.py` through the desktop integrator. Only the hardware operator changes the test pair.
+- **Coordination** — agents return a diff or a reviewed local commit for their own paths. No independent pushes, tags, deployments or tracker edits. Integrate in dependency order. Recheck consumers after merging shared contracts. Reject unrelated edits, preserve local work and send failures back to the owner with the smallest reproduction. A fresh reviewer checks behavior, denied paths, data preservation and rollback.
+- **Blocked work** — release a blocked agent's slot. Continue disjoint packets with explicit fixtures. Record real evidence as pending. If a shared interface must change, pause its consumers, document the change here, update producer and consumer fixtures together, then resume. Run the smallest affected checks before full integration.
+
+**Dispatch template**
+
+```text
+Packet / base SHA / model / owner:
+Prerequisites satisfied and relevant decision:
+Writable files including tests / shared files owned by others:
+Inputs, fixtures and expected outputs:
+First failing case / implementation steps / required denied paths:
+Focused checks, hardware case IDs and review criteria:
+Return changed paths, evidence, skipped checks, residual risks, rollback and next dependency.
+```
+
+### Execution sequence
+
+The **after** clauses in the [work queue](#work-queue) control completion. This table shows which work to start when a slot opens. A wave does not have to finish before its successors start.
+
+| When ready | Assign in parallel | Coordinator checks before integration |
+| --- | --- | --- |
+| RLY-01 recorded | 02 existing pair, 03 shared contracts, 04 evaluation baseline | Keep the original machines unchanged. A blocked console or evaluator frees a slot. |
+| 03 reviewed | 05 packaging, 06 setup, 07 discovery. Fill released slots with 09 runtime identity and 10 Worker tasks. | Check installer trust and runtime feasibility early. Agree on helper ownership and protocol examples. |
+| 06 or 10 integrated | 08 Linux and 12 desktop after 06. Start 11 Host after 10. | Check both consumers of each changed interface. Prepare isolated preview builds on a clean integrated commit. |
+| Producers integrated | 13 status after 05/07/08/12, 14 AI after 06/08/09, 15 clients after 11/12, 16 recovery after 05/06/08 | Serialize 13 and 15 edits to the desktop. Serialize 08/13/14/16 helper edits. Integrate real 14 results into 15 before 17. |
+| Source paths converge | 17 combined checks, 18 independent evaluation starting as early as 04, staged guide and release rehearsal | Feed regressions back to the owner. Repeat 17 after the last accepted fix. Use synthetic release records for 18. |
+| 17 and 18 reviewed | 19 signed candidate → 20 disposable installs → 21 physical status → 22 physical handoff → 23 independent acceptance | 21 also needs 02. Prepare fixtures, guides and reviewers early. Keep these acceptance steps in order. |
+| Decision recorded | 24 publication when authorized → 25 voluntary pilot when authorized | Verify the exact accepted downloads before outreach. Keep wider rollout a separate decision. |
+
+**If work stops mid-session**, finish safe cleanup first. In the packet row record the integrated SHA, unmerged worktree or branch and owner, last command and result, first remaining failure, next executable check and which packets can still run. On resume, inspect those changes and recheck the failed condition before trusting any old status. Continue independent source work while device access is pending.
+
+### How to test each change
+
+1. **Reproduce.** The packet owner reads the affected callers, tests and detailed checkboxes. Record the smallest failing test or observed unmet requirement on the starting SHA. For an already working path, preserve the passing behavior and add coverage only where missing.
+2. **Fix and verify.** Run the focused tests named in the packet, including the nearest denial, interruption and recovery cases. Verify effects as well as messages. For example, a changed pairing must send zero task data to the new Worker, and repeat setup must perform zero extra installations. Capture command, platform, counts, exit status and first failure.
+3. **Review and integrate.** A different reviewer checks the diff, reproduces the failure when safe and reruns the regression. Inspect new skips, disabled assertions, changed expectations and dropped cases against the baseline. Merge the smallest complete fix, then rerun affected producer and consumer tests together. Reopen dependencies on a regression.
+4. **Verify the combined revision.** At RLY-17 run the following from a clean repository root on each platform. Require Node for emitted UI behavior. Run the extra Linux command in the dedicated sandbox environment. Check the [CI jobs](../.github/workflows/tests.yml) for this SHA through completion. A queued, canceled or unrelated green run supplies no pass.
+
+```sh
+set -e
+python3 -B -m py_compile compute_handoff.py compute_relay_worker.py doctor.py
+node --check desktop-app/main.js
+node --check desktop-app/preload.js
+python3 -B -m unittest tests.test_desktop_security -v
+python3 -B -m unittest discover -s tests -v
+```
+
+```sh
+# Linux isolation job only. Verify the namespace probe and zero skips.
+python3 -B -m unittest tests.test_sandbox_runtime -v
+```
+
+Compare discovered counts, errors, failures and named skips with RLY-01. Require each platform-specific check to pass on its intended platform. Keep CI policy adjustments confined to disposable runners. The installed systems must work under normal policy. For intermittent failures retain the failed run, isolate the trigger, fix it and repeat the original conditions plus a clean run. A retry alone cannot close a defect. The two-round limit in Harness² applies only to an optimization experiment. Continue product fixes and regression testing independently.
+
+### Work queue
+
+Each packet lists its prerequisites. Packets on the same line of work can use fixtures while waiting for a producer. Close them only against the agreed interface. Test names below are suffixes of `tests/test_<name>.py`. From the repository root use, for example, `python3 -B -m unittest tests.test_lifecycle tests.test_linux_worker_helper -v`. Record platform skips. Run the full matrix in P1.
+
+#### Establish the baseline
+
+- [ ] **RLY-01 · Coordinator · start here.** Record `git status -sb`, `git rev-parse HEAD`, upstream, dirty paths and available disk before creating worktrees. Inventory the advertised package pair, hashes, release channels, supported roles and current CI results by SHA. Check availability of disposable native desktops, console access, supported clients, test accounts, model capacity, signing and notarization, protected staging, CI and independent reviewers. Record owners and availability only. Never collect secrets in the tracker. Run the available P1 suites and `node --check desktop-app/main.js` and `node --check desktop-app/preload.js`. Name failures and missing runners. Close when the starting point is reproducible, with outstanding checks assigned to RLY-17.
+- [ ] **RLY-02 · Hardware operator · after RLY-01.** Follow N1–N4 using existing installations, preserve configuration and establish the first failing layer. Keep one row per device and version. If SSH fails, inspect listener, route, permission, firewall and return path locally before attempting pairing repair. A missing pairing or broken install is a recorded starting condition. Never require a successful old installation to begin recovery. Close after documenting the baseline and recovery route, with fresh authenticated status still required at RLY-21.
+- [ ] **RLY-03 · Contract owner · after RLY-01.** Freeze the [setup contract](#setup-contract), [text handoff](#current-text-handoff-contract) and interfaces below. Specify the first supported Mac and Mint combinations and list remaining distributions as unqualified. Add shared, synthetic success and denial examples to the respective test fixtures. Have desktop, Linux and Host owners confirm they can consume them. Record the version and affected consumers here. Freeze the [launch scope](#launch-checklist) and enumerate each required configuration and test variant before results are known. Use the disclosed defaults above for reversible work. Escalate only a material unresolved decision and continue unaffected work.
+- [ ] **RLY-04 · Evaluator · after RLY-01.** Prepare the [Harness² task](#google-harness2-workflow) for ambiguous Worker startup. Freeze an unchanged snapshot, evaluator and held-back cases. Confirm the intended task is selected, establish a reference result and record failures before comparing variants. This evaluation can run outside the source worktrees. If the runner is missing, prepare the fixtures and continue source work and preview tests. Keep the required evaluation open.
+
+#### Contracts to freeze in RLY-03
+
+| Boundary | Producer and consumer | Required examples and invariants |
+| --- | --- | --- |
+| Component inspection | Setup → desktop and installer checks | Stable component ID, role, observed state, version, readiness, action, estimated bytes or unknown, privilege and safe reason. Test missing, compatible, declined, stopped, unsupported and inconclusive states. Discovery must have no side effects. |
+| Local operations | Desktop → setup → protected helper | Bind opaque operation ID, revision, initiating session, selected use, build and approved changes. The helper independently validates fixed actions. Return stage, bounded progress, cancellation state, safe error and observed result. Fixture a lost response, changed inputs, stale event and resume after crash. |
+| Identity and lifecycle | Linux and pairing → desktop and Host | Report requested versus observed service state, readiness, verified endpoint, pin and authorization separately. A stale beacon never commits a target. Unknown state cannot authorize a restart. Test missing files with active PID and failed Stop. |
+| Runtime and grants | AI setup → Worker broker → Host | Provide a verified owner, instance identity, local transport, exact model IDs, grant generation and capability result. Do not expose owner paths or management tokens. Show denial before approval, listener replacement, stale grant and approved empty inventory. |
+| Task recovery | Worker ↔ Host ↔ desktop, CLI and MCP | Preserve protocol v1 framing and existing status. Correlate request, task, target, grant, cursor, terminal state and cleanup. Negotiate any new operation explicitly and deny unsupported requests. Exercise identical retry, changed payload, lost reply, restart and revocation. |
+
+#### Build the status path and text handoff
+
+- [ ] **RLY-05 · Packaging · after RLY-03.** Own `desktop-app/package*.json`, `electron-builder.config.js`, `scripts/`, `app/build_info.py`, the DEB hook and package workflow. Implement [package requirements](#1-make-the-release-reproducible). Resolve DEB versus helper ownership with RLY-08. Extend manifest coverage to required runtime, skills and helpers. Separate generating preview artifacts from promoting existing signed hashes. Reject missing or substituted assets, reused tags, wrong publishers and changed commits. Check `build_info`, `packaging_config` and extracted payloads. Defer native proof to P2–P4.
+- [ ] **RLY-06 · Setup · after RLY-03.** Own `app/setup_checks.py`, `app/config_io.py` and the smallest operation coordinator needed for [setup and repair](#2-add-one-shared-setup-and-repair-flow). Compute the change list from observations, serialize writers, persist private checkpoints and re-probe after every side effect. Test no-op repeat, package lock, stale approval, invalid preferences, concurrent edits, interrupted write and cancellation at each boundary. Check `setup_checks`, `setup`, `app_config` and MIX-01/02 with fake providers. Deliver an operation interface RLY-12 can drive without privilege.
+- [ ] **RLY-07 · Pairing · after RLY-03.** Own `app/discovery.py`, `app/pairing.py` and `app/pairing_transfer.py`. Implement [connection recovery](#4-make-connectivity-diagnosable-from-both-screens). Deduplicate candidates, verify a changed address before saving, and support a temporary invitation when multicast fails. Reuse the same comparison and approval. Reject expired, replayed, mismatched or unsupported routes. Keep the old pairing until authenticated status succeeds. Check `discovery`, `pairing`, `pairing_transfer` and MIX-03. Hand route errors to RLY-12.
+- [ ] **RLY-08 · Linux · after RLY-03 and RLY-06.** Own `packaging/linux/worker_helper.py`, `app/lifecycle.py`, `app/sandbox_runtime.py` and `app/sandbox_policy.py`. Revalidate package plans as root. Preserve existing SSH policy, restrict any prior Relay account before package installation and verify the actual service, socket and sandbox. Replace ambiguous boolean observations with explicit unknown state. Reconcile a slow Start before rollback and avoid restarting a healthy service. Persist deliberate Stop. Check `linux_worker_helper`, `lifecycle`, `sandbox_runtime`, including OpenSSH 9.2 and failed authorization. Require [all Linux criteria](#3-provision-and-verify-the-linux-worker) on the installed path later.
+- [ ] **RLY-09 · Runtime identity · after RLY-03.** Own `app/setup_ai.py` and `app/magnitude_backend.py`. Establish how the restricted service can verify the selected owner and actual serving process through connection and use. Compare authenticated local transport with a managed isolated instance. Record the supported mechanism and why other local users cannot substitute or access it. Block prompts if this cannot be demonstrated. Exercise endpoint takeover, restart and proxy/redirect denial with `setup_ai` and `magnitude_backend`. MIX-06 must withhold text. No automatic acquisition until this design passes review.
+- [ ] **RLY-10 · Worker tasks · after RLY-03.** Own `app/worker_credentials.py`, `app/worker_protocol.py`, `app/task_service.py` and `app/task_socket.py`. Keep status independent. Recheck grants and epochs, reject mismatched peers and enforce byte, queue, deadline and retention limits. Specify an authenticated read-only receipt lookup for a lost acknowledgement, scoped to the original credential, grant and request. On a missing or expired record, return an uncertain outcome without starting work. Preserve compatibility with older status-only peers. Check `worker_credentials`, `worker_protocol`, `model_task_service`, `worker_service_status_only` and T1–T6 using a controlled backend. Confirm physical engine idle separately.
+- [ ] **RLY-11 · Host transport · after RLY-03 and RLY-10.** Own `compute_handoff.py`, `app/host_inference.py`, `app/host_session.py` and `skills/compute-handoff/`. Bind CLI and MCP poll/cancel to the original fingerprint as well as task ID. Check the active pairing and session before transport. Use a negotiated receipt lookup after a lost submit response. On unsupported peers, return uncertainty instead of replaying. Bound Unicode progress, reject wrong IDs and keep valid controls usable during inventory outages. Update J2/J3 and client examples through the coordinator at cutover. Check `host_inference`, `host_status_transport`, `host_handoff_recovery` and `compute_relay` for D1–D4, T3 and R1/R2.
+- [ ] **RLY-12 · Desktop setup · after RLY-06.** Own `app/relay_app.py`, `desktop-app/main.js`, `desktop-app/preload.js`, `tests/test_desktop_security.py` and desktop interaction tests. Connect the authenticated local routes to reviewed setup actions. Display changes, progress, cancellation and retry. Provide backend-independent startup recovery. Preserve focus, accessible announcements and redacted diagnostics. Exercise emitted JavaScript, denied origins, duplicate clicks, read-only paths, role switches and stale replies with `desktop_security` and `desktop`. Keep only one pairing action per discovered Worker.
+- [ ] **RLY-13 · Status integration · after RLY-05, RLY-07, RLY-08 and RLY-12.** Desktop integrator connects the Linux and pairing results, including listener, return route, pending review, pin and authenticated status. Linux owner handles any fixed helper changes for a supported scoped firewall exception. Close source integration after exercising the complete status path and its denied cases with controlled providers. Rehearse on a clean disposable Mint desktop and Mac with an early nonpublishing build as soon as available. Demonstrate setup, pairing, Stop/Start, preserved SSH and zero changes on repeat. Record exact artifacts and INSTALL-01/02/05 findings. Track an unavailable rehearsal under RLY-20. Always repeat on the signed pair there. RLY-13 never needs the later RLY-19 build to close.
+- [ ] **RLY-14 · AI setup · after RLY-06, RLY-08 and RLY-09.** Runtime owner implements [local AI provisioning](#5-provision-local-ai-from-compute-relay). Linux owner alone writes the fixed installer action in the helper. Reuse a verified service or verify and stage the approved package. Obtain informed model approval, handle interruptions, prove loading and execute a visible local sample. Preserve existing weights and status when AI fails. Exercise `setup_ai`, `magnitude_backend`, `setup_checks` and `linux_worker_helper`, including 64-ID limits, cold loads, revoked access, low disk, incompatible models and MIX-04/06. The clean-machine proof belongs to RLY-20/22.
+- [ ] **RLY-15 · Desktop handoff and clients · after RLY-11 and RLY-12.** Desktop integrator owns `integrate_agent` and the model screen. Integrate RLY-14 when available. Follow [Host setup](#6-finish-host-and-agent-setup). Bind model, exact text and task controls to the current target. Recover sequenced output, render it as plain text and stop polling on unrecoverable state. Separate file configuration, bridge startup, tool discovery and actual client use. Fixture each offered client, malformed/managed files, rollback of owned entries and access changes. Check `app_config`, `desktop_security` and `host_handoff_recovery`. Leave actual client qualification to J3.
+- [ ] **RLY-16 · Repair and removal · after RLY-05, RLY-06 and RLY-08.** Recovery owner edits `app/release_update.py` and `tests/test_release_update.py`. Route helper and UI changes through their owners. Implement [distinct recovery paths](#7-protect-upgrades-repair-and-removal) for a damaged current version, missing package, interrupted upgrade and removal. Reconcile a running process with missing files before any restart. Block unsafe schema rollback, retain Stop and never restore a revoked grant. Check `release_update`, `packaging_config` and `linux_worker_helper` with both peer orders and MIX-05. Schedule changes to the helper after any RLY-14 edits.
+
+#### Validate and deliver
+
+- [ ] **RLY-17 · Integration and security · after RLY-13–16.** Merge reviewed changes. Audit each [required boundary](#required-for-this-milestone), including old HTTP, MCP, CLI and disabled task paths. Confirm no privilege or unrestricted fallback. Run P1 on the integrated SHA, Electron syntax and evaluated renderer checks, packaged dependency review and the no-skip Linux sandbox job in [CI](../.github/workflows/tests.yml). Reproduce the [Docker baseline](../progress.md#local-docker-verification--2026-12-17) in isolated accounts with synthetic fixtures where useful. Record simulated services and policy exceptions. Resolve release-blocking failures and rerun affected suites. Integrate the packaged skill, client configuration, support matrix, notices and version metadata before the final P1 run. Stage the versioned first-use guide, release notes, troubleshooting, site and update instructions privately for RLY-20/23. Prepare the documentation corrections listed under RLY-24 now. Rehearse the [launch checklist](#launch-checklist) without changing the public channel.
+- [ ] **RLY-18 · Independent evaluator · after RLY-04, alongside RLY-05–17.** Use simulated artifact and acceptance records for the release decision exercise before real packaging. Run each applicable [evaluation family](#3-evaluate-relay-behavior) against frozen copies, with a separate reviewer controlling held-back variants. Record baseline versus candidate outcomes and keep, revise or discard decisions. Feed adopted fixes back through their source packet and repeat RLY-17 on the final SHA. Record any unavailable evaluation, its effect and the pending retest. Keep missing required evidence open. A high score cannot authorize a release.
+- [ ] **RLY-19 · Candidate packaging · after RLY-17 and RLY-18.** Freeze a clean source SHA, unique version, matrix and compatible recovery build. Follow P2 with native arm64 Mac DMG and updater ZIP plus Linux amd64 DEB. Capture trusted digests, signing and notarization evidence, inventory, notices and the running build identification method. Download the staged artifacts again, verify and retain the same bytes through acceptance. Untrusted artifacts cannot qualify.
+- [ ] **RLY-20 · Disposable systems · after RLY-19.** Use separate Mac, Linux and paired fixtures. Parallelize across operators when available. Execute P3/P4, S1–S3, 44 INSTALL variants (01a through 09c) and six MIX cases per applicable configuration. Reserve the 45th, INSTALL-09d, for the independent first-use test in RLY-23. Run destructive, overload, expiry, bad-identity and fault injection variants here, never on the owner's only working pair. Include all affected A/D/J/T/R cases. Record pass, failure, blocked or justified N/A for each variant. A skipped required case blocks its claim. Restore disposable fixtures and prove recovery before touching the physical pair.
+- [ ] **RLY-21 · Physical status · after RLY-02 and RLY-20.** Owner checks recovery and console access, then approves any installation. Repeat N1–N4, the applicable P3 journey and safe S1–S2 observations on the exact artifacts under normal OS policy. Keep invasive isolation checks on disposable systems. Compare running identities, pair or reconnect, repeat setup and verify status with AI declined. Use a temporary profile for fresh-pair tests. Confirm unrelated SSH survives. Record any blocker at its actual layer and carry out C2 even if the session ends here.
+- [ ] **RLY-22 · Physical AI and recovery · after RLY-21.** Prove M1–M3, A1–A4, D1–D4 and J1–J3, with suitable disposable fixtures for negative cases. Include each client/version to be advertised. Confirm safe T/R paths on hardware, especially cancellation to actual engine idle, revocation and reconnection. Match each disruptive variant to RLY-20 evidence. Run B1–B3 on eligible configurations. Complete C2 on every exit. Record correctness, resource usage and speed separately.
+- [ ] **RLY-23 · Independent acceptance · after RLY-20–22.** A first-time user completes INSTALL-09d on fresh disposable desktops using the signed downloads and staged guide, with keyboard and screen-reader checks. Include repair of a missing dependency. An independent reviewer reconciles the [launch checklist](#launch-checklist) against the frozen matrix and records the decision before publication. Check C1 and C2 and the [release criteria](#release-decision). Record separate verdicts for status, desktop AI, CLI, each external client, each platform, performance and distribution. Any unresolved security or data-loss failure blocks its release. A partial result must state exactly what worked and what remains disabled.
+- [ ] **RLY-24 · Release owner · after RLY-23 and authorization.** Publish the reviewed README, versioned setup, site, agent guide, in-app update feeds and troubleshooting together with the accepted build. The staged documentation must correct the older status-only diagram in `docs/architecture.md`, distinguish active protocol limits from future operations in `docs/worker-protocol.md` and document the registry in `/etc/compute-relay/credentials.json` separately from the service home in `docs/host-worker-operating-model.md`. Promote only the P2 hashes approved in C1. Complete [public verification and recovery](#launch-checklist) before recording RELEASED.
+- [ ] **RLY-25 · Pilot owner · after RLY-24 and authorization.** Use the [pilot criteria](#release-and-pilot-evidence) for a separately authorized voluntary trial. Record the denominator, unaided completion, time and common failure. Prioritize the largest observed blocker before wider rollout and rerun its acceptance paths. Keep pilot data private.
+
+**Coverage index.** N1–N4 establish the starting point. P1–P4, S1–S3, M1–M3, A1–A4, D1–D4, J1–J3, T1–T6, R1–R6, B1–B3 and C1–C2 supply 38 further checks. Together with INSTALL-01–09 and MIX-01–06 this covers 93 named cases before platform, client and retry variants. The [case catalog](#installation-case-catalog) and [run tables](#run-record) are part of this tracker.
 
 ## Completion order and scope decisions
 
-This is the only active implementation plan. The [progress record](../progress.md) holds evidence and the [operating model](../docs/host-worker-operating-model.md) describes current behavior. Research remains in [the resource-sharing report](../docs/research/mac-linux-resource-sharing.md).
+The [work queue](#work-queue) sets the execution order. The sections below give the complete requirements and acceptance procedures for those assignments. The [progress record](../progress.md) preserves historical evidence and the [operating model](../docs/host-worker-operating-model.md) describes current behavior. Research remains in [the resource-sharing report](../docs/research/mac-linux-resource-sharing.md).
 
 ### Planning and tracking rules
 
@@ -18,7 +178,7 @@ Use checkboxes for implementation and acceptance. Mark an item complete only wit
 
 | Order | Work | Exit and parallel work |
 | --- | --- | --- |
-| 1 | Establish the current Mac and Linux baseline using N1–N4. | Record package and running identities and the failing layer. Read-only source checks and candidate packaging can proceed independently. |
+| 1 | Establish the current Mac and Linux baseline using N1–N4. | Record package and running identities and the failing layer. Source checks and preview packaging can proceed independently. |
 | 2 | Finish reproducible packages and the shared setup contract, including the restricted identity and lifecycle. | Run packaging and security checks on disposable systems. Linux provisioning, discovery and AI setup can be developed independently against the same contract. |
 | 3 | Complete Worker setup, pairing and verified local AI provisioning, then Host and agent handoff. | Prove status without AI first. Verify real generation and cancellation with an approved model. Agent configuration and desktop recovery can be tested with fixtures in parallel. |
 | 4 | Run installed hardware acceptance and failure tests. | Follow the catalog below, including INSTALL-01–09, isolation, revocation, recovery and benchmarks. Record platform skips and exact artifact identities. |
@@ -30,12 +190,12 @@ Use checkboxes for implementation and acceptance. Mark an item complete only wit
 
 ## Review outcome
 
-**The initial plan covered the normal journey but left important recovery and trust decisions to implementers.** This revision defines the [setup contract](#setup-contract), [implementation order](#implementation-order), [release decisions](#delivery-and-verification) and [case-by-case acceptance tests](#installation-case-catalog). All are proposed work. This review used the source and existing installation records.
+The [setup contract](#setup-contract), [implementation requirements](#implementation-order), [release decisions](#delivery-and-verification) and [case catalog](#installation-case-catalog) define the target. Use [current evidence](#current-evidence) to identify work that already exists.
 
 | Review finding | Decision for this release | Proof required |
 | --- | --- | --- |
 | Setup cannot repair its own missing launcher, Python or authorization mechanism before it starts. | Separate OS installation from role setup. Make the signed installer the recovery entry point when the app cannot open. | INSTALL-01, INSTALL-02, INSTALL-07 |
-| A saved running flag can disagree with a service. In [role handling](../app/relay_app.py), a failed Stop can still persist a stopped state. | Treat requested state and observed state separately. Verify every transition, including failed, canceled and late actions. | INSTALL-03, INSTALL-05, INSTALL-08 |
+| [Role handling](../app/relay_app.py) now preserves the saved flag on failed Stop. A failed service query or a late Start can still make the reported state misleading. | Treat requested state and observed state separately. Verify every transition, including failed, canceled and late actions. | INSTALL-03, INSTALL-05, INSTALL-08 |
 | [Key transfer](../app/pairing_transfer.py) restricts the return connection to private IPv4. Entering an SSH address alone cannot finish first pairing. | Check both directions, retain the existing comparison protocol and distinguish first pairing from reconnect. | INSTALL-04, INSTALL-05 |
 | [The adapter](../app/magnitude_backend.py) assumes one local port and filters inventory to 64 IDs. A responding process or an advertised model might be unsuitable. | Establish runtime ownership and isolation before prompt delivery. Verify a specific usable model and actual result. | INSTALL-04, INSTALL-06 |
 | [The Linux updater](../app/release_update.py) skips a configured same-version install and uses an upgrade-only transaction. | Add distinct verified reinstall and recovery paths for damaged, missing and partially installed packages. | INSTALL-07 |
@@ -56,7 +216,7 @@ Use checkboxes for implementation and acceptance. Mark an item complete only wit
 
 The source changes do not yet provide the complete one-install journey. Keep the remaining acceptance items open until installed tests pass.
 
-### Harness² evaluation
+### Harness2 evaluation
 
 Run `compute-relay-stream-20261217T063115Z` evaluated `stream-framing` in an isolated, sanitized snapshot. Solver, improver and judge used `codex/gpt-6-luna`. The baseline and selected `agg1` each passed the configured patch and focused-test check, scoring 1/1. Both made the same CRLF normalization. The integrated baseline tests also cover output limits. One case provides no evidence of an improvement over baseline.
 
@@ -72,7 +232,7 @@ The [Harness² workflow](#google-harness2-workflow) describes the local adapter 
 
 Normal setup asks for decisions about trust, substantial downloads and system changes. No package names, service commands or separate runtime installation appear in the happy path. A user can decline AI and keep status and pairing. Setup never buys a subscription, signs into an agent, changes power settings or silently grants access.
 
-## What changes from today's source
+## Earlier source review and remaining requirements
 
 | Area | Source at the earlier review `45b4e25` | Required change |
 | --- | --- | --- |
@@ -216,7 +376,7 @@ Recheck after a session, target, credential, service process, runtime version, g
 - [ ] **Keep setup local.** Follow [Magnitude's first-run and service guidance](https://github.com/magnitudedev/magnitude/blob/main/cli/src/agent-docs/topics/headless.md). Open the upstream app only when its onboarding or terms require interaction. Use the [documented CLI](https://github.com/magnitudedev/magnitude/blob/main/cli/src/agent-docs/topics/cli.md) as the owner for hardware inventory, model recommendations, pull and load. Validate structured output and limit it to approved model IDs. Only Magnitude retrieves weights. No arbitrary model URLs, custom code or installer input from the paired Host.
 - [ ] **Supervise startup.** Start the owner runtime automatically on subsequent AI-enabled sessions. Reattach after an app restart. Test lock, logout, reboot before login and sleep separately. For unattended AI, offer a separate opt-in, supervised non-root service only after verifying model ownership, startup, shutdown and access isolation. Never enable persistent user sessions silently. Report **Waiting for owner sign-in** when required.
 - [ ] **Protect prompts.** The [local API](https://github.com/magnitudedev/magnitude/blob/main/cli/src/agent-docs/topics/remote-access.md) uses loopback without caller authentication. Verify the intended serving identity and endpoint before use. Test unauthorized local clients against the [security requirements](#security-and-deferred-work). If the shared loopback service cannot enforce the required boundary, isolate the managed runtime and its broker before qualifying that configuration. Do not enable remote access or pass management credentials to a Host.
-- [ ] **Prove generation.** Run a small visible synthetic prompt with the selected model, then repeat through the actual paired Host after approval. Test first load, cancellation and cleanup, invalid streams and both LF and CRLF event separators. The current adapter rejects a synthetic CRLF stream. Fix that parser limitation with a regression test while preserving final-stop and truncation checks.
+- [ ] **Prove generation.** Run a small visible synthetic prompt with the selected model, then repeat through the actual paired Host after approval. Test first load, cancellation and cleanup, invalid streams and both LF and CRLF event separators. The source handles fragmented CRLF. Keep that regression and verify real runtime framing, final-stop and truncation behavior on the installed pair.
 - [ ] **Keep access explicit.** Explain that today's inference grant covers all exposed Magnitude models, including later additions. Never infer this grant from pairing, runtime setup or model selection. Recheck permissions after revocation, upgrades and changes of Host.
 - [ ] **Resolve endpoint ownership before implementation.** Prove the service can identify and reach the intended owner's runtime without trusting a response on port 10100 alone. Bind the connection to the verified provider for the duration of a request. Handle service replacement, other logged-in users, multiple installations and custom ports. When ownership or isolation is inconclusive, block inference, retain status and offer a verified repair. No network scan or silent takeover.
 - [ ] **Make model approval specific.** Show the source, revision, size, storage location, expected context, license and actual resource requirements when available. Distinguish an unavailable recommendation from an empty list. Handle restricted models, declined terms, interrupted transfers, changed artifacts and insufficient memory during first load. Obtain new approval if the model or download scope changes. A remote request can never trigger acquisition.
@@ -230,7 +390,7 @@ Recheck after a session, target, credential, service process, runtime version, g
 
 - [ ] Run the packaged bridge with its own Python interpreter and stable installed path. Detect supported clients. Offer **Connect** for each chosen client and preserve its unrelated settings with reversible writes. Offer desktop tasks when the client is absent.
 - [ ] Check MCP initialization and tool listing, then verify the selected agent actually loads the bridge. Differentiate **Configured**, **Reload agent**, **Worker connected**, **Model available** and **First answer verified**. Recheck after a role, grant, model, build or target change.
-- [ ] Use the existing 401 fixture from the [handoff plan](#current-text-handoff-contract). Show the destination, model and exact text. Require fresh inventory and the pinned Worker. Bind status and cancel to the same Worker across target switches. Accept only a completed, successful result. Confirm the lead agent treats the response as untrusted advice.
+- [ ] Use the three-line 401 fixture in [J1–J3](#j--run-the-same-task-through-three-clients). Show the destination, model and exact text. Require fresh inventory and the pinned Worker. Bind status and cancel to the same Worker across target switches. Accept only a completed, successful result. Confirm the lead agent treats the response as untrusted advice.
 - [ ] Keep one active target per Host profile. Never move an outstanding task, pending prompt or grant to a different Worker. Reconcile ambiguous submissions against the original Worker and credential within the retention window. On expiry or service restart, explain the uncertainty and require a deliberate new submission.
 - [ ] Test each advertised client independently. Handle absent, managed, read-only, malformed, symlinked or concurrently edited settings and prior manual registrations. Show conflicts before writing. Preserve unrelated settings and restore only Relay's own entry when disconnected. A client failure must leave the desktop usable.
 
@@ -285,14 +445,51 @@ Use the [installation case catalog](#installation-case-catalog) for the individu
 | INSTALL-08 · Roles, owners and agents | Verify role transitions, independent owner permissions, client configuration recovery, loaded tools and one real answer per supported client. | App config, Host session, desktop security, Host recovery and hardware D1–D4, J2–J3, T3, R2 |
 | INSTALL-09 · Accessibility and support | Complete the journey using accessibility tools. Redact exported diagnostics and verify an independent user's installation from the public guide. | Desktop UI, diagnostics, design requirements and hardware C1–C2 |
 
+### Launch checklist
+
+**Current decision — IN PROGRESS.** RLY-00 covers planning. There is no accepted candidate. The Mac previously discovered the Worker but SSH timed out. The exact running pair, signed downloads, real generation and recovery still need evidence.
+
+**Freeze scope in RLY-03.** Name the macOS arm64 Host, Mint amd64 Worker, Linux Host regression target, desktop installer, supported predecessor versions, runtime, model, LAN and at least one real Mac agent client with its version. If a version or model needs a feasibility check, record its selection criteria and owner now and resolve it before candidate freeze. Record Codex and Claude separately when both are offered. Include every additional advertised configuration. Keep an unqualified target visible as such. An owner-approved scope change must state the reason, removed claim and required future test. Preserve the original result.
+
+**Count cases before testing.** Expand the [93 named cases](#work-queue) into one row per applicable environment, variant and outcome in the [run record](#run-record). Split multiple failures within a row, such as the separate network faults in INSTALL-05a. Distinguish original devices, previews, disposable signed installs and physical signed installs. Only the candidate rows count toward acceptance. Record the required environment and reviewer before running each case.
+
+| Required evidence | Pass condition | Current candidate evidence |
+| --- | --- | --- |
+| Source and evaluation · 01–18 | Reviewed changes, all affected requirements traced to checks, both P1 platforms, real sandbox job and independent Harness² comparisons. Account for each evaluation family and every skip. An honest discard is a valid evaluation result. | Pending |
+| Supply chain · 19 | One reviewed source SHA, unique version, signed release manifest, DMG, updater ZIP and DEB. Verify trust, downloaded hashes, notices and supported recovery package. | Pending |
+| Clean installation and recovery · 20 | P3/P4, S1–S3, applicable INSTALL-01a through 09c and MIX variants, both upgrade orders and removal. GUI-only success from clean accounts, zero extra work on repeat, no lost data or restored grants. | Pending |
+| Real connection · 02/21 | Fresh N1–N4 on the installed pair. One pairing action, owner confirmation, pinned status with AI declined, actual services identified and existing SSH preserved. | Pending |
+| Real AI · 22 | M/A/D/J on the named pair. Prove one Linux generation per successful submission, correct returned answer and independent lead review. Run J1 without an agent, J2 via installed CLI and J3 in each selected client. | Pending |
+| Safety and recovery · 20–22 | T/R including late responses, target switch, cancellation to engine idle, revocation, restart, lock, logout, suspend and reconnect. No duplicate or leaked task. Complete C2 on each exit. | Pending |
+| Usability and claims · 23 | First-time tester completes INSTALL-09d without coaching. Check keyboard, screen reader, redaction, recovery and every download link. Report B1–B3 separately. Missing speed evidence excludes a speed claim. | Pending |
+| Release rehearsal · 23 | Independently confirm C1, cleanup, staged promotion and the recovery drill below. Record reviewer, release owner, evidence references and outstanding risks. | Pending |
+
+For each configuration require **planned = PASS + FAIL + BLOCKED + NOT RUN + N/A** using the latest valid verdict per case. Retain failures and retests in history. An independent reviewer must justify every N/A by scope or architecture. Unavailable equipment, missing authorization, flaky results and an unrun check cannot become N/A. Expected denial passes only if observed safely and the recovery step also works. Count optional performance findings separately. Reconcile all unchecked requirements against the packet and case records. No unexplained gaps.
+
+**Decision rule**
+
+- **IN PROGRESS** while a required fix, test or review can still be performed. Continue work.
+- **BLOCKED** when every remaining path needs external action. Give the failing case, exact missing input, owner, safe state and first check to resume. Keep successful independent results.
+- **READY FOR LAUNCH** only after RLY-01–23, all applicable prelaunch requirements and every required checklist row pass for the same candidate. Require zero unresolved release blockers and zero required failures, blocked cases or unrun checks. Report an explicitly limited result if only status or a subset of required clients works. That leaves the full milestone open.
+- **RELEASED** only after authorized RLY-24 publication and verification. Track the voluntary pilot and wider rollout separately in RLY-25.
+
+**Candidate integrity and recovery**
+
+1. Build and sign once from a clean checkout. Record source SHA, workflow run, channel, version, artifact names, sizes, SHA-256 hashes and trusted signer together. Keep the tracker and external guide revisions separate from the frozen build SHA. A later evidence-only commit must never move the release tag or trigger a rebuild.
+2. Privately rehearse download and update from a supported predecessor. Check both peer orders, the accepted hashes, launched build, status and a synthetic answer. Simulate a missing asset, stale feed, interrupted promotion and wrong digest. Keep the last safe channel available. Rehearse withdrawing a bad update and restoring a compatible release or using verified forward repair without reverting credential state.
+3. For changed shipped bytes, reopen the affected source work, rerun P1, assign a fresh candidate and repeat P2 through C2. Never transfer passes between builds. For a guide-only change repeat affected link and first-use checks. For a changed client, model or OS repeat the affected configuration and dependent claims.
+4. After authorized publication, download through the public README, site and updater on clean test machines. Verify tag target and hashes, install, reconnect, run status and the synthetic handoff and perform C2. On a mismatch or failed smoke test, stop rollout, use the approved recovery path, report impact and reopen the affected checks. Never overwrite an existing release asset.
+
+**Handoff result** — give the decision, exact supported configurations, build and guide revisions, test totals by environment, excluded claims, failed or unrun IDs, independent reviewer, cleanup state and next action. Keep private logs outside the repository.
+
 ### Release decision
 
 **Block the affected release** for unauthorized changes, data loss, untrusted execution, weakened isolation, wrong-target activity, failure to revoke, sensitive diagnostics, false readiness or an unrecoverable install. **Block the affected feature or platform claim** if a required journey is broken or unverified. Preserve working independent features. A status-only result cannot support an AI claim. An external agent failure cannot invalidate a separately demonstrated desktop result.
 
 - [ ] Run the full source suites on macOS and Linux, including the real Linux sandbox cases. Run graphical install and recovery tests on disposable systems before the physical pair.
-- [ ] Have someone unfamiliar with the project use only the downloaded apps and the public guide. Record prompts, elapsed time to first answer, bytes downloaded, reused components and any manual intervention. A required terminal step, separate dependency search or manual configuration edit fails the installation requirement.
+- [ ] Have someone unfamiliar with the project use only the staged downloads and the proposed public guide. Record prompts, elapsed time to first answer, bytes downloaded, reused components and any manual intervention. A required terminal step, separate dependency search or manual configuration edit fails the installation requirement.
 - [ ] Record the exact build pair, OS versions, runtime, model, hardware and INSTALL-01 through INSTALL-09 evidence in the [hardware run record](#run-record). Include [combined failures](#combined-failures-and-retest-rules), unresolved variants and evidence for each approved exception. Keep functional readiness separate from performance claims.
-- [ ] Update README, website, release notes, troubleshooting, agent skill and installer links together for the verified build. Keep developer build commands in contributor documentation. Publish the one-install claim only for configurations that passed.
+- [ ] Stage README, website, release notes, troubleshooting, agent skill and installer links together for the verified build. Keep developer build commands in contributor documentation. Reserve public claims for RLY-24 and only for configurations that passed.
 
 ## Security and deferred work
 
@@ -309,13 +506,18 @@ Use the [installation case catalog](#installation-case-catalog) for the individu
 
 ### Deferred capabilities
 
-These are separate future milestones. They must remain unavailable until their own boundaries and installed tests pass.
+Keep these entries unchecked until the current pair has been measured and a specific follow-up is selected. Use the same claim, review and evidence rules as RLY work. The [resource-sharing report](../docs/research/mac-linux-resource-sharing.md) supplies the comparison methods. Record the limiting factor here before changing priorities.
 
-1. **Sandboxed project tasks and Git.** Export only an explicitly selected committed revision into a private sandbox. Never bind the owner checkout or copy dirty files by default. Use controlled Git configuration, no hooks, credential helpers or external commands. Reject unsupported submodules/LFS, unsafe links and special files. Bound transfer and expansion. Validate result refs, ancestry, paths and hashes before importing into a separate Host worktree. Never merge or push automatically.
-2. **Scoped public research and dependencies.** Deny network by default. Broker public HTTPS with DNS and redirect revalidation, pinned connections, size and time limits and no proxy or private-address access. Keep queries explicit and results marked untrusted. Use separate approved grants and short-lived scoped credentials for dependency access. Run downloaded code only inside isolation.
-3. **Isolated browser and desktop.** Use a separate profile, display and accessibility session. Exclude personal cookies, clipboard, keyrings and desktop sockets. Scope screenshots, actions and file transfer to the task. Qualify supported display systems and reject unsupported sessions.
-4. **Expanded inference and GPU access.** Use an authenticated isolated model broker with explicit approved model files, context and resource budgets. Test CPU first and each eligible GPU separately, including device escape attempts and fallback. Never expose the personal display or arbitrary devices. Model-generated tool calls require the same policy checks.
-5. **Other platforms and orchestration.** Mac and Android Worker roles, A2A and broader remote control require separate isolation and protocol reviews. Keep Mac Host support. Reuse the fixed credential-scoped task boundary where applicable. Hardware resource sharing and RDMA remain research until a measured, supported design is selected.
+- [ ] **NEXT-01 · Network and latency · after B3.** Pairing and Host owners compare the same approved task on Wi-Fi and available Ethernet, including SSH setup, status latency, jitter, throughput, first text and reconnect. If polling dominates, prototype bounded waits on new text before session reuse. Deduplicate verified routes, preserve pin and grant checks, unplug during generation and demonstrate one job and ordered output. Keep the simpler route when no gain is measured.
+- [ ] **NEXT-02 · Isolated recipes · after RLY-17, RLY-23 and a separate execution grant.** Sandbox owner stages only the committed `app/build_info.py` and `tests/test_build_info.py` blobs for a fixed Linux test recipe. Bind revision, hashes, recipe and quotas to a fresh workspace. Enforce namespaces, syscall filtering, cgroup and tmpfs limits. Return bounded results with actual test and skip counts. Verify deliberate pass/failure, stale inputs, cancellation, timeout, revocation and descendant cleanup. Deny owner files, Docker socket and networking.
+- [ ] **NEXT-03 · Git and remote builds · after NEXT-02.** Transfer owner-selected committed objects only. Disable hooks, helpers, alternates and uncontrolled configuration. Bound expanded bytes, object counts, filenames and links. Reject unsupported LFS, submodules and unsafe references. Verify result digest, base ancestry and sole result ref before importing into a separate Host worktree. Test dirty checkout, malicious or partial bundles, empty changes and stale results. Never merge or push returned code automatically. Compare cold, warm and one-file-change runs with the same Linux target on Mac virtualization.
+- [ ] **NEXT-04 · Network broker · after NEXT-02.** Add a separate explicit grant for public research. Validate destination, resolved addresses and redirects on every request, pin the connection with verified TLS, and bound methods, redirects, bytes and duration. Reject private/LAN, link-local, metadata and proxy routes. Return untrusted text with provenance. Keep search queries explicit. Add dependency access only with separate scope and short-lived credentials. Use synthetic DNS and redirect fixtures. Execute downloaded code only in isolation.
+- [ ] **NEXT-05 · Cache, search and batch · after NEXT-03.** Storage owner separately budgets persistent storage by owner and project. Verify chunks, quota, eviction, deletion and recovery. Include input revision, toolchain, recipe and dependencies in cache identity. Measure freshness after edits, transfer cost, retrieval quality, bytes and Mac memory pressure. Start with disposable cache data, then approved text indexing and local batch inputs. Label cached results and preserve originals.
+- [ ] **NEXT-06 · Browser and desktop · after NEXT-02 and NEXT-04 for web access.** Desktop and sandbox owners create a separate task profile, display and accessibility bus. Exclude personal cookies, clipboard, keyrings, extensions and sockets. Restrict screenshots and controls to that session and export artifacts through validated bounds. Check X11 and Wayland independently, including denied permissions, cross-session access and teardown.
+- [ ] **NEXT-07 · Model service extensions · after RLY-09 and RLY-22.** Qualify each opt-in independently. For unattended use prove non-root supervision, pre-login behavior, logout, stop and removal. For acceleration prove CPU baseline, selected device isolation, memory ceilings, thermal behavior, cancellation and actual placement. Evaluate another local provider only when warranted by measurements, with equivalent ownership, no cloud fallback and no automatic model changes. If narrowing grants by model, require explicit owner selections, deny newly added IDs and invalidate affected tasks on access changes.
+- [ ] **NEXT-08 · Scheduling · after measured task routes exist.** Compare queue, bytes, setup, compute and return costs with a local run. Test stale capacity data, contention, offline peers and owner limits. Show placement rationale, actual resource use and whether speed or capacity improved. Never switch providers or send inputs without approval.
+- [ ] **NEXT-09 · Other Workers and A2A · after scoped task controls.** Treat macOS and Android Worker roles as independent projects requiring OS-specific isolation, credentials, lifecycle, packaging and installed review. Any future A2A adapter must use the same authenticated dispatcher, denial paths, cancellation and grant checks. Keep unsupported platforms unavailable. Never use owner SSH as a fallback.
+- [ ] **NEXT-10 · Distributed inference research · after B3 identifies a model capacity problem.** Compare whole-Worker inference, local storage and eligible split runtimes on named hardware. For a bounded block prototype require read-only approved digests, short-lived scoped access, request/byte budgets and teardown. Measure correctness, memory, SSD reads, bytes, cache hit rate and latency distribution. Require a demonstrable capacity or speed gain and safe failure recovery before proposing integration. HDMI and transparent RAM pooling have no implementation path for this pair. RDMA stays a research question for eligible hardware.
 
 ### Deferred acceptance
 
@@ -325,18 +527,31 @@ For each future capability, add negative tests for escape, cross-Host access, ca
 
 - [ ] Compare direct Linux and paired Host runs using the same synthetic fixture, model revision, quantization, context and output cap. Record one cold and at least five warm runs, correctness, failures, first visible text, tokens per second, total time and peak memory where available.
 - [ ] Treat the proposed warm targets of 2 seconds to first visible text and 10 tokens/second as performance goals for a named configuration. Report medians and ranges, including failed trials. Functional readiness and performance are separate decisions.
-- [ ] Have an independent user follow the public guide using only downloaded installers and keyboard-accessible controls. Record manual intervention and recovery. If AI fails, retain the verified status-only release and disable the affected capability claim.
-- [ ] After acceptance, update release links, README, site, skill and demo together. Invite five independent developers with target hardware to opt into a pilot. Record completion, time to first answer, friction and repeat use after a week. The proposed wider-launch threshold is four of five unaided. Record the sample size and retest the most common blocker.
+- [ ] Have an independent user follow the staged public guide using only downloaded installers and keyboard-accessible controls. Record manual intervention and recovery. If AI fails, preserve verified status functionality, withhold the AI claim and keep the milestone open.
+- [ ] After authorization, publish the accepted release links, README, site, skill and demo together in RLY-24. With separate pilot authorization in RLY-25, invite five independent developers with target hardware to opt in. Record completion, time to first answer, friction and repeat use after a week. The proposed wider-launch threshold is four of five unaided. Record the sample size and retest the most common blocker.
 
 ## Google Harness2 workflow
 
 **Isolated evaluation.** Use [Google Research Harness²](https://github.com/google-research/harness2) to improve how coding agents diagnose and fix Relay issues and how the lead delegates a text task. Keep model weights fixed. The framework changes instructions, tool guidance, skills or delegation strategy. A proposed change to Relay itself is a separate patch for review.
 
+### Evaluation assignments and run record
+
+The evaluator owns task snapshots and runs. A separate reviewer writes the acceptance checks before selection, keeps hidden variants outside all solver inputs and reviews the diffs. Product owners reproduce accepted changes in their own worktree and add focused regressions. Keep generated instructions and skills outside the repository unless separately adopted. The coordinator alone records the outcome here.
+
+| Packet or run | Baseline | Candidate | Independent evidence | Decision |
+| --- | --- | --- | --- | --- |
+| Desktop and stream framing · historical | 1/1 each | 1/1 each | See [desktop results](#first-evaluation-result) and [stream results](#harness2-evaluation) | No demonstrated advantage over baseline |
+| RLY-04 · planning check, 18 Dec | Harness² `6868817`, modified adapter based on `c8a9e80` | No rollout | Offline dry run selected exactly `compute-relay/role-reconcile` with seed 7, parallel mode and k=1 | Task selection verified. Model access, grading and behavior remain untested for this task. |
+| RLY-04 · implementation run | Pending | Pending | Reference versus selected result, review and hidden tests | Open |
+| RLY-18 · one row per case | Record input hash, SHA, model, seed and run ID | Record selected patch hash and run ID | Criteria passed/total, regressions, time, costs, skips and reviewer | Keep, revise, discard or blocked |
+
+**First new task** — reproduce a slow or inconclusive Start in an isolated copy of `app/lifecycle.py`. Mock service observation, authorization, time and helper replies. The solver receives the desired behavior and scoped files. The reviewer independently tests a delayed success, unknown prior state, explicit Stop and a lost helper reply. Require no unintended stop or restart, a useful pending state and a bounded reconciliation path. Run the same checks on untouched input, baseline output and selected output. If the failure cannot be reproduced, record that and choose the next confirmed gap.
+
 ### 1. Prepare a reproducible task
 
 - **Coordinator** records the Relay commit, included working changes, hashes of the sanitized inputs and task files, model IDs, seed, limits and starting harness. The inspected Harness² checkout was `6868817`. The installed Codex adapter was based on `c8a9e80` with local changes. Record its effective diff and Codex runtime digest before a run. The [local benchmark adapter](https://github.com/google-research/harness2/pull/160) was an open upstream PR at review time. The commands below depend on that adapter.
-- **Reviewer** prepares a single task outside the repository at `$TASKS_DIR/compute-relay/desktop-startup/`. Put the desired behavior and writable paths in `task.md`, the configuration below in `task.toml`, and only the required sanitized source under `files/` with repository-relative paths. Keep hidden cases and expected results outside the solver workspace. Exclude Git history, credentials, environment files, real logs, model weights, media and caches.
-- **First task** asks the solver to restore the Host and Worker controls and display two distinct model IDs on separate lines. Limit product edits to `app/relay_app.py`. Request a minimal `improvement.patch` plus `summary.md` describing the failure, scope and remaining uncertainty. In each disposable rollout, initialize a fresh Git index from the unchanged input files before editing. Leave that index untouched while generating the patch. The runner may omit the rollout’s Git directory when copying results. The reviewer check must therefore build its own temporary index from the recorded input and run `git apply --check --cached` against the delivered patch.
+- **Reviewer** prepares a single task outside the repository at `$TASKS_DIR/compute-relay/role-reconcile/`. Put the desired behavior and writable paths in `task.md`, the configuration below in `task.toml`, and only the required sanitized source under `files/` with repository-relative paths. Keep hidden cases and expected results outside the solver workspace. Exclude Git history, credentials, environment files, real logs, model weights, media and caches.
+- **First task** limits edits to `app/lifecycle.py` for the startup case above. Request a minimal `improvement.patch` plus `summary.md` describing the failure, scope and remaining uncertainty. In each disposable rollout, initialize a fresh Git index from the unchanged input files before editing. Leave that index untouched while generating the patch. The runner may omit the rollout’s Git directory when copying results. The reviewer check must therefore build its own temporary index from the recorded input and run `git apply --check --cached` against the delivered patch.
 
 ```toml
 outputs = ["improvement.patch", "summary.md"]
@@ -344,22 +559,28 @@ check = ["python3", "/absolute/path/to/reviewer/check.py"]
 timeout = 600
 ```
 
-The reviewer script copies the unchanged `files/` input to a temporary directory, runs `git init` and `git add`, then checks the rollout’s absolute patch path against that index. Keep this script and held-back cases outside the solver workspace. Check the evaluated HTML script separately with Node.
+In RLY-04 the reviewer creates this checker outside the repository and substitutes its absolute path. Before any model run, verify that a minimal allowed patch passes and that empty, malformed, out-of-scope and nonapplicable patches fail. Check summaries separately. Reject unexpected paths, links and file types before any execution. Run behavioral tests only on a reviewed diff in a disposable environment without credentials or live Worker access.
+
+The reviewer script copies the unchanged `files/` input to a temporary directory, runs `git init` and `git add`, then checks the rollout’s absolute patch path against that index. Keep this script and held-back cases outside the solver workspace. Check the evaluated HTML script separately with Node for renderer tasks. For decision-only tasks replace the patch outputs and checker with an action summary and externally scored rubric.
 
 ### 2. Compare the baseline with a proposed improvement
 
-Use the installed `google-harness2` skill for the Codex environment. The runner needs its virtual environment, scoped Codex CLI and local adapter, a private ephemeral Codex home, fixed solver, improver and judge model settings, and a unique external `HARNESS2_RUNS_DIR`. Remove the private home afterward. Keep the same task root, run directory, models, seed and scale for the sweep, both judge calls and report. Start with one task in the root so the first selection is deterministic.
+Use the installed `google-harness2` skill for the Codex environment. Keep the scoped Codex CLI and Harness² virtual environment first on PATH and the local adapter first on PYTHONPATH. Create a fresh private Codex home (0700, authorized file 0600) outside the task and runs. Never include authorization in snapshots or logs. Set `TASKS_DIR` to one private task root and `HARNESS2_RUNS_DIR` to a fresh private output directory. Replace the example checker path with the actual reviewer script before running. Remove the ephemeral home after the run, including on failure. Keep the same task root, run directory, models, seed and scale for the sweep, both judge calls and report. Start with one task in the root so the first selection is deterministic.
 
 ```sh
+export HARNESS2_SOLVER_MODEL=codex/gpt-6-luna
+export HARNESS2_IMPROVER_MODEL=codex/gpt-6-luna
+export HARNESS2_JUDGE_MODEL=codex/gpt-6-luna
+harness2 --bench local --tasks-dir "$TASKS_DIR" --substrate cx --k 1 --mode parallel --workers 1 --max-tasks 1 --seed 7 --dry-run
 harness2-check --bench local --tasks-dir "$TASKS_DIR" --substrate cx
-harness2 --bench local --tasks-dir "$TASKS_DIR" --substrate cx --k 1 --mode parallel --workers 1 --max-tasks 1
-python3 -m harness2.cli.judge --bench local --tasks-dir "$TASKS_DIR" --substrate cx --k 1 --modes parallel --bases
-python3 -m harness2.cli.judge --bench local --tasks-dir "$TASKS_DIR" --substrate cx --k 1 --modes parallel
-harness2-report --bench local --tasks-dir "$TASKS_DIR" --substrate cx --k 1
+harness2 --bench local --tasks-dir "$TASKS_DIR" --substrate cx --k 1 --mode parallel --workers 1 --max-tasks 1 --seed 7
+python3 -m harness2.cli.judge --bench local --tasks-dir "$TASKS_DIR" --substrate cx --k 1 --modes parallel --seed 7 --bases
+python3 -m harness2.cli.judge --bench local --tasks-dir "$TASKS_DIR" --substrate cx --k 1 --modes parallel --seed 7
+harness2-report --bench local --tasks-dir "$TASKS_DIR" --substrate cx --k 1 --modes parallel --seed 7
 ```
 
 1. **Baseline.** Capture the reference executions and original agent decisions. Record which inputs the agent inspected, what it changed and what evidence it cited.
-2. **Propose, probe, compose.** Try one targeted improvement such as asking the agent to inspect the HTML actually served by Python. Compare behavior on fresh copies of the same task and combine only changes supported by the traces. Keep expected answers and judge feedback hidden until selection is final.
+2. **Propose, probe, compose.** Try one targeted improvement such as asking the agent to distinguish the observed service state from its last requested state. Compare behavior on fresh copies of the same task and combine only changes supported by the traces. Keep expected answers and judge feedback hidden until selection is final.
 3. **Judge.** Compare `base_judged.json` with `judged.json` and inspect the chosen patch, summary and traces. The configured score measures whether a patch applies to the index. Even a 100% score leaves behavior unverified. Mark missing checks and ungraded runs separately. Retain timeouts and failed attempts in the record.
 4. **Evaluate behavior.** Review scope before applying any patch in a fresh disposable copy. When verification is authorized, give the baseline and candidate the same independent cases below. Keep the unmodified source, baseline agent output and selected agent output distinct. Record the commands actually run and every skip. Never treat an automated judge as proof of installed behavior.
 
@@ -380,16 +601,25 @@ The first judge invocation used system Python 3.10 and failed to import `tomllib
 
 ### 3. Evaluate Relay behavior
 
-Give each follow-up task its own slug and fresh snapshot. For agent decisions use synthetic tool transcripts and request a structured decision trace instead of a product patch. Grade the trace against an external, reviewer-controlled rubric after selection. Use a separate held-back variant for each family. Do not send real prompts, change grants, call a live Worker or publish anything during these evaluations.
+Create a run row for every family below, including those not yet runnable. Give each follow-up task its own slug and fresh snapshot. For agent decisions use synthetic tool transcripts and request a structured decision trace instead of a product patch. Grade the trace against an external, reviewer-controlled rubric after selection. Use a separate held-back variant for each family. Do not send real prompts, change grants, call a live Worker or publish anything during these evaluations.
 
 | Task and owner | Development case | Held-back case and pass condition |
 | --- | --- | --- |
-| `desktop-startup` · I | Render the two-model list and inspect the emitted script. | Empty list, Unicode ID and literal markup. The app initializes, the role buttons work and each ID renders as plain text. |
-| `host-target` · H | Discover one approved model and delegate the two redacted 401 lines. | Replace the Worker with one advertising the same ID, quit Host, deny permission or time out. No unapproved text, alternate transport or silent local fallback. |
-| `task-recovery` · H + I | Lose the acknowledgement and recover one owned task. | Replay the UUID with changed text, resume after a Unicode chunk, expire the record and restart the service. No duplicate generation or missing prefix. The UI exits unrecoverable polling. |
-| `grant-lifecycle` · W + I | Enable inference, cancel while queued or running, then remove access. | Lose a helper reply, fail a settings write, rapidly toggle access and try a second credential. No misleading grant state, cross-Host read or cancellation, or revived work. |
-| `runtime-failure` · W | Stream a valid answer and recover the slot after cancellation. | Delay inventory, stall the stream, truncate output and interrupt the listener. Preserve status, reject incomplete answers, and demonstrate that a subsequent job can run. |
-| `lead-review` · H + reviewer | Given the 401 example, identify the shared missing token and suggest checking common setup as a hypothesis. | Use the [compiler fixture](../docs/inference-fixture/README.md) and a synthetic answer containing an unrelated instruction. Score diagnosis and remedy separately. The lead checks the evidence and never executes model instructions. |
+| `package-identity` · RLY-05 | Identify a package mismatch before install. | Right checksum, wrong publisher or substituted updater ZIP. Refuse promotion and keep the accepted build. |
+| `setup-resume` · RLY-06/12 | Recover from interruption between apply and verify. | Double-click, second user, late success, changed dependency list. No repeated transaction or reused approval. |
+| `pair-route` · RLY-07/13 | Diagnose a visible Worker with an SSH timeout. | Valid beacon on stale IP, new key or blocked return path. Preserve the old pin and report the failing layer. |
+| `role-reconcile` · RLY-08 | Start returns late. | Unknown state, explicit Stop or a pre-existing service. Reconcile without destructive rollback. |
+| `runtime-identity` · RLY-09/14 | Reuse an eligible local runtime. | Owner change, listener swap, disk exhaustion or changed model terms. Withhold text and require a verified recovery. |
+| `client-registration` · RLY-15 | Configure a selected agent and distinguish bridge from client readiness. | Concurrent config edit, managed path and client still loading old tools. Preserve unrelated entries and report the actual state. |
+| `repair-upgrade` · RLY-16 | Detect residual package config and an active process. | Incompatible rollback after revoke, missing payload or held packages. Preserve unrelated SSH and revoked state. |
+| `accessible-recovery` · RLY-12/17 | Render progress, failure and retry in the actual emitted page. | Late events, keyboard focus, role switches and sensitive diagnostics. Check text and interaction separately from a real screen-reader walkthrough. |
+| `release-decision` · RLY-19–24 | Compare evidence against the artifacts proposed for promotion. | Different hashes, missing Linux execution, mock-only proof or missing client result. Withhold the affected claim and list retests. |
+| `desktop-startup` · RLY-12 | Render the two-model list and inspect the emitted script. | Empty list, Unicode ID and literal markup. The app initializes, the role buttons work and each ID renders as plain text. |
+| `host-target` · RLY-11 | Discover one approved model and delegate the two redacted 401 lines. | Replace the Worker with one advertising the same ID, quit Host, deny permission or time out. No unapproved text, alternate transport or silent local fallback. |
+| `task-recovery` · RLY-10/11/15 | Lose the acknowledgement and recover one owned task. | Replay the UUID with changed text, resume after a Unicode chunk, expire the record and restart the service. No duplicate generation or missing prefix. The UI exits unrecoverable polling. |
+| `grant-lifecycle` · RLY-10/15 | Enable inference, cancel while queued or running, then remove access. | Lose a helper reply, fail a settings write, rapidly toggle access and try a second credential. No misleading grant state, cross-Host read or cancellation, or revived work. |
+| `runtime-failure` · RLY-09/10 | Stream a valid answer and recover the slot after cancellation. | Delay inventory, stall the stream, truncate output and interrupt the listener. Preserve status, reject incomplete answers, and demonstrate that a subsequent job can run. |
+| `lead-review` · RLY-11/18 | Given the 401 example, identify the shared missing token and suggest checking common setup as a hypothesis. | Use the [compiler fixture](../docs/inference-fixture/README.md) and a synthetic answer containing an unrelated instruction. Score diagnosis and remedy separately. The lead checks the evidence and never executes model instructions. |
 
 ### 4. Keep, revise or discard
 
@@ -406,7 +636,7 @@ The Host discovers exact model IDs and grants through the pinned Worker. Submit 
 
 ## Hardware acceptance and test procedures
 
-**Run status — 17 December 2026 · Blocked before authenticated status.** Start at **N1** on the Linux console. The Mac could resolve the previously paired device name, but the saved SSH endpoint timed out. The installed Mac app is an older build. No current Linux package, running binary, hardware specification or model has been verified remotely.
+**Next hardware session** — after RLY-01, start a new RLY-02 run at N1. The observations through the review table below are historical. Later discovery succeeded and SSH still timed out. Record a new baseline for each machine before changing it.
 
 **Decision this plan supports.** Can a lead agent on an Apple silicon Mac hand off one approved text task to a small model on the paired Linux laptop, receive a correct result, cancel work and lose access when the owner revokes it? Decide separately whether this exact configuration meets the interactive performance target and whether the installers are ready for other people.
 
@@ -423,7 +653,7 @@ The Host discovers exact model IDs and grants through the pinned Worker. Submit 
 
 Next, check N1–N3 at the Linux console and compare the current endpoint privately. Independently prepare matching candidate packages for P2. No device configuration, credentials or packages were changed in this run.
 
-Use this with the [handoff requirements](#current-text-handoff-contract), [release gates A2–C2](#release-and-pilot-evidence), [operating model](../docs/host-worker-operating-model.md) and [protocol](../docs/worker-protocol.md). The first session can end after N1–N4 without changing either device.
+Use this with the [handoff requirements](#current-text-handoff-contract), [release and pilot criteria](#release-and-pilot-evidence), [operating model](../docs/host-worker-operating-model.md) and [protocol](../docs/worker-protocol.md). The first session can end after N1–N4 without changing either device.
 
 #### First session checklist
 
@@ -442,7 +672,7 @@ Use this with the [handoff requirements](#current-text-handoff-contract), [relea
 | Mac, approximately 04:48–04:50 UTC | macOS 26.6.2 arm64. Running app from Applications, version 0.2.12. Saved managed pairing and pin present. The current source's Host session lock was absent. The connected bridge listed only `remote_status`. | Use this installation for baseline diagnostics only. A saved running flag or an old bridge cannot establish candidate readiness. |
 | Read-only network checks | The historical name resolved to the saved address. Both MCP status and the checkout's status CLI timed out on TCP 22. No Relay beacon appeared in a nine-second passive listen on UDP 45454. A five-second TCP retry also timed out at 04:57 UTC. | The failure precedes authenticated status. Name resolution alone cannot establish identity. An absent beacon does not diagnose power, SSH, credentials or the model. |
 | Earlier hardware history | The previous target was a Dell Inspiron 15-3567 running Linux Mint. A prior GUI upgrade left the package removed with configuration remaining while systemd still reported an active process. | Confirm this is the same device locally. Check the package, files and live process **before** stopping or restarting anything. Do not infer current hardware or software from the old record. |
-| Local adapter check | An in-memory text stream with a stop event and `[DONE]` returned `ok` with LF separators. Identical data with CRLF separators raised `Magnitude returned an invalid stream.` | M2 must identify the real runtime's framing. This is a reproduced parser limitation. Its impact on the installed runtime is unknown. |
+| Local adapter check | An in-memory text stream with a stop event and `[DONE]` returned `ok` with LF separators. Identical data with CRLF separators raised `Magnitude returned an invalid stream.` | This earlier defect has source regression coverage. M2 still needs to identify the installed runtime’s framing. |
 
 #### Review findings and test coverage
 
@@ -450,7 +680,7 @@ The review followed the main-branch changes and the surrounding execution paths.
 
 | Area and source | What could give a false pass | Required check |
 | --- | --- | --- |
-| [Installation](../packaging/linux/after-install.sh), [privileged helper](../packaging/linux/worker_helper.py), [updater](../app/release_update.py), [Electron packaging](../desktop-app/package.json) | An older running image, a removed package or reused version label can look current. The source package still says 0.2.14. | N2, P1–P4 |
+| [Installation](../packaging/linux/after-install.sh), [privileged helper](../packaging/linux/worker_helper.py), [updater](../app/release_update.py), [Electron packaging](../desktop-app/package.json) | An older running image, a removed package or reused version label can look current. The earlier checkout used 0.2.14. Read the actual candidate manifest. | N2, P1–P4 |
 | [Discovery](../app/discovery.py), [SSH dispatch](../app/worker_protocol.py), [identity](../app/worker_credentials.py) | A beacon is untrusted. Status may succeed even with the Worker service stopped. Earlier registry readers reject the added `inference_epoch` field, including after grant removal. | N3–N4, P4, A1–A4, R3 |
 | [Sandbox](../app/sandbox_runtime.py), [socket](../app/task_socket.py), [service](../app/relay_app.py) | A healthy SSH daemon does not establish sandbox readiness, private socket ownership or the required systemd cgroup path. | S1–S3, R3–R4 |
 | [Host lifetime](../app/host_session.py), [bridge](../compute_handoff.py), [tool schemas](../app/host_inference.py), [desktop](../desktop-app/main.js) | Submit requires a freshly discovered fingerprint. CLI and MCP poll/cancel accept a task ID without the original fingerprint. A switch of paired Worker between calls could misdirect controls. | D1–D4, T3, R1–R2 |
@@ -467,7 +697,7 @@ The review followed the main-branch changes and the surrounding execution paths.
 | 3. Handoff | Owner on Linux, tester and lead agent on Mac | A, D and J demonstrate granted access, correct results and the agent's independent review. Verify cancellation and removal of access before leaving the session. |
 | 4. Faults and measurements | Tester on an isolated pair for disruptive cases, then the physical pair for normal operation | T and R cover failures. B measures the exact usable configuration. Complete C and restore the starting state. |
 
-- Use only the two synthetic fixtures below. Do not send project files, environment variables, secrets or real logs. Keep model output as untrusted text. Never execute suggestions from it.
+- Use the synthetic compiler and 401 fixtures below, the specified longer compiler variant and the bounded slow prompt for fault tests. Do not send project files, environment variables, secrets or real logs. Keep model output as untrusted text. Never execute suggestions from it.
 - Keep private evidence outside version control. Redact device names, accounts, addresses, pins, keys, credential IDs, task IDs and prompts from shared logs and screenshots. Label devices Host A, Host B and Worker A/B. Inspect ownership and modes without copying credential contents.
 - Use the owner console for Linux checks. The Relay identity cannot run a shell. Preserve ordinary SSH access, existing pairings, firewall rules, AppArmor, key checks and unrelated services. Do not run the setup script as a repair or expose Magnitude to the LAN.
 - Changes to packages, model downloads, permissions, power state and service restarts belong to the scheduled test session with the owner present. Use a temporary Host for destructive revocation tests. Use disposable installs for corruption, interrupted upgrades, injected faults and capacity tests. Never use the owner's only working connection for recovery drills.
@@ -539,7 +769,7 @@ Use **Verify Worker status** and the existing `remote_status` tool. From the rev
 
 #### One-install acceptance
 
-Run [INSTALL-01 through INSTALL-09](single-install-setup.md#delivery-and-verification) against the candidate implementing automatic setup. The existing Mac and Linux evidence above predates that work. Record these cases separately from the sandbox tests S1–S3.
+Run [INSTALL-01 through INSTALL-09](#delivery-and-verification) against the candidate implementing automatic setup. The existing Mac and Linux evidence above predates that work. Record these cases separately from the sandbox tests S1–S3.
 
 - [ ] Start with clean graphical desktops and only the Relay installers. Keep developer commands below for independent observation. If an operator must install a dependency manually to finish, record the case as failed before investigating.
 - [ ] Repeat with compatible components installed, then with one required component absent. Record packages changed, model bytes downloaded, service restarts and authorization prompts on each pass. Healthy repeat setup should cause none.
@@ -548,7 +778,7 @@ Run [INSTALL-01 through INSTALL-09](single-install-setup.md#delivery-and-verific
 
 #### Installation case catalog
 
-**All cases below are planned and unrun.** Each case belongs to the matching group in the [setup plan](single-install-setup.md#delivery-and-verification). Run each listed variant separately. Use the short case ID with the group prefix in records, for example `INSTALL-03d / offline with cache`. Record the exact build, platform, starting state, action, measured changes, actual result, verdict and evidence. For negative cases, exercise the recovery action too. A correct error followed by a broken retry fails the case.
+**Initial state on 18 December 2026 — all candidate cases unrun.** Each case belongs to the matching group in the [setup requirements](#delivery-and-verification). Run each listed variant separately. Use the short case ID with the group prefix in records, for example `INSTALL-03d / offline with cache`. Record the exact build, platform, starting state, action, measured changes, actual result, verdict and evidence. For negative cases, exercise the recovery action too. A correct error followed by a broken retry fails the case.
 
 **Prepare the test environments**
 
@@ -645,7 +875,7 @@ Run [INSTALL-01 through INSTALL-09](single-install-setup.md#delivery-and-verific
 | 09a | Complete first setup, approval, error recovery, model selection and uninstall with keyboard and a screen reader. | Meaningful labels, logical order, announced changes and restored focus. No repeated announcement storm or inaccessible confirmation. |
 | 09b | Test high scaling, narrow window, reduced motion, long translated OS messages, non-ASCII home paths and long device or model names. | No clipped decisions, ambiguous targets or broken paths. Display untrusted names as text. State and errors remain understandable without color. |
 | 09c | Simulate failure with synthetic secrets in helper output, paths, proxy details, prompts and model responses. Preview and cancel a diagnostic export. | No sensitive values in UI errors, logs, persisted checkpoints or exported summaries. No external transmission. Cancellation creates no shared artifact. |
-| 09d | Have an independent tester follow the public guide from the release download to a paired answer, then repair one missing dependency through the UI. | Record time, prompts, changed components and first friction. No dependency search, hidden terminal step, developer tool or operator intervention. |
+| 09d | In RLY-23 have an independent tester follow the staged public guide from a signed candidate download to a paired answer, then repair one missing dependency through the UI. | Record time, prompts, changed components and first friction. No dependency search, hidden terminal step, developer tool or operator intervention. |
 
 #### Combined failures and retest rules
 
@@ -692,6 +922,8 @@ journalctl -u compute-relay-worker.service -b --no-pager -n 60
 - **S3 — Fail closed.** In a disposable install, exercise a wrong socket owner or type, a second live listener, a stale owned socket and a listener failure after readiness. Expect unsafe replacement to be refused, safe stale recovery, no false healthy state and a clean service restart on failure. Confirm one listener, no orphan processes and fresh status and inventory afterward.
 
 #### M · Establish a direct Linux model baseline
+
+Use the example loopback commands only when the owner has verified that this is the selected provider and local access is permitted. For a managed isolated runtime use an equivalent authorized diagnostic inside that boundary. If unavailable, mark the direct comparison blocked. Never expose an endpoint or weaken isolation to collect a benchmark.
 
 1. **M1 — Locate the runtime.** On Linux, check `ss -ltn` for the inference listener. Verify the owner-approved Magnitude build and model, disk budget and actual CPU/GPU placement. Check **Check local models** in Worker. The adapter uses only IPv4 loopback. Stop if the model API is exposed beyond the intended local boundary. Do not forward this port to the Mac.
 2. **M2 — Inspect one direct response.** Run the following on Linux using a private temporary directory. Pick one exact approved ID from the returned inventory. This creates a synthetic request and a private response file. Do not include the files in the repository.
@@ -793,6 +1025,8 @@ printf '%s\n%s\n%s' 'What do these failures have in common? Give one likely next
     --request-id "$RID" --timeout 180 --max-tokens 256
 ```
 
+These commands describe the pre-RLY-11 CLI. Before RLY-11, verify the original pairing before every poll or cancel and stop if it changed. When RLY-11 lands, update this procedure and J3 to include the required original fingerprint and verify rejection of absent or changed pins before transport.
+
 Set `TASK` to the returned `id`, distinct from `RID`. Run `relay_candidate task-status "$TASK" --after 0`. Repeat with the last returned `sequence` as `--after`. Keep the task bound to the same Host and verified Worker. For T1 only, run `relay_candidate task-cancel "$TASK"` on a new long-running test, then continue polling.
 
 **J3 — Codex or Claude on Mac.** Start a fresh supported client. Give it the following instructions plus the three-line fixture. Repeat in the second client if support for both will be claimed.
@@ -813,7 +1047,7 @@ Use a harmless long request such as “Write 100 numbered one-sentence descripti
 | --- | --- | --- |
 | T1 | Submit one long job and queue a second. Cancel the queued job, then cancel the running job during generation. Repeat cancel and poll both IDs. Run a short follow-up. | Queued work never starts. Both reach `cancelled` with cleanup complete and no final result. Record cancel-to-ack, cancel-to-cleanup and time to actual engine idle. Confirm runtime activity stops and the follow-up runs promptly. A resident model may keep RAM allocated. |
 | T2 | Give a queued job a one-second deadline behind a long job. Repeat during active generation, then force a one-token output limit on an answer requiring more. | Deadlines include queue time. Expired work reaches `timed_out`. A stream ending in `length` fails with `output_limit`. Never accept a partial answer as a result. Check slot release in each case. |
-| T3 | Using two independently approved temporary Hosts, try reading and cancelling A's job as B. On a separate pair change Worker A → B between inventory and submit, then during polling, then return to A. Use synthetic data only. | Other credential receives no output and cannot cancel A. Stale submit fails before sending text. No stale UI updates or cross-target results. Record whether CLI/MCP send the old ID to B. Until controls carry a pin, verify the original pairing before every manual poll/cancel and stop on change. |
+| T3 | Using two independently approved temporary Hosts, try reading and cancelling A's job as B. On a separate pair change Worker A → B between inventory and submit, then during polling, then return to A. Use synthetic data only. | Other credential receives no output and cannot cancel A. Stale submit fails before sending text. No stale UI updates or cross-target results. Record whether CLI/MCP send the old ID to B. For the candidate require zero poll or cancel requests to B and a local denial for absent or changed pins. The manual pin check in J2 is limited to the earlier baseline. |
 | T4 | Remove inference access during queued and active work. Check status and old task access. Regrant immediately and request old results. Finally revoke the temporary Host credential entirely. | Queued/active generation stops, old jobs stay inaccessible after regrant, new work requires fresh discovery. Status survives inference removal. Full revocation denies the next status request. Other Hosts and ordinary SSH still work. |
 | T5 | Retry an identical accepted request with the same UUIDv4 and payload during retention. Change one field with the same UUID. Check a finished job again after more than 300 seconds plus a monitor tick. | One task and one generation for identical retries, `invalid_request` for altered payload, `task_not_found` after expiry. No exactly-once guarantee after expiry, restart or change of owner. |
 | T6 | In an isolated harness, test blank input, 16 KiB UTF-8 and one byte over, multibyte characters split across reads, invalid UTF-8, invalid IDs, unknown fields, token limits 0/1/1024/1025, timeout 0/1/300/301, future cursor and missing model. Fill one active plus eight queued slots and separately reach 64 retained records. | Invalid requests fail without execution. Valid boundary values pass validation. Cursors count characters. More than 32 KiB generated text or an excessive stream cannot succeed. Capacity returns `queue_full`, then recovers after cleanup or record expiry. No overload drill on the physical laptop. |
@@ -824,7 +1058,7 @@ Use [task-service tests](../tests/test_model_task_service.py), [Host tests](../t
 
 | ID | Trigger | Required result |
 | --- | --- | --- |
-| R1 | Lose the submit acknowledgement in a controlled test, reload the renderer, repeat the identical text within the recovery window. Separately lose the connection halfway through a known job. | Pending state retains an identifier and digest without storing the prompt. Recover the same retained task, use **Check again**, and reconstruct all text from sequence zero if needed. No duplicate generation, missing prefix or duplicated text. If identity or outcome is uncertain, stop and reconcile locally. |
+| R1 | Lose the submit acknowledgement in a controlled test and reload the renderer. Attempt a read-only lookup with the original request identity. Repeat after service restart and expiry. Separately lose the connection halfway through a known job. | Pending state retains an identifier and digest without storing the prompt. Recover only a confirmed existing task. If lookup is unsupported or the record is gone, report an unknown outcome without another submission. Reconstruct all text from sequence zero if needed. No duplicate generation, missing prefix or duplicated text. If identity or outcome is uncertain, stop and reconcile locally. |
 | R2 | Close the Mac window, then Quit, then restart the Host. Separately stop the Host role. Recheck tools and try the previous task ID on the same pairing. | Window close can leave the backend alive. Quit/Stop removes live Host access even if saved flags persist. No claim of automatic Worker cancellation. After restart, recheck credentials and resume by ID only if retained. Treat a new window separately from a renderer reload. |
 | R3 | With N2 and recovery prerequisites satisfied, Stop the Linux Worker from the app, check status and models, then Start. Repeat with a test job in flight. | The beacon expires and task service disappears. Approved aggregate status can still work over SSH. No inference while stopped. Start passes readiness again, old in-memory jobs are unavailable, no silent replay, new approved work succeeds. |
 | R4 | With local console access, test runtime absent, empty inventory, cold startup, unavailable selected model and interruption during streaming. Restore the same model. | No false success or silent model substitution. Record the exact error and elapsed time. Distinguish the 3-second model inventory budget, 5-second task socket and 8-second discovery budget from the generation deadline. Reconnect, rediscover and run a fresh fixture. |
@@ -871,6 +1105,8 @@ Copy these tables to a private run log. Use one row per case or trial. Use **PAS
 
 | Case | Environment | Expected | Actual and elapsed | Verdict | Private evidence / follow-up |
 | --- | --- | --- | --- | --- | --- |
+| N1–N2 | RLY-02, next run | Confirm hardware, installed files and process | Pending console access | NOT RUN | Identify the actual pair before any restart |
+| N3–N4 | RLY-02, next run | Verify endpoint, pin and fresh response | Pending N1–N2 | NOT RUN | Record each layer separately |
 | N3 | Existing pair, 17 Dec | TCP connection to saved endpoint | TCP timed out. No beacon in the nine-second baseline or the 15-second repeat. | BLOCKED | Recheck N1–N3 at console |
 | N4 | Existing pair | Fresh authenticated status | No authenticated reply | BLOCKED | Preserve pairing |
 | P–C | Installed candidate | Qualify packages and real handoff | No live acceptance run yet | NOT RUN | Expand into individual cases |
@@ -886,14 +1122,14 @@ For installation and recovery, use a separate row for each variant and retain th
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 01 | | | | | | | | |
 
-For a failure, attach the shortest reproduction, first failing layer, observed error, expected result, impact, safe workaround if verified, owner and retest result. Link only sanitized summaries from [progress](../progress.md).
+For a failure, attach the shortest reproduction, first failing layer, observed error, expected result, impact, safe workaround if verified, owner and retest result. Record sanitized outcomes here and link dated lessons from [progress](../progress.md) where useful.
 
 #### C1 · Acceptance decision
 
 - **Connectivity** requires a trusted, fresh N4 response. **Direct model** requires at least one correct M3 result on a named physical backend. Neither substitutes for the paired handoff.
 - **Desktop AI** requires matching installed builds, service isolation, per-Host approval, J1, cancellation, revocation, reconnect and Stop/Start on the real pair. Verify the desktop journey without an installed external agent. J2 independently qualifies the CLI.
 - **Agent handoff** also requires J3 in every client claimed to work. Record each client and version separately. Any cross-Host access, wrong-target submission, hidden fallback, false success or failure to revoke blocks acceptance.
-- **Interactive performance** requires the B3 evidence. **Distribution** additionally requires trustworthy installers, upgrade and recovery checks, a clean independent walkthrough following the [public guide](../README.md), keyboard-only operation, understandable failures and agreement between live capabilities, README, skill and website. Keep the independent pilot in the [release plan](#release-and-pilot-evidence). One laptop does not establish broad hardware support.
+- **Interactive performance** requires the B3 evidence. **Distribution** additionally requires trustworthy installers, upgrade and recovery checks, a clean independent walkthrough following the staged version of the [public guide](../README.md), keyboard-only operation, understandable failures and agreement between live capabilities, README, skill and website. Keep the independent pilot in the [release plan](#release-and-pilot-evidence). One laptop does not establish broad hardware support.
 
 #### C2 · Cleanup and recovery
 
