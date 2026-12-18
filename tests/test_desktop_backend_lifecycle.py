@@ -40,9 +40,11 @@ time.sleep(60)
             environment["XDG_CONFIG_HOME"] = profile
             parent = subprocess.Popen(
                 [sys.executable, "-c", wrapper, str(ROOT)], cwd=ROOT, env=environment,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
             )
             backend_pid = None
+            output_lines = []
+            pending_output = b""
             selector = selectors.DefaultSelector()
             selector.register(parent.stdout, selectors.EVENT_READ)
             try:
@@ -51,14 +53,18 @@ time.sleep(60)
                 while time.monotonic() < deadline:
                     if not selector.select(timeout=max(0, deadline - time.monotonic())):
                         break
-                    line = parent.stdout.readline().strip()
-                    if line.startswith("BACKEND_PID="):
-                        backend_pid = int(line.split("=", 1)[1])
-                    elif line.startswith("COMPUTE_RELAY_READY="):
-                        ready = True
+                    pending_output += os.read(parent.stdout.fileno(), 4096)
+                    while b"\n" in pending_output:
+                        raw_line, pending_output = pending_output.split(b"\n", 1)
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        output_lines.append(line)
+                        if line.startswith("BACKEND_PID="):
+                            backend_pid = int(line.split("=", 1)[1])
+                        elif line.startswith("COMPUTE_RELAY_READY="):
+                            ready = True
                     if ready and backend_pid is not None:
                         break
-                self.assertTrue(ready, "the isolated backend did not start")
+                self.assertTrue(ready, f"the isolated backend did not start; output: {output_lines!r}")
                 self.assertIsNotNone(backend_pid)
                 self.assertTrue(process_is_running(backend_pid))
 

@@ -5,6 +5,24 @@ const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { buildIdentity, installedBuildIdentity } = require("./build-identity");
+const { reusableBackendPort } = require("./backend-lifecycle");
+
+test("a live desktop backend is reused when its window reopens", () => {
+  const child = { exitCode: null, signalCode: null };
+  assert.equal(reusableBackendPort(child, 8765), 8765);
+});
+
+test("an exited desktop backend is not reused", () => {
+  assert.equal(reusableBackendPort({ exitCode: 0, signalCode: null }, 8765), null);
+  assert.equal(reusableBackendPort({ exitCode: null, signalCode: "SIGTERM" }, 8765), null);
+});
+
+test("backend reuse requires a valid listener port", () => {
+  const child = { exitCode: null, signalCode: null };
+  for (const port of [null, 0, -1, 65536, "8765"]) {
+    assert.equal(reusableBackendPort(child, port), null);
+  }
+});
 
 test("only matching installed archives can trigger a restart", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-identity-"));

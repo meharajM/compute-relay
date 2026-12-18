@@ -26,6 +26,7 @@
     "files": [
       "main.js",
       "build-identity.js",
+      "backend-lifecycle.js",
       "preload.js",
       "package.json"
     ],

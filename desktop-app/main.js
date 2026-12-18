@@ -4,6 +4,7 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { buildIdentity, installedBuildIdentity } = require("./build-identity");
+const { reusableBackendPort } = require("./backend-lifecycle");
 
 let backend = null;
 let mainWindow = null;
@@ -246,6 +247,8 @@ function getPythonBin() {
 
 function startBackend() {
   if (starting) return starting;
+  const runningPort = reusableBackendPort(backend, backendPort);
+  if (runningPort) return Promise.resolve(runningPort);
   starting = new Promise((resolve, reject) => {
     const relayRoot = getRelayRoot();
     const script = path.join(relayRoot, "app", "relay_app.py");

@@ -13,3 +13,4 @@ assert.equal(packaged.computeRelayBuildCommit, process.env.GITHUB_SHA);
 assert.equal(manifest.commit, process.env.GITHUB_SHA);
 assert.equal(crypto.createHash("sha256").update(fs.readFileSync(archive)).digest("hex"), manifest.desktop_asar_sha256);
 assert.ok(extractFile(archive, "build-identity.js").length);
+assert.ok(extractFile(archive, "backend-lifecycle.js").length);

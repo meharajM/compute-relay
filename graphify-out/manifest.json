@@ -43,16 +43,16 @@
     "ast_empty": true
   },
   "desktop-app/main.js": {
-    "mtime": 1797594448.6864998,
-    "seen": 1797594573.7773566,
-    "ast_hash": "63bec4d009ae6e2fb4f81e89a14acba1",
-    "semantic_hash": "63bec4d009ae6e2fb4f81e89a14acba1"
+    "mtime": 1797595503.3223577,
+    "seen": 1797595706.6216648,
+    "ast_hash": "66719328ce25462e7316447a0a958809",
+    "semantic_hash": "66719328ce25462e7316447a0a958809"
   },
   "desktop-app/package.json": {
-    "mtime": 1797593593.520577,
-    "seen": 1797594573.777406,
-    "ast_hash": "8c76f56c780cfaeb77e60a7f46af79de",
-    "semantic_hash": "8c76f56c780cfaeb77e60a7f46af79de"
+    "mtime": 1797595503.3253577,
+    "seen": 1797595706.621714,
+    "ast_hash": "5da96ecf9fe5475b284427f94bba8148",
+    "semantic_hash": "5da96ecf9fe5475b284427f94bba8148"
   },
   "desktop/accessibility.py": {
     "mtime": 1797535453.0670252,
@@ -722,27 +722,33 @@
     "semantic_hash": "13008689682d0d7f8927b9d07b15898f"
   },
   "desktop-app/build-identity.test.js": {
-    "mtime": 1797593593.519367,
-    "seen": 1797594573.7772563,
-    "ast_hash": "230197781d09202e4bfedbe15779b394",
-    "semantic_hash": "230197781d09202e4bfedbe15779b394"
+    "mtime": 1797595503.3253577,
+    "seen": 1797595706.62152,
+    "ast_hash": "7432417457205b71689dda7a277fe1bd",
+    "semantic_hash": "7432417457205b71689dda7a277fe1bd"
   },
   "desktop-app/verify-build.js": {
-    "mtime": 1797593593.520577,
-    "seen": 1797594573.7775033,
-    "ast_hash": "f81102ad66b2419aa2faff2b136de5ec",
-    "semantic_hash": "f81102ad66b2419aa2faff2b136de5ec"
+    "mtime": 1797595503.3272922,
+    "seen": 1797595706.6218562,
+    "ast_hash": "1cff2f00233eb93a354a905a359eefc6",
+    "semantic_hash": "1cff2f00233eb93a354a905a359eefc6"
   },
   "tests/test_desktop_backend_lifecycle.py": {
-    "mtime": 1797594540.611217,
-    "seen": 1797594573.778459,
-    "ast_hash": "629604b286311ce453b75f7ec15ff751",
-    "semantic_hash": "629604b286311ce453b75f7ec15ff751"
+    "mtime": 1797595650.8829288,
+    "seen": 1797595706.6236885,
+    "ast_hash": "76813ab6d96df4104605e44fa2103946",
+    "semantic_hash": "76813ab6d96df4104605e44fa2103946"
   },
   "desktop-app/package-lock.json": {
     "mtime": 1797593593.520577,
     "seen": 1797594573.7799914,
     "ast_hash": "04f1cd935b1dd672eb618a5b17a82858",
     "semantic_hash": "04f1cd935b1dd672eb618a5b17a82858"
+  },
+  "desktop-app/backend-lifecycle.js": {
+    "mtime": 1797595503.3243577,
+    "seen": 1797595706.6213734,
+    "ast_hash": "7aae8849323a97a0a78ef8c0ca13aa2e",
+    "semantic_hash": "7aae8849323a97a0a78ef8c0ca13aa2e"
   }
 }
