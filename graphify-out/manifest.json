@@ -235,9 +235,9 @@
     "semantic_hash": ""
   },
   "progress.md": {
-    "mtime": 1797570526.5151937,
-    "seen": 1797570554.597409,
-    "ast_hash": "65edc7ef0be4afaaa2c71c9847876d82",
+    "mtime": 1797571154.9425535,
+    "seen": 1797571164.151179,
+    "ast_hash": "1a8aa640d2d6784e756bdc93b20370d0",
     "semantic_hash": ""
   },
   "desktop-app/electron-builder.config.js": {
@@ -655,9 +655,9 @@
     "semantic_hash": ""
   },
   "plans/single-install-setup.md": {
-    "mtime": 1797568101.7746398,
-    "seen": 1797569229.771913,
-    "ast_hash": "a98209c8e19c124eafbcbc5c1323c169",
+    "mtime": 1797571154.9447863,
+    "seen": 1797571164.151177,
+    "ast_hash": "83cb449667ff1b5ff71a386cf5d8238c",
     "semantic_hash": ""
   },
   ".github/workflows/promote-candidate.yml": {

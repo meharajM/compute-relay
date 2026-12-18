@@ -12,6 +12,8 @@ The first target is an Apple silicon Mac Host and a Linux amd64 Worker on the sa
 
 **18 December review — full launch withheld.** No signed candidate has passed acceptance. The immediate source priorities are reviewed package changes, isolation of the local model and recovery without replay. Resolve these in parallel, then prove a clean Mint setup, one verified Mac pairing and a no-op repeat with AI declined. Full acceptance also requires local model acquisition and a real, revocable handoff.
 
+**18 December preview checkpoint.** [CI](https://github.com/meharajM/compute-relay/actions/runs/50230041308) and [Mac/Linux packaging](https://github.com/meharajM/compute-relay/actions/runs/50230041685) passed on `afa550b`. The Mac preview was installed and launched. A Debian Docker install verified dependency resolution, executable libraries and packaged resources. The Linux device still timed out on SSH before authentication. Physical pairing and model handoff remain open, as do runtime identity isolation and signed release acceptance. See [the progress record](../progress.md#update-socket-and-refresh-safety--2026-12-18).
+
 ### Luna handoff
 
 Paste this into GPT Luna at the repository root when resuming implementation from a clean context.
