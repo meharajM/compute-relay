@@ -67,13 +67,18 @@ jobs:
       - name: Build preview packages
         env:
           PACKAGE_TARGET: ${{ matrix.target }}
+          SIGNED_CANDIDATE: ${{ inputs.signed_candidate }}
           CSC_IDENTITY_AUTO_DISCOVERY: ${{ matrix.target == 'mac' && inputs.signed_candidate && 'true' || 'false' }}
           CSC_LINK: ${{ matrix.target == 'mac' && inputs.signed_candidate && secrets.MAC_CSC_LINK || '' }}
           CSC_KEY_PASSWORD: ${{ matrix.target == 'mac' && inputs.signed_candidate && secrets.MAC_CSC_KEY_PASSWORD || '' }}
           APPLE_ID: ${{ matrix.target == 'mac' && inputs.signed_candidate && secrets.APPLE_ID || '' }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ matrix.target == 'mac' && inputs.signed_candidate && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
           APPLE_TEAM_ID: ${{ matrix.target == 'mac' && inputs.signed_candidate && secrets.APPLE_TEAM_ID || '' }}
-        run: npm run "build:$PACKAGE_TARGET" -- --publish never
+        run: |
+          if [[ "$PACKAGE_TARGET" != mac || "$SIGNED_CANDIDATE" != true ]]; then
+            unset CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
+          fi
+          npm run "build:$PACKAGE_TARGET" -- --publish never
       - name: Verify macOS artifacts
         if: matrix.target == 'mac'
         run: |

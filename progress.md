@@ -4,6 +4,7 @@
 
 - Fixed the test race where a denied peer could be closed before the test sent its frame. The test now checks early rejection directly and verifies both update commands are denied.
 - A missing Worker task socket now leaves refresh state unknown. The helper defers restart until the owner can confirm it is safe. Focused socket and Linux helper suites passed on macOS. Full suite and hosted CI results are recorded separately.
+- Preview packaging on GitHub failed on macOS because an empty signing certificate variable was interpreted as a file path. The workflow now removes signing variables from unsigned builds and Linux builds. Repeat the preview build before installing.
 
 ## Launch readiness review — 2026-12-18
 
