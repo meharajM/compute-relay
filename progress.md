@@ -1,5 +1,11 @@
 # Compute Relay no-terminal setup
 
+## Worker firewall block and pairing-code UX — 2026-12-18
+
+- Fast-forwarded the clean Linux checkout to Host-debugged `main` at `9572a55`. On the current LAN, the Mac (`192.168.29.199`) reaches the Worker (`192.168.29.126`) by ping, but TCP/22 times out. Worker `ssh.service` is active and listens on `0.0.0.0:22`; the local Host pairing key-scan validator confirms its SSH fingerprint. The kernel log proves the cause: repeated `[UFW BLOCK]` entries for inbound TCP SYNs from the Mac to Worker port 22. UFW is enabled with default inbound `DROP`.
+- This explains both missing comparison codes: Host pairing fails the SSH fingerprint check before it publishes the request; the Worker consequently has nothing to review. The five-digit code is display-only, appears on the Host after the Worker opens the request, and is shown on the Worker after the Host SSH check succeeds. There is no UDP or PIN input field. Updated both screens to explain this sequence and added regression assertions. The full desktop security suite passed 49 tests.
+- No firewall rule or pairing credential has been changed yet. The active UFW rule list is root-only and the local terminal is awaiting `sudo` authentication. Next: inspect existing rules; if no allow covers the Mac, add only TCP/22 from `192.168.29.199` to Worker `192.168.29.126`, then retry Host key scan, Worker request/code review and authenticated status without restarting Worker.
+
 ## Mac pairing retest — 2026-12-18
 
 - Fast-forwarded `main` to `e5c72d0` and installed the locally built Mac app from that revision. Its embedded build identity matches the source. The app launched with one desktop backend attached to its process.

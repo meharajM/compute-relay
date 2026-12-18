@@ -399,9 +399,13 @@ class DesktopBackendSecurityTests(unittest.TestCase):
         self.assertIn("Pair Worker", relay_app.HTML)
         self.assertNotIn("Send pairing request", relay_app.HTML)
         self.assertNotIn("Eight-digit code", relay_app.HTML)
-        self.assertIn("Check that the five-digit code matches the Host screen", relay_app.HTML)
+        self.assertIn("Check that the displayed five-digit code matches the Host screen", relay_app.HTML)
+        self.assertIn("The Host checks SSH first; the comparison code appears after the Worker opens the request", relay_app.HTML)
+        self.assertIn("After its SSH check succeeds, the request appears here", relay_app.HTML)
+        self.assertIn("There is no PIN field", relay_app.HTML)
+        self.assertIn("No PIN entry is needed", relay_app.HTML)
         self.assertIn('id="pairingStatus" class="pair-status" role="status" aria-live="polite"', relay_app.HTML)
-        self.assertIn("Open the pairing request on the Worker and compare the five-digit code", relay_app.HTML)
+        self.assertIn("The same five-digit code appears on both screens; compare it here. No PIN field is used.", relay_app.HTML)
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for UI behavior checks")
     def test_model_submission_recovers_lost_ack_and_ignores_stale_response(self):

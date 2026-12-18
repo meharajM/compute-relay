@@ -331,12 +331,12 @@ HTML = """<!doctype html>
         <input id="pairFingerprint" type="hidden" />
         <section class="pair-step" id="hostVerifyStep" aria-label="Approve on the Worker" hidden>
           <h3>Approve on the Worker</h3>
-          <p class="muted">Open the pairing request on the Worker and compare the five-digit code on both screens.</p>
+          <p class="muted">Open the pairing request on the Worker. The same five-digit code appears on both screens; compare it here. No PIN field is used.</p>
           <p id="hostPairingCode" class="pair-code" role="status">Waiting for the Worker to open the request…</p>
           <label class="pair-confirm"><input type="checkbox" id="workerApprovalConfirmation" onchange="updateWorkerApprovalState()" />Both codes match and I approved this Host on the Worker.</label>
           <button type="button" class="primary" id="pairButton" onclick="verifyWorkerPairing()" disabled>Verify Worker status</button>
         </section>
-        <pre id="pairingStatus" class="pair-status" role="status" aria-live="polite">Choose a Worker to begin. Pairing is complete only after status verification succeeds.</pre>
+        <pre id="pairingStatus" class="pair-status" role="status" aria-live="polite">Choose a Worker to begin. The Host checks SSH first; the comparison code appears after the Worker opens the request. There is no PIN field.</pre>
       </div>
       </div>
     </div>
@@ -406,11 +406,11 @@ HTML = """<!doctype html>
     </section>
     <section class="card" id="workerCredentialsCard" aria-labelledby="workerCredentialsTitle" hidden>
       <h2 id="workerCredentialsTitle">Pair with a Host</h2>
-      <p class="muted">Choose <strong>Pair Worker</strong> on the Host. Its request appears here.</p>
+      <p class="muted">Choose <strong>Pair Worker</strong> on the Host. After its SSH check succeeds, the request appears here. Open it to display the five-digit code, then compare both screens. There is no PIN field.</p>
       <div id="hostPairingRequests" role="status" aria-live="polite">Waiting for a Host pairing request…</div>
       <section class="pair-step" id="workerKeyApprovalStep" aria-label="Compare and approve" hidden>
         <h3>Compare and approve</h3>
-        <p class="muted">Check that the five-digit code matches the Host screen. Approval gives the Host Worker status access.</p>
+        <p class="muted">Check that the displayed five-digit code matches the Host screen. No PIN entry is needed. Approval gives the Host Worker status access.</p>
         <p id="workerPairingCode" class="pair-code" role="status"></p>
         <label class="pair-confirm"><input type="checkbox" id="hostKeyConfirmation" onchange="updateHostKeyApprovalState()" />Both codes match. I approve this Host for Worker status.</label>
         <button type="button" class="primary" id="approveHostKeyButton" onclick="enrollWorkerCredential()" disabled>Approve Host</button>
