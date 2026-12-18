@@ -20,6 +20,10 @@ if (fs.existsSync(releaseKeyring)) {
 
 module.exports = {
   ...build,
+  extraMetadata: {
+    ...build.extraMetadata,
+    computeRelayBuildCommit: /^[0-9a-f]{40}$/.test(process.env.GITHUB_SHA || "") ? process.env.GITHUB_SHA : null,
+  },
   linux: { ...build.linux, extraResources: linuxExtraResources },
   afterPack: async ({ appOutDir, arch, electronPlatformName, packager }) => {
     if (!["linux", "darwin"].includes(electronPlatformName)) return;

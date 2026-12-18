@@ -1,5 +1,10 @@
 # Compute Relay no-terminal setup
 
+## Desktop relaunch loop — 2026-12-18
+
+- A read-only Electron filesystem probe returned inode 1 and then 2 for the same `app.asar`; the underlying file retained its inode. The old Linux check included the virtual inode in its build identity, causing false relaunch prompts.
+- Source now compares the packaged version and commit with the installed manifest, and relaunches the installed Linux executable. The next source version is `0.2.19`. Linux SSH timed out before authentication, so the physical install and relaunch remain unverified. No new release has been published.
+
 ## Launch blocker fixes — 2026-12-18
 
 - The current checkout already includes the socket test and missing-socket guard fixes from `ab63b25`. Repeat platform CI on the integrated revision.

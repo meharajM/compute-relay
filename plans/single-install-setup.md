@@ -8,6 +8,8 @@ The first target is an Apple silicon Mac Host and a Linux amd64 Worker on the sa
 
 ## Implementation tracker
 
+**18 December desktop identity fix.** The Linux relaunch prompt compared Electron's virtual `app.asar` inode, which changed across reads of the same archive. Source now embeds the build commit in the packaged app and compares it with the installed manifest. Linux relaunch targets the installed executable. Version 0.2.19 is prepared in source. Verify a same-build reinstall and a real upgrade on Linux before publishing a new build. See the [installation flow](../docs/host-worker-operating-model.md#desktop-installation-and-relaunch-flow).
+
 **Start here.** [Launch blockers and next assignments](#review-outcome) · [Evidence and external dependencies](#parallel-implementation-checkpoint) · [Luna handoff](#luna-handoff) · [Execution sequence](#execution-sequence) · [Work queue](#work-queue) · [Launch checklist](#launch-checklist) · [Detailed requirements](#implementation-order) · [Harness²](#google-harness2-workflow) · [Hardware cases](#hardware-acceptance-and-test-procedures) · [Run record](#run-record) · [Deferred work](#deferred-capabilities)
 
 **18 December review — full launch withheld.** No signed candidate has passed acceptance. The immediate source priorities are reviewed package changes, isolation of the local model and recovery without replay. Resolve these in parallel, then prove a clean Mint setup, one verified Mac pairing and a no-op repeat with AI declined. Full acceptance also requires local model acquisition and a real, revocable handoff.

@@ -17,24 +17,26 @@ const macUpdate = process.platform === "darwin" && process.arch === "arm64";
 const updatesSupported = app.isPackaged && (linuxUpdate || macUpdate);
 let update = { phase: updatesSupported ? "idle" : "unsupported", message: "" };
 
+function buildIdentity(version, commit) {
+  if (typeof version !== "string" || typeof commit !== "string" ||
+      !/^\d{1,9}(?:\.\d{1,9}){2}$/.test(version) || !/^[0-9a-f]{40}$/.test(commit)) return null;
+  return { identity: `${version}:${commit}`, version, commit };
+}
+
 function installedBuildIdentity() {
   try {
     const manifest = JSON.parse(fs.readFileSync(
       path.join(process.resourcesPath, "relay", "build-info.json"), "utf8",
     ));
-    if (typeof manifest.version !== "string" || typeof manifest.commit !== "string" ||
-        !/^\d{1,9}(?:\.\d{1,9}){2}$/.test(manifest.version) || !/^[0-9a-f]{40}$/.test(manifest.commit)) return null;
-    const appInfo = fs.statSync(app.getAppPath());
-    const identity = crypto.createHash("sha256").update(JSON.stringify([
-      manifest.version, manifest.commit, appInfo.dev, appInfo.ino, appInfo.size, appInfo.mtimeMs,
-    ])).digest("hex");
-    return { identity, version: manifest.version, commit: manifest.commit };
+    return buildIdentity(manifest.version, manifest.commit);
   } catch {
     return null;
   }
 }
 
-const runningBuild = linuxUpdate ? installedBuildIdentity() : null;
+const runningBuild = linuxUpdate
+  ? buildIdentity(app.getVersion(), require("./package.json").computeRelayBuildCommit)
+  : null;
 let promptedBuildIdentity = "";
 let checkingInstalledBuild = false;
 
@@ -59,8 +61,7 @@ async function checkInstalledBuild() {
       noLink: true,
     });
     if (response === 0) {
-      app.relaunch();
-      app.quit();
+      relaunchLinuxApp();
     }
   } catch {
     // A closing window will be checked again by the next app launch.
@@ -168,6 +169,13 @@ function updateFailed(error) {
   update = { phase: "error", message: error.message };
 }
 
+function relaunchLinuxApp() {
+  const executable = path.join(path.dirname(process.resourcesPath), "compute-relay-desktop");
+  fs.accessSync(executable, fs.constants.X_OK);
+  app.relaunch({ execPath: executable });
+  app.quit();
+}
+
 if (updatesSupported && macUpdate) {
   autoUpdater.on("error", updateFailed);
   autoUpdater.on("update-not-available", () => {
@@ -203,8 +211,7 @@ async function installDesktopUpdate() {
   if (body.message) {
     await dialog.showMessageBox({ type: "warning", title: "Compute Relay update", message: body.message });
   }
-  app.relaunch();
-  app.quit();
+  relaunchLinuxApp();
 }
 
 ipcMain.handle("compute-relay:update", (event, action) => {
