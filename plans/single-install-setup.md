@@ -12,7 +12,7 @@ The first target is an Apple silicon Mac Host and a Linux amd64 Worker on the sa
 
 **18 December clean Linux install check.** A disposable Debian container exposed missing `libgbm1`. The package now declares it and the package checks require it. Verify clean installation and launch again with the rebuilt package. Physical hardware acceptance remains open.
 
-The post-install script also requires system `python3`. The package declares it for minimal Linux installs.
+The clean Ubuntu check exposed an incompatible OSS ALSA substitute. The package now prefers `libasound2t64` with `libasound2` as the fallback. System `python3` is already declared for the post-install script.
 
 **18 December desktop identity fix.** [Source CI](https://github.com/meharajM/compute-relay/actions/runs/50255186537) passed at `167793c`. The Linux relaunch prompt compared Electron's virtual `app.asar` inode, which changed across reads of the same archive. Source now embeds the build commit in the packaged app and compares it with the installed manifest. Linux relaunch targets the installed executable. Version 0.2.19 is prepared in source. Verify a same-build reinstall and a real upgrade on physical Linux before promoting a signed release. See the [installation flow](../docs/host-worker-operating-model.md#desktop-installation-and-relaunch-flow).
 
