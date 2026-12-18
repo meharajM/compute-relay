@@ -1303,9 +1303,7 @@ def _prepare_worker_refresh():
     try:
         service_uid = pwd.getpwnam(RELAY_USER).pw_uid
         directory = TASK_SOCKET.parent.lstat()
-    except FileNotFoundError:
-        return "ready"  # Older status-only services have no task socket.
-    except KeyError:
+    except (FileNotFoundError, KeyError):
         return "unknown"
     if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != service_uid or
             stat.S_IMODE(directory.st_mode) != 0o700):
@@ -1313,7 +1311,7 @@ def _prepare_worker_refresh():
     try:
         info = TASK_SOCKET.lstat()
     except FileNotFoundError:
-        return "ready"  # A status-only service has no inference task broker.
+        return "unknown"
     if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != service_uid or
             stat.S_IMODE(info.st_mode) != 0o600):
         return "unknown"

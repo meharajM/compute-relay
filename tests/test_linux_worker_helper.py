@@ -173,6 +173,15 @@ class LinuxWorkerHelperTests(unittest.TestCase):
             worker_helper._set_worker_refresh_pending(False, path=marker, owner_uid=owner)
             self.assertFalse(marker.exists())
 
+    def test_worker_refresh_requires_a_live_task_socket(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "missing" / "tasks.sock"
+            with patch.object(worker_helper, "TASK_SOCKET", path), \
+                    patch.object(worker_helper.pwd, "getpwnam", return_value=SimpleNamespace(pw_uid=os.getuid())):
+                self.assertEqual(worker_helper._prepare_worker_refresh(), "unknown")
+                path.parent.mkdir(mode=0o700)
+                self.assertEqual(worker_helper._prepare_worker_refresh(), "unknown")
+
     def test_worker_refresh_gate_uses_the_private_task_socket(self):
         with tempfile.TemporaryDirectory() as directory:
             runtime = Path(directory) / "runtime"

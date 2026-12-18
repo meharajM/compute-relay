@@ -1,5 +1,10 @@
 # Compute Relay no-terminal setup
 
+## Update socket and refresh safety — 2026-12-18
+
+- Fixed the test race where a denied peer could be closed before the test sent its frame. The test now checks early rejection directly and verifies both update commands are denied.
+- A missing Worker task socket now leaves refresh state unknown. The helper defers restart until the owner can confirm it is safe. Focused socket and Linux helper suites passed on macOS. Full suite and hosted CI results are recorded separately.
+
 ## Launch readiness review — 2026-12-18
 
 The [master plan](plans/single-install-setup.md#review-outcome) records the review of `9e88c63..221ad30`, including local AI, and the required retests. The release decision remains **IN PROGRESS**. This review changed documentation only.

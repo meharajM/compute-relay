@@ -230,7 +230,7 @@ Numbers refer to [RLY work items](#work-queue) and source links use line numbers
 
 - [ ] **10/17 · Make the update authorization test deterministic.**
   - In [the socket test](../tests/test_model_task_service.py#L99), the hard-coded peer UID 1000 can match the test runner or be a different user. When it differs, [the server](../app/task_socket.py#L166) can close before the client writes. Ubuntu reported `BrokenPipeError` at line 108 in three consecutive runs. This is a test race. These logs do not show an unauthorized update.
-  - Set explicit identities for root, the service user and an unrelated user. Exercise each role independently. Arrange the socket exchange deterministically and allow early rejection only for denied callers. Require positive acknowledgements for authorized operations. Assert that neither denied role can start or abort a drain, all threads and descriptors are released and an ordinary task still completes.
+  - The test now handles early rejection for unrelated peers and checks both update commands for the service user. Authorized operations require acknowledgements. Missing task sockets now defer Worker refresh. The test checks thread cleanup and an ordinary task after the denied operations. Repeat the full CI suites.
   - **Verify** P1 on Ubuntu and macOS. Repeat the focused test under differing runner UIDs, run the complete suites and Linux sandbox, and compare skips. Do not weaken the production peer check or suppress transport errors on the allowed path.
 
 - [ ] **08/10/16 · Prove idleness and recover a failed Worker refresh.**

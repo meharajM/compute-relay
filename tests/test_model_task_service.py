@@ -99,10 +99,22 @@ class TaskServiceTests(unittest.TestCase):
     def test_root_update_control_is_restricted_and_can_abort(self):
         server = task_socket.TaskSocketServer(self.service)
 
-        def command(frame, peer_uid):
+        def command(frame, peer_uid, *, service_peer=False):
             client, worker = socket.socketpair()
             self.assertTrue(server.slots.acquire(False))
             with patch.object(task_socket, "_peer", return_value=(123, peer_uid, 0)):
+                # Unrelated peers are closed before the server reads any data.
+                if peer_uid != 0:
+                    if service_peer:
+                        client.sendall(frame)
+                        client.shutdown(socket.SHUT_WR)
+                        with patch.object(task_socket.os, "geteuid", return_value=peer_uid):
+                            server._handle(worker)
+                    else:
+                        server._handle(worker)
+                    self.assertEqual(client.recv(32), b"")
+                    client.close()
+                    return b""
                 thread = threading.Thread(target=server._handle, args=(worker,))
                 thread.start()
                 client.sendall(frame)
@@ -114,10 +126,15 @@ class TaskServiceTests(unittest.TestCase):
             return response
 
         self.assertEqual(command(task_socket._UPDATE_PREPARE, 0), b"ready\n")
+        self.assertEqual(command(task_socket._UPDATE_ABORT, 1000), b"")
+        self.assertEqual(command(task_socket._UPDATE_ABORT, 1001, service_peer=True), b"")
         with self.assertRaisesRegex(ProtocolError, "preparing an update"):
             self.service.handle(self.submit(), self.owner)
         self.assertEqual(command(task_socket._UPDATE_ABORT, 0), b"aborted\n")
         self.assertEqual(command(task_socket._UPDATE_PREPARE, 1000), b"")
+        self.assertEqual(command(task_socket._UPDATE_ABORT, 1000), b"")
+        for frame in (task_socket._UPDATE_PREPARE, task_socket._UPDATE_ABORT):
+            self.assertEqual(command(frame, 1001, service_peer=True), b"")
         first = self.service.handle(self.submit(), self.owner)
         self.assertTrue(self.model.emitted.wait(1))
         self.model.release.set()
