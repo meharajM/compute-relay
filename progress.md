@@ -1,5 +1,12 @@
 # Compute Relay no-terminal setup
 
+## Launch blocker fixes — 2026-12-18
+
+- The current checkout already includes the socket test and missing-socket guard fixes from `ab63b25`. Repeat platform CI on the integrated revision.
+- Package installation now requires the reviewed action list. Legacy Start refuses missing packages without approval. A changed simulation stops before installation.
+- Desktop recovery uses a read-only receipt lookup with the original Worker fingerprint and payload digest. OpenCode integration preserves unrelated entries and rejects conflicting ownership before copying the skill.
+- The final local suite passed 447 tests with 28 skips on macOS using Python 3.10. Repeat platform CI on the integrated revision. No installed upgrade or live model was tested. Remaining work is tracked in the [master plan](plans/single-install-setup.md#fix-checkpoint--18-december).
+
 ## Update socket and refresh safety — 2026-12-18
 
 - Fixed the test race where a denied peer could be closed before the test sent its frame. The test now checks early rejection directly and verifies both update commands are denied.

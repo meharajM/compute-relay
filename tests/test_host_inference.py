@@ -10,6 +10,20 @@ from app.host_inference import inference_request, validate_result
 
 
 class HostInferenceTests(unittest.TestCase):
+    def test_receipt_lookup_is_pinned_and_never_submits(self):
+        config = {"managed_pairing": True, "selected_role": "host", "role_running": True,
+                  "worker_host_fingerprint": "SHA256:" + "a" * 43}
+        payload = {"op": "task.lookup", "submission_id": str(uuid.uuid4()), "digest": "b" * 64,
+                   "worker_fingerprint": config["worker_host_fingerprint"]}
+        with patch.object(compute_handoff, "_exchange_worker_frame",
+                          return_value={"ok": True, "id": "c" * 32}) as exchange:
+            self.assertTrue(compute_handoff.request_worker(config, payload)["ok"])
+            self.assertEqual(exchange.call_args.args[1]["operation"], "task.lookup")
+            exchange.reset_mock()
+            result = compute_handoff.request_worker(config, {**payload, "worker_fingerprint": "other"})
+            self.assertEqual(result["code"], "worker_changed")
+            exchange.assert_not_called()
+
     def test_submit_uses_exact_model_and_canonical_request_id(self):
         request_id = str(uuid.uuid4())
         request = inference_request({

@@ -813,10 +813,12 @@ class LinuxWorkerHelperTests(unittest.TestCase):
             ([installed, installed], False, ["openssh-server", "avahi-daemon", "avahi-utils"]),
         ):
             with self.subTest(states=states, executables=executables):
-                results = states + [utils] + ([ok, ok, ok] if expected else [])
+                action = "Inst approved-package [1.0]"
+                simulation = (0, action, "")
+                results = states + [utils] + ([ok, simulation, ok] if expected else [])
                 commands, distro, run, files, access = self._package_commands(results, executables)
                 with distro, run, files, access:
-                    worker_helper.install_packages()
+                    worker_helper.install_packages([action] if expected else [])
                 self.assertEqual([argv[-1] for argv in commands[:3]], ["openssh-server", "avahi-daemon", "avahi-utils"])
                 self.assertTrue(all(argv[0] == "/usr/bin/dpkg-query" for argv in commands[:3]))
                 if not expected:
@@ -844,13 +846,27 @@ class LinuxWorkerHelperTests(unittest.TestCase):
             (states + [ok, (0, "Purg avahi-utils [1.0]", "")], "would remove"),
             (states + [ok, (0, "The following packages will be DOWNGRADED:", "")], "downgrade"),
             (states + [ok, (0, "", "The following held packages will be changed:")], "held packages"),
-            (states + [ok, ok, (100, "", "")], "installation failed"),
+            (states + [ok, (0, "Inst approved-package [1.0]", ""), (100, "", "")], "installation failed"),
         ):
             with self.subTest(error=error):
                 commands, distro, run, files, access = self._package_commands(results)
                 with distro, run, files, access, self.assertRaisesRegex(RuntimeError, error):
-                    worker_helper.install_packages()
+                    worker_helper.install_packages(["Inst approved-package [1.0]"])
                 self.assertEqual(len(commands), len(results))
+
+    def test_install_packages_rejects_unapproved_or_changed_transactions(self):
+        with patch.object(worker_helper, "missing_packages", return_value=(["openssh-server"], False)), \
+                patch.object(worker_helper.subprocess, "run") as run:
+            for approval in (None, []):
+                with self.assertRaisesRegex(RuntimeError, "not approved"):
+                    worker_helper.install_packages(approval)
+            run.assert_not_called()
+        states = [(0, "installed", ""), (0, "config-files", ""), (0, "installed", "")]
+        results = states + [(0, "", ""), (0, "Inst unexpected [1.0]", "")]
+        commands, distro, run, files, access = self._package_commands(results)
+        with distro, run, files, access, self.assertRaisesRegex(RuntimeError, "differ"):
+            worker_helper.install_packages(["Inst approved [1.0]"])
+        self.assertEqual(commands[-1][-1], "--simulate")
 
     def test_install_packages_rejects_unsupported_distribution_before_queries(self):
         with patch.object(Path, "read_text", return_value='ID=notubuntu\nID_LIKE=debian\n'), \
@@ -962,7 +978,7 @@ class LinuxWorkerHelperTests(unittest.TestCase):
                 patch.object(worker_helper, "validate_protocol_script", return_value=Path("/dispatcher")), \
                 patch.object(worker_helper, "ensure_relay_identity", side_effect=lambda *_: calls.append("identity")), \
                 patch.object(worker_helper, "ensure_relay_sshd_policy", side_effect=lambda: calls.append("policy")), \
-                patch.object(worker_helper, "install_packages", side_effect=lambda: calls.append("packages")), \
+                patch.object(worker_helper, "install_packages", side_effect=lambda *_: calls.append("packages")), \
                 patch.object(worker_helper, "prepare_ssh", side_effect=lambda: calls.append("ssh")), \
                 patch.object(worker_helper, "install_unit", side_effect=lambda *_: calls.append("unit")), \
                 patch.object(worker_helper, "run", side_effect=lambda argv: commands.append(argv) or True), \

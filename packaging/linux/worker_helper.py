@@ -292,6 +292,8 @@ def install_packages(expected_transaction=None):
         if expected_transaction:
             raise RuntimeError("Package state changed. Review setup again.")
         return
+    if not expected_transaction:
+        raise RuntimeError("Package changes were not approved. Review setup again.")
     env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C",
            "DEBIAN_FRONTEND": "noninteractive"}
     print("Installing required worker packages: " + ", ".join(missing), flush=True)
@@ -300,7 +302,7 @@ def install_packages(expected_transaction=None):
     if update.returncode:
         raise RuntimeError("Package index refresh failed. Check the network and retry.")
     install, env, actions = package_transaction(missing, reinstall)
-    if expected_transaction is not None and actions != expected_transaction:
+    if actions != expected_transaction:
         raise RuntimeError("Package changes differ from the approved plan. Review setup again.")
     result = subprocess.run([*install, "-y"], check=False, env=env, stdin=subprocess.DEVNULL)
     if result.returncode:
@@ -1471,10 +1473,7 @@ def start_worker_service(expected_transaction=None):
     runtime, app = trusted_install()
     if _optional_lookup(pwd.getpwnam, RELAY_USER) is not None:
         ensure_relay_sshd_policy()
-    if expected_transaction is None:
-        install_packages()
-    else:
-        install_packages(expected_transaction)
+    install_packages(expected_transaction)
     prepare_ssh()
     runtime = validate_runtime(runtime)
     dispatcher = validate_protocol_script(app)
@@ -1705,9 +1704,7 @@ def main():
             if plan["state"] == "ready":
                 print("Worker service is already active.")
                 return
-            start_worker_service(actions if any(item["id"] == "openssh-server" or
-                                               item["id"] in ("avahi-daemon", "avahi-utils")
-                                               for item in plan["changes"]) else None)
+            start_worker_service(actions)
         return
     if action not in ("start", "stop"):
         raise RuntimeError("Unsupported worker setup action.")

@@ -119,7 +119,9 @@ class AgentConfigTests(unittest.TestCase):
             relay_config.write_text(json.dumps({"ssh_host": "dev@192.0.2.8", "remote_workdir": "~/work"}))
             config = home / ".gemini" / "config" / "mcp_config.json"
             config.parent.mkdir(parents=True)
-            config.write_text(json.dumps({"mcpServers": {"other": {"args": ["keep"]}, "compute_relay": {"env": {"keep": "yes"}}}}))
+            config.write_text(json.dumps({"mcpServers": {"other": {"args": ["keep"]}, "compute_relay": {
+                "command": "python3", "args": ["/old/compute_handoff.py", "mcp"], "env": {"keep": "yes"}
+            }}}))
             with patch.dict(os.environ, {"HOME": str(home)}), patch.object(relay_app, "CONFIG_PATH", relay_config), patch.object(relay_app, "AGY_MCP_PATH", config):
                 ok, message = relay_app.integrate_agent("antigravity")
             self.assertTrue(ok)
@@ -214,8 +216,32 @@ class AgentConfigTests(unittest.TestCase):
             self.assertEqual(relay["command"], [relay_app.sys.executable, "-B", str(relay_app.ROOT / "compute_handoff.py"), "--config", str(relay_config), "mcp"])
             self.assertFalse(relay["disabled"])
             self.assertNotIn("enabled", relay)
-            self.assertEqual(config["mcp"]["servers"]["other"], {"command": ["other"]})
+            self.assertEqual(config["mcp"]["other"], {"command": ["other"]})
             self.assertEqual(config["mcp"]["timeout"], 30000)
+
+    def test_opencode_conflicts_preserve_config_and_skill(self):
+        for entries in (
+            {"compute_relay": {"url": "https://example.org", "type": "remote"}},
+            {"compute_relay": {}},
+            {"compute_relay": {"command": ["python3", "/old/compute_handoff.py", "mcp"]},
+             "servers": {"compute_relay": {"command": ["other"]}}},
+        ):
+            with self.subTest(entries=entries), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                relay_config = home / "relay.json"
+                relay_config.write_text(json.dumps({"ssh_host": "dev@192.0.2.8", "remote_workdir": "~/work"}))
+                cfg = home / ".config" / "opencode" / "opencode.json"
+                cfg.parent.mkdir(parents=True)
+                original = json.dumps({"mcp": entries})
+                cfg.write_text(original)
+                skill = cfg.parent / "skills" / "compute-handoff" / "SKILL.md"
+                skill.parent.mkdir(parents=True)
+                skill.write_text("existing skill")
+                with patch.dict(os.environ, {"HOME": str(home)}), patch.object(relay_app, "CONFIG_PATH", relay_config):
+                    with self.assertRaises(ValueError):
+                        relay_app.integrate_agent("opencode")
+                self.assertEqual(cfg.read_text(), original)
+                self.assertEqual(skill.read_text(), "existing skill")
 
     @unittest.skipIf(tomllib is None, "Codex config editing uses the bundled Python 3.11+ runtime")
     def test_codex_toml_repair_preserves_other_settings_and_sections(self):

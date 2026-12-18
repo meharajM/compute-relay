@@ -360,6 +360,7 @@ HTML = """<!doctype html>
           <button class="primary" type="button" id="agentSend" onclick="submitModelTask()">Send to Worker</button>
           <button type="button" id="agentCancel" onclick="readModelTask(true)" hidden>Cancel task</button>
           <button type="button" id="agentResume" onclick="readModelTask(false)" hidden>Check again</button>
+          <button type="button" id="agentRecover" onclick="recoverModelSubmission()" hidden>Recover previous submission</button>
         </div>
         <p class="muted" id="taskOut" role="status"></p>
         <pre id="agentOut" tabindex="0" aria-label="Worker response" hidden></pre>
@@ -1036,12 +1037,46 @@ function pendingModelRequest(fingerprint) {
   try { return JSON.parse(sessionStorage.getItem(modelPendingStorageKey(fingerprint)) || 'null'); }
   catch (_) { return null; }
 }
+function showModelRecovery() {
+  document.getElementById('agentRecover').hidden = !pendingModelRequest(modelWorkerFingerprint)?.lookupDigest;
+}
+async function recoverModelSubmission() {
+  const fingerprint = modelWorkerFingerprint;
+  const pending = pendingModelRequest(fingerprint);
+  if (!pending || !pending.lookupDigest) return;
+  const revision = modelViewRevision;
+  const status = document.getElementById('taskOut');
+  const button = document.getElementById('agentRecover');
+  button.disabled = true;
+  try {
+    const task = await api('/api/local-agent', {method: 'POST', body: JSON.stringify({
+      op: 'task.lookup', worker_fingerprint: fingerprint, submission_id: pending.id, digest: pending.lookupDigest
+    })});
+    if (revision !== modelViewRevision || fingerprint !== modelWorkerFingerprint ||
+        pendingModelRequest(fingerprint)?.id !== pending.id) return;
+    if (!task.ok || !task.id) throw new Error(task.error || 'Receipt unavailable.');
+    modelTask = {id: task.id, sequence: 0};
+    sessionStorage.setItem(modelTaskStorageKey(fingerprint), JSON.stringify(modelTask));
+    sessionStorage.removeItem(modelPendingStorageKey(fingerprint));
+    document.getElementById('agentPrompt').disabled = true;
+    document.getElementById('agentSend').disabled = true;
+    document.getElementById('agentCancel').hidden = false;
+    document.getElementById('agentOut').hidden = false;
+    readModelTask(false);
+  } catch (error) {
+    if (revision === modelViewRevision) status.textContent = error.message + ' Submission outcome remains unknown.';
+  } finally {
+    button.disabled = false;
+    showModelRecovery();
+  }
+}
 function setModelWorker(fingerprint, connected) {
   const next = typeof fingerprint === 'string' ? fingerprint : '';
   const changed = next !== modelWorkerFingerprint;
   const connectionChanged = Boolean(connected) !== modelWorkerConnected;
   modelWorkerFingerprint = next;
   modelWorkerConnected = Boolean(next && connected);
+  showModelRecovery();
   const ready = Boolean(next && connected);
   document.getElementById('checkModels').disabled = !ready;
   document.getElementById('modelForm').hidden = !ready ||
@@ -1081,7 +1116,7 @@ function setModelWorker(fingerprint, connected) {
   else if (!connected) document.getElementById('modelStatus').textContent = 'Start Host and verify the paired Worker status.';
   else if ((changed || connectionChanged) && !modelTask && !modelCheckBusy) {
     document.getElementById('modelStatus').textContent = pendingModelRequest(next)
-      ? 'A previous submission may be pending. Check models and re-enter the same text to recover it.'
+      ? 'A previous submission may still be running. Check the original Worker before starting another task.'
       : 'Worker status verified. Check models after the Worker owner approves local inference.';
   }
   if (ready && modelTask) readModelTask(false);
@@ -1142,22 +1177,26 @@ async function submitModelTask() {
   document.getElementById('agentOut').textContent = '';
   document.getElementById('agentOut').hidden = false;
   try {
-    const bytes = new TextEncoder().encode(JSON.stringify([model, prompt]));
-    const hash = await crypto.subtle.digest('SHA-256', bytes);
-    const digest = Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join('');
     if (revision !== modelViewRevision || fingerprint !== modelWorkerFingerprint || modelTask) return;
     const pending = pendingModelRequest(fingerprint);
-    const fresh = pending && Date.now() - pending.created < 300000;
     if (pending) {
-      const message = pending.digest === digest && fresh
-        ? 'The previous submission may have reached the Worker. Retry only if the same Worker service is still running and the task is within five minutes. Continue?'
-        : 'A previous submission may still be running. Start a new task and discard its recovery ID?';
+      const message = 'A previous submission may still be running. Check the original Worker before starting a new task. Start a new task and discard the previous receipt?';
       if (!window.confirm(message)) return;
     }
-    requestId = pending && pending.digest === digest && fresh ? pending.id : crypto.randomUUID();
+    requestId = crypto.randomUUID();
     modelRequestId = requestId;
-    const created = pending?.id === requestId ? pending.created : Date.now();
-    sessionStorage.setItem(modelPendingStorageKey(fingerprint), JSON.stringify({id: requestId, digest, created}));
+    const created = Date.now();
+    const fields = {kind: 'generate', max_tokens: 256, model, text: prompt, timeout: 180};
+    const canonical = '{' + Object.entries(fields).map(([key, value]) =>
+      JSON.stringify(key) + ': ' + JSON.stringify(value)
+    ).join(', ') + '}';
+    const asciiCanonical = canonical.replace(/[\\u007f-\\uffff]/g,
+      c => '\\\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+    const lookupHash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(asciiCanonical));
+    const lookupDigest = Array.from(new Uint8Array(lookupHash), n => n.toString(16).padStart(2, '0')).join('');
+    if (revision !== modelViewRevision || fingerprint !== modelWorkerFingerprint || modelTask) return;
+    sessionStorage.setItem(modelPendingStorageKey(fingerprint), JSON.stringify({id: requestId, created, lookupDigest}));
+    showModelRecovery();
     const task = await api('/api/local-agent', {method: 'POST', body: JSON.stringify({
       op: 'task.submit', worker_fingerprint: fingerprint, model,
       text: prompt, max_tokens: 256, timeout: 180, request_id: requestId
@@ -1166,6 +1205,7 @@ async function submitModelTask() {
     if (task.ok && task.id && saved?.id === requestId && !sessionStorage.getItem(modelTaskStorageKey(fingerprint))) {
       sessionStorage.setItem(modelTaskStorageKey(fingerprint), JSON.stringify({id: task.id, sequence: 0}));
       sessionStorage.removeItem(modelPendingStorageKey(fingerprint));
+      showModelRecovery();
     }
     if (revision !== modelViewRevision || fingerprint !== modelWorkerFingerprint || requestId !== modelRequestId) {
       if (fingerprint === modelWorkerFingerprint && task.ok && task.id && !modelTask && !modelRequestId &&
@@ -2601,7 +2641,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     not config["worker_host_fingerprint"].isascii() or not hmac.compare_digest(fingerprint, config["worker_host_fingerprint"])):
                 self._send_json({"ok": False, "code": "worker_changed", "error": "The paired Worker changed. Check status and models again."}, status=409)
                 return
-            if payload.get("op") not in ("task.submit", "task.get", "task.cancel"):
+            if payload.get("op") not in ("task.submit", "task.get", "task.cancel", "task.lookup"):
                 self._send_json({"ok": False, "code": "invalid_request", "error": "Choose a Worker task action."}, status=400)
                 return
             result = compute_handoff.request_worker(config, {**payload, "worker_fingerprint": fingerprint}, config_path=CONFIG_PATH)
@@ -2979,7 +3019,8 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
             previous = section.get("compute_relay", {})
             if not isinstance(previous, dict):
                 raise ValueError(f"compute_relay entry must be an object in {cfg_path}")
-            _check_owned_entry(previous)
+            if "compute_relay" in section:
+                _check_owned_entry(previous)
             section["compute_relay"] = {**previous, **entry}
             atomic_write_json(cfg_path, data)
         return f"mcp -> {cfg_path}"
@@ -2993,13 +3034,15 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
             servers = mcp.setdefault("servers", {})
             if not isinstance(servers, dict):
                 raise ValueError(f"mcp.servers must be a JSON object in {cfg_path}")
-            for name in list(mcp):
-                if name not in ("servers", "timeout"):
-                    servers.setdefault(name, mcp.pop(name))
+            if "compute_relay" in mcp and "compute_relay" in servers:
+                raise ValueError("Duplicate compute_relay entries. Review the OpenCode configuration first.")
+            if "compute_relay" in mcp:
+                servers["compute_relay"] = mcp.pop("compute_relay")
             previous = servers.get("compute_relay", {})
             if not isinstance(previous, dict):
                 raise ValueError(f"compute_relay entry must be an object in {cfg_path}")
-            _check_owned_entry(previous)
+            if "compute_relay" in servers:
+                _check_owned_entry(previous)
             entry = {**previous, "type": "local", "command": [sys.executable, *mcp_args], "disabled": False}
             entry.pop("enabled", None)
             servers["compute_relay"] = entry
@@ -3011,9 +3054,8 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
         arguments = previous.get("args", [])
         if isinstance(command, list):
             command, arguments = (command[0], command[1:]) if command else (None, [])
-        if command is None:
-            return
-        if (not isinstance(command, str) or not isinstance(arguments, list) or
+        if ("url" in previous or previous.get("type") == "remote" or
+                not isinstance(command, str) or not command or not isinstance(arguments, list) or
                 not any(isinstance(arg, str) and pathlib.Path(arg).name == "compute_handoff.py"
                         for arg in arguments) or "mcp" not in arguments):
             raise ValueError("An existing compute_relay entry belongs to another configuration. Review it before connecting.")
@@ -3032,7 +3074,8 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
             previous = servers.get("compute_relay", {})
             if not isinstance(previous, dict):
                 raise ValueError(f"compute_relay must be a TOML table in {cfg_path}")
-            _check_owned_entry(previous)
+            if "compute_relay" in servers:
+                _check_owned_entry(previous)
 
             lines = existing.splitlines()
             section = re.compile(r'^\s*\[mcp_servers\.(?:"compute_relay"|compute_relay)\]\s*(?:#.*)?$')
@@ -3133,8 +3176,8 @@ def integrate_agent(agent: str) -> tuple[bool, str]:
         return True, f"VS Code Copilot configured ({s_msg}; {m_msg}; {verification_message})"
 
     if agent == "opencode":
-        s_msg = _copy_skill(home / ".config" / "opencode" / "skills" / "compute-handoff")
         m_msg = _update_opencode(home / ".config" / "opencode" / "opencode.json")
+        s_msg = _copy_skill(home / ".config" / "opencode" / "skills" / "compute-handoff")
         return True, f"OpenCode configured ({s_msg}; {m_msg}; {verification_message})"
 
     return False, f"Unknown agent: {agent}"

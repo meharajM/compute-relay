@@ -69,6 +69,9 @@ In this work, a stale `codex/worker-connection` branch was not merged wholesale 
 
 ## Install, repair, and app identity
 
+- The setup path passes the reviewed package actions to the privileged helper. Start refuses to install missing prerequisites without approval. A changed simulation requires a new review. The full package transaction and interruption checks remain open.
+- Desktop recovery can look up a submission using its original Worker fingerprint and payload digest. An unavailable receipt leaves the outcome unknown. A new task requires explicit confirmation and a fresh ID.
+
 - Package metadata/dependency validation, successful OS installation, and successful app launch are three separate checks.
 - Verify the installed package version and actual launched path before diagnosing missing controls. A built DEB does not prove it was installed, and an old AppImage can remain the active launcher.
 - After a Linux package upgrade, fully close old Electron windows before testing Worker controls. An old app process keeps its previously loaded Python backend after files on disk change. On 2026-12-04, two pre-upgrade app/backend pairs remained open. One could not display PolicyKit authentication without a controlling terminal. The other started the fixed service, then its stale readiness check reported failure and stopped it. After the user reopened the installed app, its fresh backend started Worker successfully. The UI reported Worker running and the service remained active for 25 seconds.

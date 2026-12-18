@@ -134,12 +134,12 @@ def request_worker(
 ) -> dict[str, Any]:
     config_path = config_path or (Path(config["_config_path"]) if config.get("_config_path") else None)
     op = payload.get("op") if isinstance(payload, dict) else None
-    if op in TOOL_OPERATIONS.values():
+    if op in TOOL_OPERATIONS.values() or op == "task.lookup":
         if config_path is not None and not host_role_ready(config_path):
             return {"ok": False, "code": "host_stopped", "error": "Start Host in Compute Relay first."}
         payload = payload.copy()
         fingerprint = payload.pop("worker_fingerprint", None)
-        if op in ("task.submit", "task.get", "task.cancel") or fingerprint is not None:
+        if op in ("task.submit", "task.get", "task.cancel", "task.lookup") or fingerprint is not None:
             expected = config.get("worker_host_fingerprint")
             if (not isinstance(fingerprint, str) or not fingerprint.isascii() or not isinstance(expected, str)
                     or not expected.isascii() or not hmac.compare_digest(fingerprint, expected)):
@@ -147,7 +147,7 @@ def request_worker(
     if payload == {"op": "status"}:
         request = {"protocol_version": 1, "request_id": str(uuid.uuid4()),
                    "operation": "worker.status", "payload": {}}
-    elif op in TOOL_OPERATIONS.values():
+    elif op in TOOL_OPERATIONS.values() or op == "task.lookup":
         try:
             request = inference_request(payload)
         except ValueError as error:

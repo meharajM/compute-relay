@@ -316,6 +316,13 @@ Numbers refer to [RLY work items](#work-queue) and source links use line numbers
   - Stage one versioned restricted setup path across these, release notes, architecture, protocol, bundled skill and troubleshooting. Label historical material and demos, remove legacy defaults and separate source preview from observed live capabilities.
   - **Verify** 09a–d, D1–D4 and C1/C2. A new user and a fresh agent must find the same accepted artifacts and permissions. No fallback to account SSH. Publish only in authorized RLY-24.
 
+### Fix checkpoint — 18 December
+
+- [x] **Socket test source fix** — The upstream `ab63b25` change uses explicit peer roles and avoids writing to an already rejected socket. Repeat on Ubuntu and macOS in RLY-17.
+- [x] **Package approval source fix** — Pass the reviewed action list even when empty. Start rejects missing packages without approval, and a changed simulation stops installation. The full transaction and interruption work remains open in RLY-06/08/14/16.
+- [x] **Desktop receipt and client preservation source fixes** — Recover through a fingerprint-bound, read-only lookup using the original submission digest. A new submission needs a fresh ID and confirmation. Preserve unrelated OpenCode entries and reject conflicting or unowned entries before copying the skill. Tests cover a Unicode digest, changed Worker, package drift and configuration conflicts. RLY-10/11/15 still require independent review and installed acceptance.
+- [ ] **Next** — Connect and verify the isolated model runtime in RLY-09, then finish acquisition in RLY-14. Complete the durable setup, refresh recovery, pairing and release trust work. Repeat P1 on the integrated revision and keep hardware acceptance open.
+
 ### Parallel implementation checkpoint
 
 | Dependency | Verified observation on 18 December | Owner and first action to unblock |

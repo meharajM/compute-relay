@@ -413,7 +413,7 @@ const sessionStorage = {
   setItem(k, v) { values.set(k, v); },
   removeItem(k) { values.delete(k); }
 };
-const elements = {agentPrompt: {value: 'private question'}, agentModel: {value: 'small'}};
+const elements = {agentPrompt: {value: 'private question ✓'}, agentModel: {value: 'small'}};
 const document = {getElementById(k) { return elements[k] ||= {}; }};
 let modelWorkerFingerprint = 'worker-a', modelViewRevision = 1, modelRequestId = '', modelTask = null;
 const window = {confirm() { return true; }};
@@ -435,9 +435,12 @@ function readModelTask() {}
   await submitModelTask();
   const pending = JSON.parse(sessionStorage.getItem(modelPendingStorageKey('worker-a')));
   assert(pending && !JSON.stringify(pending).includes('private question'));
+  assert.strictEqual(pending.lookupDigest, 'EXPECTED_DIGEST');
   mode = 'ok';
-  await submitModelTask();
-  assert.strictEqual(calls[0].request_id, calls[1].request_id);
+  await recoverModelSubmission();
+  assert.strictEqual(calls[1].op, 'task.lookup');
+  assert.strictEqual(calls[1].submission_id, calls[0].request_id);
+  assert.strictEqual(calls[1].digest, pending.lookupDigest);
   assert.strictEqual(modelTask.id, 'a'.repeat(32));
   values.clear(); modelTask = null; modelRequestId = ''; mode = 'wait';
   const work = submitModelTask();
@@ -449,7 +452,12 @@ function readModelTask() {}
   assert.strictEqual(modelRequestId, 'newer');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
-        subprocess.run([shutil.which("node"), "-e", check], check=True, capture_output=True, text=True)
+        import hashlib
+        import json
+        payload = {"kind": "generate", "model": "small", "text": "private question ✓", "max_tokens": 256, "timeout": 180}
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        subprocess.run([shutil.which("node"), "-e", check.replace("EXPECTED_DIGEST", digest)],
+                       check=True, capture_output=True, text=True)
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for UI behavior checks")
     def test_evaluated_desktop_script_parses(self):
