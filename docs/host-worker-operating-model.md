@@ -14,7 +14,7 @@ The desktop **Pair Worker** flow in source prepares a Relay-only Ed25519 identit
 
 ## Desktop installation and relaunch flow
 
-The 0.2.19 source includes the following checks. [Installed verification](../plans/single-install-setup.md#trusted-installation-and-release) remains open on the physical Linux device. Earlier previews use the earlier relaunch check.
+The [0.2.19 preview](https://github.com/meharajM/compute-relay/releases/tag/v0.2.19-preview.1) includes the following checks. Container upgrade and reinstall tests passed. [Installed verification](../plans/single-install-setup.md#trusted-installation-and-release) remains open on the physical Linux device. The 0.2.18 preview uses the earlier relaunch check.
 
 1. Electron Builder embeds the source commit in the packaged `package.json`. The packaging hook writes the same commit and version to `relay/build-info.json` and checks the packaged Python resources against the source.
 2. The Linux desktop captures its running version and commit from the packaged metadata at startup. It reads the installed manifest on focus and every five seconds. The archive must match the manifest's SHA-256 before a different version or commit prompts for a relaunch. Reinstalling the same build does not prompt. An incomplete installation must finish or be repaired before this check can identify the installed build.

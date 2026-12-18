@@ -1,5 +1,11 @@
 # Compute Relay no-terminal setup
 
+## 0.2.19 preview release — 2026-12-18
+
+- Published [v0.2.19-preview.1](https://github.com/meharajM/compute-relay/releases/tag/v0.2.19-preview.1) from `d900de9`. GitHub asset digests matched the verified Mac and Linux downloads.
+- [Source CI](https://github.com/meharajM/compute-relay/actions/runs/50281491902) and [package CI](https://github.com/meharajM/compute-relay/actions/runs/50281492098) passed. A clean Ubuntu container installed and ran the Linux executable. A Debian desktop container reproduced the old prompt, reopened after upgrading and showed no prompt after a same-build reinstall.
+- The preview is ad hoc signed on Mac and lacks a signed Linux release manifest. Physical Linux upgrade, pairing and model handoff remain unverified. Signed release acceptance remains open.
+
 ## Desktop archive consistency — 2026-12-18
 
 - A partial install can leave the desktop archive and resource manifest from different builds. The restart check now requires the archive digest recorded in the manifest. Both package jobs verify the embedded version, commit and archive digest.
@@ -16,7 +22,7 @@
 ## Desktop relaunch loop — 2026-12-18
 
 - A read-only Electron filesystem probe returned inode 1 and then 2 for the same `app.asar`; the underlying file retained its inode. The old Linux check included the virtual inode in its build identity, causing false relaunch prompts.
-- Source now compares the packaged version and commit with the installed manifest, and relaunches the installed Linux executable. The next source version is `0.2.19`. Linux SSH timed out before authentication, so the physical install and relaunch remain unverified. No new release has been published.
+- Source now compares the packaged version and commit with the installed manifest, and relaunches the installed Linux executable. The next source version is `0.2.19`. Linux SSH timed out before authentication, so the physical install and relaunch remain unverified. No new release had been published at that checkpoint.
 
 ## Launch blocker fixes — 2026-12-18
 
