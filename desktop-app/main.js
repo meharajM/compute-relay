@@ -258,6 +258,7 @@ function startBackend() {
         PYTHONDONTWRITEBYTECODE: "1",
         COMPUTE_RELAY_SESSION_TOKEN: token,
         COMPUTE_RELAY_APP_VERSION: app.getVersion(),
+        COMPUTE_RELAY_PARENT_PID: String(process.pid),
       },
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,

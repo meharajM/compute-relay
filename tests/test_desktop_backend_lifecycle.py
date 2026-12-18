@@ -1,0 +1,83 @@
+from __future__ import annotations
+
+import os
+import pathlib
+import selectors
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def process_is_running(pid: int) -> bool:
+    result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    state = result.stdout.strip()
+    return bool(state) and not state.startswith("Z")
+
+
+class DesktopBackendLifecycleTests(unittest.TestCase):
+    def test_backend_exits_when_native_parent_disappears(self):
+        wrapper = r'''import os, subprocess, sys, time
+root = sys.argv[1]
+env = os.environ.copy()
+env["COMPUTE_RELAY_PARENT_PID"] = str(os.getpid())
+env["COMPUTE_RELAY_SESSION_TOKEN"] = "a" * 64
+child = subprocess.Popen(
+    [sys.executable, "-B", os.path.join(root, "app", "relay_app.py"), "--port", "0", "--no-browser"],
+    cwd=root, env=env,
+)
+print("BACKEND_PID=" + str(child.pid), flush=True)
+time.sleep(60)
+'''
+        with tempfile.TemporaryDirectory(prefix="relay-parent-exit-") as profile:
+            environment = os.environ.copy()
+            environment["HOME"] = profile
+            environment["XDG_CONFIG_HOME"] = profile
+            parent = subprocess.Popen(
+                [sys.executable, "-c", wrapper, str(ROOT)], cwd=ROOT, env=environment,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+            )
+            backend_pid = None
+            selector = selectors.DefaultSelector()
+            selector.register(parent.stdout, selectors.EVENT_READ)
+            try:
+                deadline = time.monotonic() + 10
+                ready = False
+                while time.monotonic() < deadline:
+                    if not selector.select(timeout=max(0, deadline - time.monotonic())):
+                        break
+                    line = parent.stdout.readline().strip()
+                    if line.startswith("BACKEND_PID="):
+                        backend_pid = int(line.split("=", 1)[1])
+                    elif line.startswith("COMPUTE_RELAY_READY="):
+                        ready = True
+                    if ready and backend_pid is not None:
+                        break
+                self.assertTrue(ready, "the isolated backend did not start")
+                self.assertIsNotNone(backend_pid)
+                self.assertTrue(process_is_running(backend_pid))
+
+                parent.send_signal(signal.SIGKILL)
+                parent.wait(timeout=3)
+                deadline = time.monotonic() + 6
+                while time.monotonic() < deadline and process_is_running(backend_pid):
+                    time.sleep(0.1)
+                self.assertFalse(process_is_running(backend_pid), "the backend outlived its desktop parent")
+            finally:
+                selector.close()
+                if parent.stdout is not None:
+                    parent.stdout.close()
+                if parent.poll() is None:
+                    parent.kill()
+                    parent.wait(timeout=3)
+                if backend_pid is not None and process_is_running(backend_pid):
+                    os.kill(backend_pid, signal.SIGKILL)
+
+
+if __name__ == "__main__":
+    unittest.main()

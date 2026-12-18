@@ -68,6 +68,14 @@ WORKER_PAIRING_REVIEW_LOCK = threading.Lock()
 WORKER_UPDATE_PENDING = pathlib.Path("/var/lib/compute-relay-worker-update-pending")
 
 
+def _watch_desktop_parent(parent_pid: int, stop: threading.Event) -> None:
+    """Stop this UI backend if its native desktop process disappears."""
+    while not stop.wait(0.5):
+        if os.getppid() != parent_pid:
+            os.kill(os.getpid(), signal.SIGTERM)
+            return
+
+
 def _worker_update_pending_message(running: bool) -> str:
     try:
         info = WORKER_UPDATE_PENDING.lstat()
@@ -166,7 +174,7 @@ HTML = """<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Compute Relay App</title>
+<title>Compute Relay</title>
 <style>
   :root {
     color-scheme: light;
@@ -3195,6 +3203,17 @@ def main() -> int:
 
     if args.worker_service:
         return worker_service_main()
+    parent_pid = None
+    parent_pid_value = os.environ.get("COMPUTE_RELAY_PARENT_PID")
+    if parent_pid_value is not None:
+        try:
+            parent_pid = int(parent_pid_value)
+        except ValueError:
+            print("The desktop app process identity is invalid.", file=sys.stderr)
+            return 2
+        if parent_pid <= 1 or os.getppid() != parent_pid:
+            print("The desktop app closed before its local service was ready.", file=sys.stderr)
+            return 2
     load_saved_role()
     if args.mode:
         ok, message = apply_mode(args.mode)
@@ -3214,11 +3233,23 @@ def main() -> int:
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, request_shutdown)
+    parent_watch_stop = threading.Event()
+    parent_watch = None
+    if parent_pid is not None:
+        parent_watch = threading.Thread(
+            target=_watch_desktop_parent, args=(parent_pid, parent_watch_stop),
+            daemon=True, name="desktop-parent-watch",
+        )
     try:
+        if parent_watch is not None:
+            parent_watch.start()
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nStopping Compute Relay App.")
     finally:
+        parent_watch_stop.set()
+        if parent_watch is not None:
+            parent_watch.join(timeout=1)
         host_session.release(HOST_SESSION)
         BEACON.stop()
         SCANNER.stop()

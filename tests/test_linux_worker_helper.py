@@ -981,6 +981,8 @@ class LinuxWorkerHelperTests(unittest.TestCase):
                 patch.object(worker_helper, "install_packages", side_effect=lambda *_: calls.append("packages")), \
                 patch.object(worker_helper, "prepare_ssh", side_effect=lambda: calls.append("ssh")), \
                 patch.object(worker_helper, "install_unit", side_effect=lambda *_: calls.append("unit")), \
+                patch.object(worker_helper, "_worker_refresh_pending", return_value=False), \
+                patch.object(worker_helper, "_set_worker_refresh_pending"), \
                 patch.object(worker_helper, "run", side_effect=lambda argv: commands.append(argv) or True), \
                 patch.object(worker_helper.subprocess, "run", return_value=completed):
             self.assertEqual(worker_helper.main(), None)

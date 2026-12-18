@@ -10,6 +10,8 @@ The first target is an Apple silicon Mac Host and a Linux amd64 Worker on the sa
 
 **18 December preview release.** [v0.2.19-preview.1](https://github.com/meharajM/compute-relay/releases/tag/v0.2.19-preview.1) contains the Mac and Linux builds from `d900de9`. [Source CI](https://github.com/meharajM/compute-relay/actions/runs/50281491902) and [package CI](https://github.com/meharajM/compute-relay/actions/runs/50281492098) passed. Clean Ubuntu installation and a Debian desktop upgrade and same-build reinstall passed in containers. The old relaunch prompt disappeared after upgrading. Physical Linux pairing, Worker handoff and signed release acceptance remain open.
 
+**18 December physical-device UX follow-up.** This task is checking the latest `main` build on Linux Mint 22.2, including the installed desktop and Worker experience, then repairing confirmed regressions and checking Mac/shared paths. Keep package, running app/backend and Worker identities separate. The v0.2.19 baseline at `d900de9` had ten detached desktop backends. An isolated parent-death test reproduced the orphan listeners; source now passes the regression test. Installed package verification and Mac CI remain open.
+
 **18 December packaging regression check.** Source now binds the desktop archive to the installed manifest and checks packaged metadata in both platform builds. Automated checks cover mismatched archives and repeated identity reads. Keep physical Linux upgrade and relaunch acceptance open until observed on the device.
 
 **18 December clean Linux install check.** A disposable Debian container exposed missing `libgbm1`. The package now declares it and the package checks require it. Verify clean installation and launch again with the rebuilt package. Physical hardware acceptance remains open.
@@ -69,6 +71,7 @@ Use GPT Luna when selectable. Record the actual model used by each agent and eva
 | RLY-16 · 18 Dec 2026 | review · recovery | Updater, helper, lifecycle and UI | Recover abandoned drains and failed restarts. Expose exact-version repair and test safe removal. | Missing socket now defers. Lost replies and uncertain service state still need reconciliation. |
 | RLY-17 · 18 Dec 2026 | review · coordinator and Worker reviewer | Through `167793c` · [CI evidence](#parallel-implementation-checkpoint) | Pin every socket peer role and repeat P1 on the final integrated revision with both Python versions. | Ubuntu regression fixed. All three source jobs passed. Signed acceptance remains separate. |
 | RLY-18 · 18 Dec 2026 | blocked · evaluator | Harness² role-reconcile task | Resume model evaluation after Codex authorization is restored. | No model artifact or improvement score because of revoked-token 401. |
+| DEVICE-QA · 18 Dec 2026 | active · coordinator | `bacc9ce` · Mint 22.2 x86_64 | Build and install the latest main package, exercise installed Linux Host/Worker setup and status, verify backend cleanup and title fixes, and run cross-platform regression checks. | Parent-death leak reproduced and fixed in source; title corrected; device-state-dependent test isolated. Full source suite: 450 tests passed. Package build/install, installed relaunch and Mac CI remain open. |
 
 ### Current evidence
 

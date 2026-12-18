@@ -28,6 +28,10 @@ def host_public_key(seed=b"h" * 32):
 
 
 class SetupUITests(unittest.TestCase):
+    def test_desktop_document_title_uses_product_name(self):
+        self.assertIn("<title>Compute Relay</title>", relay_app.HTML)
+        self.assertNotIn("<title>Compute Relay App</title>", relay_app.HTML)
+
     def test_worker_refresh_pending_message_tracks_running_state(self):
         pending = Mock()
         pending.lstat.side_effect = FileNotFoundError

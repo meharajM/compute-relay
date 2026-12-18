@@ -6,6 +6,13 @@
 - [Source CI](https://github.com/meharajM/compute-relay/actions/runs/50281491902) and [package CI](https://github.com/meharajM/compute-relay/actions/runs/50281492098) passed. A clean Ubuntu container installed and ran the Linux executable. A Debian desktop container reproduced the old prompt, reopened after upgrading and showed no prompt after a same-build reinstall.
 - The preview is ad hoc signed on Mac and lacks a signed Linux release manifest. Physical Linux upgrade, pairing and model handoff remain unverified. Signed release acceptance remains open.
 
+## Physical Mint UX follow-up — 2026-12-18
+
+- Fast-forwarded the clean Linux Mint 22.2 x86_64 checkout from `4e7eb91` to `bacc9ce`. The installed desktop was v0.2.19 with build identity `d900de9`; the Worker system service remained active from 09:31 while package files were updated at 16:31. A root-owned refresh-pending marker and the UI's “finish current work, then Stop and Start” notice were present. The task socket was absent, so the helper correctly could not prove the old service idle. No Worker restart or credential change was made.
+- Ten old UI backends had PPID 1 and ten distinct loopback listeners, using about 3–40 MiB each. A disposable Python-parent process reproduced the backend surviving `SIGKILL` of its parent. The desktop now passes its PID to the child, and the child exits when that parent disappears. Normal window-close behavior still keeps the Electron app available for reopening.
+- Corrected the native window title from “Compute Relay App” to “Compute Relay.” The installed 0.2.19 update check completed as “up to date.” The read-only Worker “Check setup” action completed with “No changes made.” Forced AT-SPI inspection exposed the named controls and status regions; the desktop session's screen-reader setting was off during the ordinary launch.
+- The first full run at `bacc9ce` ran 448 tests and failed one helper test because it read this device's real refresh-pending marker. The test now isolates that host state and its pending-marker writes. After the product/test fixes, `python3 -B -m unittest discover -s tests -v` passed all 450 tests; the Electron build-identity test passed under Node 22.23.4. Fresh package build, install/relaunch verification, cleanup of existing orphan backends, and Mac CI remain open.
+
 ## Desktop archive consistency — 2026-12-18
 
 - A partial install can leave the desktop archive and resource manifest from different builds. The restart check now requires the archive digest recorded in the manifest. Both package jobs verify the embedded version, commit and archive digest.
