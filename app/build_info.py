@@ -23,10 +23,11 @@ def _unique_object(pairs):
 
 
 def _validate(data):
-    if not isinstance(data, dict) or set(data) != {
-        "version", "commit", "platform", "arch", "protocol", "files"
-    }:
+    fields = {"version", "commit", "platform", "arch", "protocol", "files"}
+    if not isinstance(data, dict) or set(data) not in (fields, fields | {"desktop_asar_sha256"}):
         raise ValueError("invalid fields")
+    if "desktop_asar_sha256" in data and not re.fullmatch(r"[0-9a-f]{64}", data["desktop_asar_sha256"]):
+        raise ValueError("invalid desktop archive digest")
     if not (
         re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,9}){2}", data["version"])
         and re.fullmatch(r"[0-9a-f]{40}", data["commit"])

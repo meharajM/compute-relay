@@ -25,6 +25,7 @@
     "productName": "Compute Relay",
     "files": [
       "main.js",
+      "build-identity.js",
       "preload.js",
       "package.json"
     ],

@@ -1,5 +1,10 @@
 # Compute Relay no-terminal setup
 
+## Desktop archive consistency — 2026-12-18
+
+- A partial install can leave the desktop archive and resource manifest from different builds. The restart check now requires the archive digest recorded in the manifest. Both package jobs verify the embedded version, commit and archive digest.
+- The local Python suite passed 448 tests with 28 skips. The identity regression test passed under Node and Electron's Node runtime. Physical Linux upgrade and relaunch acceptance remain open.
+
 ## Research on the remaining launch work — 2026-12-18
 
 - Reconciled the [single tracker](plans/single-install-setup.md#implementation-decisions-for-the-remaining-work) with `ff155de` through `167793c`. [CI](https://github.com/meharajM/compute-relay/actions/runs/50255186537) passed on the relaunch fix. The next implementation session starts with shared fixtures for package consent, runtime isolation and receipt recovery.

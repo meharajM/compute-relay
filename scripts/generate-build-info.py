@@ -21,7 +21,7 @@ def git(source, *args):
     )
 
 
-def generate(source, root, version, platform, arch, commit, required):
+def generate(source, root, version, platform, arch, commit, required, desktop_asar=None):
     manifest = root / "build-info.json"
     try:
         if root.is_symlink() or not root.is_dir():
@@ -69,6 +69,10 @@ def generate(source, root, version, platform, arch, commit, required):
 
         data = dict(version=version, commit=commit, platform=platform, arch=arch,
                     protocol=1, files=files)
+        if desktop_asar is not None:
+            if desktop_asar.is_symlink() or not desktop_asar.is_file() or desktop_asar.stat().st_size > 32 * 1024 * 1024:
+                raise ValueError("missing, unsafe or oversized desktop archive")
+            data["desktop_asar_sha256"] = hashlib.sha256(desktop_asar.read_bytes()).hexdigest()
         _validate(data)
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=root, delete=False) as stream:
             temporary = Path(stream.name)
@@ -97,9 +101,10 @@ def main():
     parser.add_argument("arch")
     parser.add_argument("--commit", default=os.environ.get("GITHUB_SHA", ""))
     parser.add_argument("--required", action="store_true")
+    parser.add_argument("--desktop-asar", type=Path)
     args = parser.parse_args()
     try:
-        generate(SOURCE, args.root, args.version, args.platform, args.arch, args.commit, args.required)
+        generate(SOURCE, args.root, args.version, args.platform, args.arch, args.commit, args.required, args.desktop_asar)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Cannot verify Relay build resources: {error}\n")
 

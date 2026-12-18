@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -161,6 +162,19 @@ class BuildInfoPackagingTests(unittest.TestCase):
         self.generate(platform="darwin")
         self.assertTrue(inspect_build(self.root)["verified"])
         self.assertNotIn("linux_worker_helper.py", json.loads(self.manifest.read_text())["files"])
+
+    def test_desktop_archive_is_bound_to_manifest(self):
+        archive = self.root.parent / "app.asar"
+        archive.write_bytes(b"packaged desktop")
+        self.generator.generate(self.source, self.root, "0.2.14", "linux", "arm64",
+                                self.commit, True, archive)
+        self.assertEqual(json.loads(self.manifest.read_text())["desktop_asar_sha256"],
+                         hashlib.sha256(b"packaged desktop").hexdigest())
+        archive.unlink()
+        with self.assertRaisesRegex(ValueError, "desktop archive"):
+            self.generator.generate(self.source, self.root, "0.2.14", "linux", "arm64",
+                                    self.commit, True, archive)
+        self.assertFalse(self.manifest.exists())
 
     def test_linux_release_keyring_is_bound_to_the_build_manifest(self):
         keyring = self.root / "release-keyring.gpg"

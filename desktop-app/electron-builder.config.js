@@ -37,6 +37,7 @@ module.exports = {
     const args = [
       path.join(__dirname, "../scripts/generate-build-info.py"),
       helperRoot, version, electronPlatformName, architecture,
+      "--desktop-asar", path.join(resourceRoot, "app.asar"),
     ];
     if ([process.env.CI, process.env.GITHUB_ACTIONS, process.env.COMPUTE_RELAY_RELEASE]
         .some(value => value === "true" || value === "1")) {

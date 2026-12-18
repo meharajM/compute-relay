@@ -3,6 +3,7 @@ const { spawn } = require("child_process");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
+const { buildIdentity, installedBuildIdentity } = require("./build-identity");
 
 let backend = null;
 let mainWindow = null;
@@ -17,23 +18,6 @@ const macUpdate = process.platform === "darwin" && process.arch === "arm64";
 const updatesSupported = app.isPackaged && (linuxUpdate || macUpdate);
 let update = { phase: updatesSupported ? "idle" : "unsupported", message: "" };
 
-function buildIdentity(version, commit) {
-  if (typeof version !== "string" || typeof commit !== "string" ||
-      !/^\d{1,9}(?:\.\d{1,9}){2}$/.test(version) || !/^[0-9a-f]{40}$/.test(commit)) return null;
-  return { identity: `${version}:${commit}`, version, commit };
-}
-
-function installedBuildIdentity() {
-  try {
-    const manifest = JSON.parse(fs.readFileSync(
-      path.join(process.resourcesPath, "relay", "build-info.json"), "utf8",
-    ));
-    return buildIdentity(manifest.version, manifest.commit);
-  } catch {
-    return null;
-  }
-}
-
 const runningBuild = linuxUpdate
   ? buildIdentity(app.getVersion(), require("./package.json").computeRelayBuildCommit)
   : null;
@@ -43,7 +27,7 @@ let checkingInstalledBuild = false;
 async function checkInstalledBuild() {
   if (!linuxUpdate || !runningBuild || !mainWindow || mainWindow.isDestroyed() || checkingInstalledBuild ||
       ["installing", "restarting"].includes(update.phase)) return;
-  const installedBuild = installedBuildIdentity();
+  const installedBuild = installedBuildIdentity(process.resourcesPath, require("original-fs"));
   if (!installedBuild || installedBuild.identity === runningBuild.identity) return;
   mainWindow.setTitle("Compute Relay — restart required");
   if (promptedBuildIdentity === installedBuild.identity) return;
@@ -61,7 +45,11 @@ async function checkInstalledBuild() {
       noLink: true,
     });
     if (response === 0) {
-      relaunchLinuxApp();
+      try {
+        relaunchLinuxApp();
+      } catch (error) {
+        dialog.showErrorBox("Could not relaunch Compute Relay", `${error.message}\nQuit and reopen Compute Relay from the application menu.`);
+      }
     }
   } catch {
     // A closing window will be checked again by the next app launch.

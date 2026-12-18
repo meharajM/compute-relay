@@ -40,7 +40,8 @@ class BuildInfoTests(unittest.TestCase):
             self.manifest.write_bytes(raw)
             self.assert_failure("invalid")
         for changes in (dict(files={}), dict(files={"doctor.py": "bad"}),
-                        dict(commit=None), dict(protocol=True), dict(version="")):
+                        dict(commit=None), dict(protocol=True), dict(version=""),
+                        dict(desktop_asar_sha256="bad"), dict(desktop_asar_sha256=None)):
             with self.subTest(changes=changes):
                 self.write_manifest(**changes)
                 self.assert_failure("invalid")
