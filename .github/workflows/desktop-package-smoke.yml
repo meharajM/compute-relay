@@ -114,7 +114,7 @@ jobs:
           test "$(dpkg-deb -f "$deb" Architecture)" = amd64
           dpkg-deb -f "$deb" Depends | grep -Eq '(^|, *)pkexec([ ,(]|$)'
           dpkg-deb -f "$deb" Depends | grep -Eq '(^|, *)gpgv([ ,(]|$)'
-          for dependency in libasound2 libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 xdg-utils libatspi2.0-0 libuuid1 libsecret-1-0; do
+          for dependency in libasound2 libgbm1 libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 xdg-utils libatspi2.0-0 libuuid1 libsecret-1-0; do
             dpkg-deb -f "$deb" Depends | grep -Eq "(^|, *)$dependency([ ,(]|$)"
           done
           extracted=$(mktemp -d)
@@ -131,6 +131,19 @@ jobs:
             test ! -e "$relay/release-keyring.gpg"
           fi
           (cd dist && sha256sum "${deb#dist/}" > SHA256SUMS)
+      - name: Install Linux package in a clean container
+        if: matrix.target == 'linux'
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          docker run --rm -e DEBIAN_FRONTEND=noninteractive \
+            -v "$PWD/dist/compute-relay-desktop_${version}_amd64.deb:/tmp/relay.deb:ro" ubuntu:24.04 bash -ec '
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends /tmp/relay.deb
+              binary="/opt/Compute Relay/compute-relay-desktop"
+              ldd "$binary" > /tmp/relay-ldd
+              if grep "not found" /tmp/relay-ldd; then exit 1; fi
+              ELECTRON_RUN_AS_NODE=1 "$binary" --version
+            '
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-preview-${{ matrix.target }}-${{ github.sha }}

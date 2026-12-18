@@ -22,7 +22,7 @@ class PackagingConfigTests(unittest.TestCase):
 
     def test_linux_package_includes_electron_desktop_dependencies(self):
         package = json.loads((Path(__file__).parents[1] / "desktop-app" / "package.json").read_text())
-        self.assertTrue({"libasound2", "libgtk-3-0", "libnotify4", "libnss3", "libxss1", "libxtst6",
+        self.assertTrue({"libasound2", "libgbm1", "libgtk-3-0", "libnotify4", "libnss3", "libxss1", "libxtst6",
                          "xdg-utils", "libatspi2.0-0", "libuuid1", "libsecret-1-0"}
                         .issubset(package["build"]["deb"]["depends"]))
 
