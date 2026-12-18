@@ -38,6 +38,7 @@ from app.config_io import atomic_write_json, atomic_write_text, config_lock, rea
 from app import host_session, lifecycle
 from app import pairing
 from app import release_update
+from app.desktop_backend_lifecycle import watch_desktop_parent
 from app.pairing_transfer import HostKeyShare, PairingReview, SHARE_TTL_SECONDS, fetch_host_key, review_host_request
 from app import sandbox_runtime
 from app import worker_credentials
@@ -66,14 +67,6 @@ ROLE_OPERATION_LOCK = threading.Lock()
 PAIRING_OPERATION_LOCK = threading.Lock()
 WORKER_PAIRING_REVIEW_LOCK = threading.Lock()
 WORKER_UPDATE_PENDING = pathlib.Path("/var/lib/compute-relay-worker-update-pending")
-
-
-def _watch_desktop_parent(parent_pid: int, stop: threading.Event) -> None:
-    """Stop this UI backend if its native desktop process disappears."""
-    while not stop.wait(0.5):
-        if os.getppid() != parent_pid:
-            os.kill(os.getpid(), signal.SIGTERM)
-            return
 
 
 def _worker_update_pending_message(running: bool) -> str:
@@ -3237,7 +3230,7 @@ def main() -> int:
     parent_watch = None
     if parent_pid is not None:
         parent_watch = threading.Thread(
-            target=_watch_desktop_parent, args=(parent_pid, parent_watch_stop),
+            target=watch_desktop_parent, args=(parent_pid, parent_watch_stop),
             daemon=True, name="desktop-parent-watch",
         )
     try:

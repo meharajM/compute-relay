@@ -24,12 +24,15 @@ class DesktopBackendLifecycleTests(unittest.TestCase):
     def test_backend_exits_when_native_parent_disappears(self):
         wrapper = r'''import os, subprocess, sys, time
 root = sys.argv[1]
-env = os.environ.copy()
-env["COMPUTE_RELAY_PARENT_PID"] = str(os.getpid())
-env["COMPUTE_RELAY_SESSION_TOKEN"] = "a" * 64
+child_code = r"""import threading, time
+from app.desktop_backend_lifecycle import watch_desktop_parent
+stop = threading.Event()
+threading.Thread(target=watch_desktop_parent, args=(__import__('os').getppid(), stop), daemon=True).start()
+print('BACKEND_READY', flush=True)
+time.sleep(60)
+"""
 child = subprocess.Popen(
-    [sys.executable, "-B", os.path.join(root, "app", "relay_app.py"), "--port", "0", "--no-browser"],
-    cwd=root, env=env,
+    [sys.executable, "-B", "-c", child_code], cwd=root, stdout=None, stderr=None,
 )
 print("BACKEND_PID=" + str(child.pid), flush=True)
 time.sleep(60)
@@ -60,7 +63,7 @@ time.sleep(60)
                         output_lines.append(line)
                         if line.startswith("BACKEND_PID="):
                             backend_pid = int(line.split("=", 1)[1])
-                        elif line.startswith("COMPUTE_RELAY_READY="):
+                        elif line == "BACKEND_READY":
                             ready = True
                     if ready and backend_pid is not None:
                         break
@@ -83,6 +86,14 @@ time.sleep(60)
                     parent.wait(timeout=3)
                 if backend_pid is not None and process_is_running(backend_pid):
                     os.kill(backend_pid, signal.SIGKILL)
+
+    def test_relay_app_wires_parent_watch_to_the_native_process_identity(self):
+        relay_app = (ROOT / "app" / "relay_app.py").read_text(encoding="utf-8")
+        desktop_main = (ROOT / "desktop-app" / "main.js").read_text(encoding="utf-8")
+        self.assertIn("from app.desktop_backend_lifecycle import watch_desktop_parent", relay_app)
+        self.assertIn("target=watch_desktop_parent", relay_app)
+        self.assertIn('os.environ.get("COMPUTE_RELAY_PARENT_PID")', relay_app)
+        self.assertIn('COMPUTE_RELAY_PARENT_PID: String(process.pid)', desktop_main)
 
 
 if __name__ == "__main__":

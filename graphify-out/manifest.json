@@ -12,10 +12,10 @@
     "semantic_hash": "2baa828d119a7b04c1cf7b462f71ec29"
   },
   "app/relay_app.py": {
-    "mtime": 1797594474.6734955,
-    "seen": 1797594573.7760231,
-    "ast_hash": "5f06e0790d729801c7872da7b7862e0c",
-    "semantic_hash": "5f06e0790d729801c7872da7b7862e0c"
+    "mtime": 1797597002.1299973,
+    "seen": 1797597156.043217,
+    "ast_hash": "8696c9390dc94c6709bb5d4cb7a75aa1",
+    "semantic_hash": "8696c9390dc94c6709bb5d4cb7a75aa1"
   },
   "browser/relay_browser.py": {
     "mtime": 1797535453.0630255,
@@ -734,10 +734,10 @@
     "semantic_hash": "1cff2f00233eb93a354a905a359eefc6"
   },
   "tests/test_desktop_backend_lifecycle.py": {
-    "mtime": 1797595650.8829288,
-    "seen": 1797595706.6236885,
-    "ast_hash": "76813ab6d96df4104605e44fa2103946",
-    "semantic_hash": "76813ab6d96df4104605e44fa2103946"
+    "mtime": 1797597002.1309972,
+    "seen": 1797597156.046529,
+    "ast_hash": "1e6261b2aef620187c7110be5a2976b3",
+    "semantic_hash": "1e6261b2aef620187c7110be5a2976b3"
   },
   "desktop-app/package-lock.json": {
     "mtime": 1797593593.520577,
@@ -750,5 +750,11 @@
     "seen": 1797595706.6213734,
     "ast_hash": "7aae8849323a97a0a78ef8c0ca13aa2e",
     "semantic_hash": "7aae8849323a97a0a78ef8c0ca13aa2e"
+  },
+  "app/desktop_backend_lifecycle.py": {
+    "mtime": 1797597002.1279972,
+    "seen": 1797597156.0416486,
+    "ast_hash": "bf7c9ae0392d2254910b83c2f135e23e",
+    "semantic_hash": "bf7c9ae0392d2254910b83c2f135e23e"
   }
 }
