@@ -68,6 +68,7 @@ jobs:
         env:
           PACKAGE_TARGET: ${{ matrix.target }}
           SIGNED_CANDIDATE: ${{ inputs.signed_candidate }}
+          COMPUTE_RELAY_ADHOC_SIGN: ${{ matrix.target == 'mac' && !inputs.signed_candidate && '1' || '0' }}
           CSC_IDENTITY_AUTO_DISCOVERY: ${{ matrix.target == 'mac' && inputs.signed_candidate && 'true' || 'false' }}
           CSC_LINK: ${{ matrix.target == 'mac' && inputs.signed_candidate && secrets.MAC_CSC_LINK || '' }}
           CSC_KEY_PASSWORD: ${{ matrix.target == 'mac' && inputs.signed_candidate && secrets.MAC_CSC_KEY_PASSWORD || '' }}
@@ -89,6 +90,7 @@ jobs:
           hdiutil verify "$dmg"
           unzip -tq "$zip"
           test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$version"
+          codesign --verify --deep --strict --verbose=2 "$app"
           relay="$app/Contents/Resources/relay"
           PYTHONPATH="$relay" "$relay/runtime/bin/python3" -B -c 'import os; from app.build_info import inspect_build; r=inspect_build(os.environ["PYTHONPATH"]); assert r["verified"] and r["commit"] == os.environ["GITHUB_SHA"], r'
           (cd dist && shasum -a 256 "${dmg#dist/}" "${zip#dist/}" > SHA256SUMS)

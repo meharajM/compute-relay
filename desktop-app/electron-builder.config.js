@@ -40,6 +40,11 @@ module.exports = {
     }
     execFileSync("python3", ["-B", ...args], { stdio: "inherit" });
 
+    if (electronPlatformName === "darwin" && process.env.COMPUTE_RELAY_ADHOC_SIGN === "1") {
+      const app = path.join(appOutDir, packager.appInfo.productFilename + ".app");
+      execFileSync("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", app], { stdio: "inherit" });
+    }
+
     if (electronPlatformName !== "linux") return;
     const helper = path.join(helperRoot, "linux_worker_helper.py");
     protectRelayResources(helperRoot);
