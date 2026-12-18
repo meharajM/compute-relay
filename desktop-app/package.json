@@ -107,6 +107,7 @@
         "libasound2",
         "libatspi2.0-0",
         "libgbm1",
+        "python3",
         "libgtk-3-0",
         "libnotify4",
         "libnss3",

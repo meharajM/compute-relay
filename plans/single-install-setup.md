@@ -12,6 +12,8 @@ The first target is an Apple silicon Mac Host and a Linux amd64 Worker on the sa
 
 **18 December clean Linux install check.** A disposable Debian container exposed missing `libgbm1`. The package now declares it and the package checks require it. Verify clean installation and launch again with the rebuilt package. Physical hardware acceptance remains open.
 
+The post-install script also requires system `python3`. The package declares it for minimal Linux installs.
+
 **18 December desktop identity fix.** [Source CI](https://github.com/meharajM/compute-relay/actions/runs/50255186537) passed at `167793c`. The Linux relaunch prompt compared Electron's virtual `app.asar` inode, which changed across reads of the same archive. Source now embeds the build commit in the packaged app and compares it with the installed manifest. Linux relaunch targets the installed executable. Version 0.2.19 is prepared in source. Verify a same-build reinstall and a real upgrade on physical Linux before promoting a signed release. See the [installation flow](../docs/host-worker-operating-model.md#desktop-installation-and-relaunch-flow).
 
 **Start here.** [Researched implementation decisions](#implementation-decisions-for-the-remaining-work) · [First assignments](#first-work-session) · [Launch findings](#review-outcome) · [Evidence and external dependencies](#parallel-implementation-checkpoint) · [Luna handoff](#luna-handoff) · [Execution sequence](#execution-sequence) · [Work queue](#work-queue) · [Launch checklist](#launch-checklist) · [Detailed requirements](#implementation-order) · [Harness²](#google-harness2-workflow) · [Hardware cases](#hardware-acceptance-and-test-procedures) · [Run record](#run-record) · [Deferred work](#deferred-capabilities)

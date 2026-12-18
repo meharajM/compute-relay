@@ -114,7 +114,7 @@ jobs:
           test "$(dpkg-deb -f "$deb" Architecture)" = amd64
           dpkg-deb -f "$deb" Depends | grep -Eq '(^|, *)pkexec([ ,(]|$)'
           dpkg-deb -f "$deb" Depends | grep -Eq '(^|, *)gpgv([ ,(]|$)'
-          for dependency in libasound2 libgbm1 libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 xdg-utils libatspi2.0-0 libuuid1 libsecret-1-0; do
+          for dependency in libasound2 libgbm1 libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 xdg-utils libatspi2.0-0 libuuid1 libsecret-1-0 python3; do
             dpkg-deb -f "$deb" Depends | grep -Eq "(^|, *)$dependency([ ,(]|$)"
           done
           extracted=$(mktemp -d)

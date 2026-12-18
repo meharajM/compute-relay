@@ -5,6 +5,7 @@
 - A partial install can leave the desktop archive and resource manifest from different builds. The restart check now requires the archive digest recorded in the manifest. Both package jobs verify the embedded version, commit and archive digest.
 - The local Python suite passed 448 tests with 28 skips. The identity regression test passed under Node and Electron's Node runtime. Physical Linux upgrade and relaunch acceptance remain open.
 - A clean Debian container could not launch the 0.2.18 desktop because `libgbm.so.1` was missing. The next package declares `libgbm1` and checks it in packaging tests. Repeat the clean installation and launch before publishing.
+- The package post-install script also invokes `/usr/bin/python3` to protect resource directories. Declare `python3` explicitly for minimal distributions and test installation without recommended packages.
 
 ## Research on the remaining launch work — 2026-12-18
 

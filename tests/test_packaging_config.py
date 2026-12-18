@@ -19,6 +19,7 @@ class PackagingConfigTests(unittest.TestCase):
         package = json.loads((Path(__file__).parents[1] / "desktop-app" / "package.json").read_text())
         self.assertIn("pkexec", package["build"]["deb"]["depends"])
         self.assertIn("gpgv", package["build"]["deb"]["depends"])
+        self.assertIn("python3", package["build"]["deb"]["depends"])
 
     def test_linux_package_includes_electron_desktop_dependencies(self):
         package = json.loads((Path(__file__).parents[1] / "desktop-app" / "package.json").read_text())
