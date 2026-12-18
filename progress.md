@@ -1,5 +1,11 @@
 # Compute Relay no-terminal setup
 
+## Mac pairing retest — 2026-12-18
+
+- Fast-forwarded `main` to `e5c72d0` and installed the locally built Mac app from that revision. Its embedded build identity matches the source. The app launched with one desktop backend attached to its process.
+- The Worker answered ping from the Mac, but TCP/22 and the Ed25519 key scan timed out. The Relay status request also timed out before authentication. No pairing request or credential change was made.
+- Check the Linux SSH listener, firewall and return route from the Worker console. Retry pairing after the Mac can read the Worker’s key and its fingerprint matches the Worker screen. The Linux installation and authenticated handoff remain unverified.
+
 ## Host–Worker pairing retest — 2026-12-18
 
 - Confirmed local `main` matched `origin/main` at `09cd58da07fb7812d8caef9abdd940cec0739765`. Linux Mint 22.2 reports `compute-relay-worker.service`, Avahi and SSH active. A direct `ssh-keyscan` of the Worker at `192.168.29.126:22`, checked by the Host pairing fingerprint validator, matched the Worker’s displayed Ed25519 fingerprint. No `_relay-code._tcp` Host announcement was present and the Worker had no pending request. The user confirmed the Mac Host is unavailable, so physical Host advertisement, Worker review on-device, enrollment and authenticated Host status could not be exercised.

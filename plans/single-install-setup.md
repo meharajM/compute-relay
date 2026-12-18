@@ -8,6 +8,8 @@ The first target is an Apple silicon Mac Host and a Linux amd64 Worker on the sa
 
 ## Implementation tracker
 
+**18 December Mac pairing retest.** The Mac app was built and installed from `e5c72d0`. Its desktop backend started. The Worker answered ping, but TCP/22 and the Relay status request timed out before authentication. Check the Linux listener, firewall and return route, then retry fingerprint verification and Worker approval. Physical pairing and handoff remain open. See [the retest record](../progress.md#mac-pairing-retest--2026-12-18).
+
 **18 December preview release.** [v0.2.19-preview.1](https://github.com/meharajM/compute-relay/releases/tag/v0.2.19-preview.1) contains the Mac and Linux builds from `d900de9`. [Source CI](https://github.com/meharajM/compute-relay/actions/runs/50281491902) and [package CI](https://github.com/meharajM/compute-relay/actions/runs/50281492098) passed. Clean Ubuntu installation and a Debian desktop upgrade and same-build reinstall passed in containers. The old relaunch prompt disappeared after upgrading. Physical Linux pairing, Worker handoff and signed release acceptance remain open.
 
 **18 December physical-device UX follow-up.** This task is checking the latest `main` build on Linux Mint 22.2, including the installed desktop and Worker experience, then repairing confirmed regressions and checking Mac/shared paths. Keep package, running app/backend and Worker identities separate. The v0.2.19 baseline at `d900de9` had ten detached desktop backends. An isolated parent-death test reproduced the orphan listeners; source now passes the regression test. Installed package verification and Mac CI remain open.
