@@ -19,6 +19,8 @@ This protocol replaces Host-supplied Python over SSH with a fixed Worker dispatc
 
 ## Framing and limits
 
+The [current inference implementation](../app/task_service.py) accepts up to 16 KiB of UTF-8 input, 32 KiB of output, 1–1,024 tokens and a 1–300 second deadline. [Task request frames](../app/worker_protocol.py) are capped at 128 KiB and [private socket frames](../app/task_socket.py) at 512 KiB. The general limits below include future task types. They do not enlarge inference limits or enable file or project access.
+
 | Item | Limit / rule |
 |---|---|
 | Dispatcher request | One JSON object, UTF-8, newline then EOF; maximum 16 MiB including newline |
@@ -33,7 +35,7 @@ This protocol replaces Host-supplied Python over SSH with a fixed Worker dispatc
 | Concurrency | At most one active task and eight queued tasks per Worker; control/status and cancellation requests remain serviceable while a task runs |
 | Time | Control calls: 15 seconds; task wall time: at most 7,200 seconds |
 
-The parser enforces bounds before dispatch. Invalid frames create no task and start no process. Text read/write limits remain 1 MiB and 2 MiB respectively. Larger source repositories and result bundles use the bounded artifact stream rather than inline JSON. The installed status-only baseline sends `worker.status`; in this source preview, approved Host operations add model inventory and bounded text `task.submit`, `task.get`, and `task.cancel` through the same pinned identity. The source request path checks the exact selected model against a fresh inventory. The source Worker task service rechecks grants and keeps text output in a private task store. Neither behavior has been verified with an updated installed package. Aggregate status still includes only platform, CPU count/load, memory totals/available memory, swap free, root filesystem free space, and sample time; it omits battery, process command lines, owner paths, and task results. Approved status credentials can read status while the Worker task service is stopped; `worker.status` does not report task-service readiness.
+The parser enforces bounds before dispatch. Invalid frames create no task and start no process. The proposed file and artifact limits apply only to deferred work. The installed status-only baseline sends `worker.status`; in this source preview, approved Host operations add model inventory and bounded text `task.submit`, `task.get`, and `task.cancel` through the same pinned identity. The source request path checks the exact selected model against a fresh inventory. The source Worker task service rechecks grants and keeps text output in a private task store. Neither behavior has been verified with an updated installed package. Aggregate status still includes only platform, CPU count/load, memory totals/available memory, swap free, root filesystem free space, and sample time; it omits battery, process command lines, owner paths, and task results. Approved status credentials can read status while the Worker task service is stopped; `worker.status` does not report task-service readiness.
 
 ## Envelope
 
@@ -69,12 +71,15 @@ Cancellation is idempotent and scoped to one task owned by the authenticated Hos
 
 ## Operations and route mapping
 
+The table includes future routes. In the current source, `worker.capabilities` returns `operations` and `models` for the authenticated credential. It does not advertise `task.lookup`. Project, artifact and A2A routes remain disabled.
+
 | Protocol operation | Purpose | Existing route families mapped to it | Availability gate |
 |---|---|---|---|
 | `worker.status` | Read aggregate platform/resource status; does not report task-service readiness or owner paths | Host pairing/status verification, CLI status | A1–A4 |
 | `models.list` | Installed model names and supported inference capabilities; no model storage paths | Model discovery and A2A card model inventory | A1–A4 and D |
 | `task.submit` | Submit a bounded task kind, prompt, selected project reference, and requested capabilities; Worker creates the task ID | Local agent, local research, A2A run/submit, recipes, `remote_exec`, project setup/worktree, task-scoped file operations | A1–A6 and backing B–F capabilities; reject unavailable capabilities |
 | `task.get` | Read progress/result for an owned task | A2A task/list/get, Host progress and result polling | A1–A6 |
+| `task.lookup` | Recover an existing receipt by original submission UUID and normalized payload digest | Internal source-preview recovery after a lost acknowledgement | Requires the original credential, current inference permission generation and `task.get` grant. Creates no task. |
 | `task.cancel` | Cancel one owned task and its full process group | MCP/CLI/A2A cancellation and app Stop | A1–A6 and B |
 | `task.artifact.read` | Stream a bounded artifact from an owned task | Host Git branch fetch and approved result download | A1–A4 and C |
 
@@ -82,7 +87,11 @@ There is no `remote_exec`, arbitrary file-path, shell, Python-source, Git-comman
 
 **Target behavior:** the app's loopback HTTP API and A2A queue become adapters to the same Worker dispatcher and task store; they must not invoke a second worker interpreter. Browser/desktop and public-network requests use scoped capability brokers. Until each backing package is verified, the dispatcher returns `capability_unavailable` and creates no fallback task.
 
-**Installed behavior:** the released/previously installed Worker remains status-only. **Current source preview:** `remote_models`, `remote_model_submit`, `remote_task_status`, and `remote_task_cancel` are available when the Host runs, the Worker has the inference grant, the task service is ready, and a local model is listed. Model submissions require the `worker_fingerprint` returned by `remote_models`. The Host rechecks the live session and pairing before sending text. The desktop `/api/local-agent` endpoint binds each request to the selected Worker fingerprint. Changing a grant invalidates tasks from the previous permission generation. The Worker service starts the private inference task socket; it does not start an A2A listener. Project task execution, process/GPU inspection, browser MCP, branch fetch, files, shell, and Git remain unavailable. Do not describe the source path as a released or live-verified capability.
+**Stable v0.2.17** supports status only. **Current source preview:** `remote_models`, `remote_model_submit`, `remote_task_status`, and `remote_task_cancel` are available when the Host runs, the Worker has the inference grant, the task service is ready, and a local model is listed. Model submissions require the `worker_fingerprint` returned by `remote_models`. The Host rechecks the live session and pairing before sending text. The desktop `/api/local-agent` endpoint binds each request to the selected Worker fingerprint. Changing a grant invalidates tasks from the previous permission generation. The Worker service starts the private inference task socket; it does not start an A2A listener. Project task execution, process/GPU inspection, browser MCP, branch fetch, files, shell, and Git remain unavailable. Do not describe the source path as a released or live-verified capability.
+
+**Recovery in the source preview.** The Host makes one immediate read-only lookup on a submission transport error or timeout. The desktop also uses a read-only receipt check. No prompt is included. The Worker holds records in memory and expires finished tasks after five minutes. A missing record cannot establish whether generation started. Never send a second submit to discover an earlier outcome. A separately approved new generation needs a fresh UUID.
+
+Lookup support is not yet negotiated independently. Keep the strict v1 capability response unchanged for older peers. The [planned feature check and private Host receipts](../plans/single-install-setup.md#receipts-and-real-agent-clients) still require implementation and mixed-version tests.
 
 ## Capability gates
 

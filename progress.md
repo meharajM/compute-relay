@@ -1,5 +1,11 @@
 # Compute Relay no-terminal setup
 
+## Research on the remaining launch work — 2026-12-18
+
+- Reconciled the [single tracker](plans/single-install-setup.md#implementation-decisions-for-the-remaining-work) with `ff155de` through `167793c`. [CI](https://github.com/meharajM/compute-relay/actions/runs/50255186537) passed on the relaunch fix. The next implementation session starts with shared fixtures for package consent, runtime isolation and receipt recovery.
+- Installed Mac metadata showed `0.2.18` at `afa550b`. The [public prerelease](https://github.com/meharajM/compute-relay/releases/tag/v0.2.18-preview.1) uses `b5c18f7`. Neither includes the `0.2.19` source fix. Verify the commit, running executable and Worker service separately. The public prerelease cannot serve as a private signed candidate.
+- A passing loopback probe cannot prove runtime ownership. The app’s own MCP check cannot establish compatibility with another client. The revised plan requires independent protocol fixtures, real-client trials, offline model loading and observed engine cleanup. No product code, hardware state, evaluation credentials or release assets changed during this review.
+
 ## Desktop relaunch loop — 2026-12-18
 
 - A read-only Electron filesystem probe returned inode 1 and then 2 for the same `app.asar`; the underlying file retained its inode. The old Linux check included the virtual inode in its build identity, causing false relaunch prompts.
@@ -10,7 +16,7 @@
 - The current checkout already includes the socket test and missing-socket guard fixes from `ab63b25`. Repeat platform CI on the integrated revision.
 - Package installation now requires the reviewed action list. Legacy Start refuses missing packages without approval. A changed simulation stops before installation.
 - Desktop recovery uses a read-only receipt lookup with the original Worker fingerprint and payload digest. OpenCode integration preserves unrelated entries and rejects conflicting ownership before copying the skill.
-- The final local suite passed 447 tests with 28 skips on macOS using Python 3.10. [CI run 50235506746](https://github.com/meharajM/compute-relay/actions/runs/50235506746) passed Ubuntu, macOS and Linux sandbox on `ff155de`. No installed upgrade or live model was tested. Remaining work is tracked in the [master plan](plans/single-install-setup.md#fix-checkpoint--18-december).
+- The final local suite discovered 447 tests with 419 passing and 28 skipped on macOS using Python 3.10. [CI run 50235506746](https://github.com/meharajM/compute-relay/actions/runs/50235506746) passed Ubuntu, macOS and Linux sandbox on `ff155de`. No installed upgrade or live model was tested. Remaining work is tracked in the [master plan](plans/single-install-setup.md#fix-checkpoint--18-december).
 
 ## Update socket and refresh safety — 2026-12-18
 
