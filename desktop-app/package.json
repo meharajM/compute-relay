@@ -103,6 +103,7 @@
         "bubblewrap",
         "ca-certificates",
         "gpgv",
+        "libasound2",
         "libatspi2.0-0",
         "libgtk-3-0",
         "libnotify4",
