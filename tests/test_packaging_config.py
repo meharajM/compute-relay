@@ -19,6 +19,12 @@ class PackagingConfigTests(unittest.TestCase):
         self.assertIn("pkexec", package["build"]["deb"]["depends"])
         self.assertIn("gpgv", package["build"]["deb"]["depends"])
 
+    def test_linux_package_includes_electron_desktop_dependencies(self):
+        package = json.loads((Path(__file__).parents[1] / "desktop-app" / "package.json").read_text())
+        self.assertTrue({"libgtk-3-0", "libnotify4", "libnss3", "libxss1", "libxtst6",
+                         "xdg-utils", "libatspi2.0-0", "libuuid1", "libsecret-1-0"}
+                        .issubset(package["build"]["deb"]["depends"]))
+
     def test_apple_signing_secrets_are_scoped_to_signed_mac_build(self):
         workflow = (Path(__file__).parents[1] / ".github" / "workflows" /
                     "desktop-package-smoke.yml").read_text(encoding="utf-8")

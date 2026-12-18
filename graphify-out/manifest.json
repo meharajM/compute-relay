@@ -49,10 +49,10 @@
     "semantic_hash": "b6dd1e3220c6d0fd7060888f559a7e3b"
   },
   "desktop-app/package.json": {
-    "mtime": 1797567064.1798573,
-    "seen": 1797567154.121351,
-    "ast_hash": "11311475f78df6d72cc8d74c0e34110c",
-    "semantic_hash": "11311475f78df6d72cc8d74c0e34110c"
+    "mtime": 1797569885.461017,
+    "seen": 1797569912.520581,
+    "ast_hash": "31998626fbdd4b6d1980df827cbfc11f",
+    "semantic_hash": ""
   },
   "desktop/accessibility.py": {
     "mtime": 1795984342.3368533,
@@ -235,9 +235,9 @@
     "semantic_hash": ""
   },
   "progress.md": {
-    "mtime": 1797569209.3682835,
-    "seen": 1797569229.771914,
-    "ast_hash": "a4af4ed6b2880c2c55d26b703267383a",
+    "mtime": 1797569885.4626348,
+    "seen": 1797569912.5206552,
+    "ast_hash": "9a7eb09197c9fa49611396963e1ce926",
     "semantic_hash": ""
   },
   "desktop-app/electron-builder.config.js": {
@@ -253,10 +253,10 @@
     "semantic_hash": "9fa4d950b3811c996d344f814dd40c61"
   },
   "tests/test_packaging_config.py": {
-    "mtime": 1797567064.1876788,
-    "seen": 1797567154.121881,
-    "ast_hash": "add85cde107ed274a8cd840709eb6d20",
-    "semantic_hash": "add85cde107ed274a8cd840709eb6d20"
+    "mtime": 1797569885.4614758,
+    "seen": 1797569912.5206149,
+    "ast_hash": "37aefd992edf6d42f859fcea69a7f65c",
+    "semantic_hash": ""
   },
   "skills/project-learning/SKILL.md": {
     "mtime": 1797482820.4527473,
@@ -391,9 +391,9 @@
     "semantic_hash": "b2ebbbea7358c8a0819d6d8ab6f99984"
   },
   ".github/workflows/desktop-package-smoke.yml": {
-    "mtime": 1797569153.577426,
-    "seen": 1797569229.771793,
-    "ast_hash": "3ffc6daff5b3aee23646fae07c28b802",
+    "mtime": 1797569885.4618316,
+    "seen": 1797569912.520542,
+    "ast_hash": "806831d371ee84561ac6ad43bc8a9f98",
     "semantic_hash": ""
   },
   "app/host_inference.py": {

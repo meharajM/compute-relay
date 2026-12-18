@@ -6,6 +6,7 @@
 - A missing Worker task socket now leaves refresh state unknown. The helper defers restart until the owner can confirm it is safe. Focused socket and Linux helper suites passed on macOS. Full suite and hosted CI results are recorded separately.
 - Preview packaging on GitHub failed on macOS because an empty signing certificate variable was interpreted as a file path. The workflow now removes signing variables from unsigned builds and Linux builds. Repeat the preview build before installing.
 - Preview run [50225729229](https://github.com/meharajM/compute-relay/actions/runs/50225729229) and [CI run 50225694505](https://github.com/meharajM/compute-relay/actions/runs/50225694505) passed on `221e79b`. A local Mac build exposed an invalid resource signature in unsigned apps. Preview packaging now applies an ad hoc signature and checks it before upload. This does not provide publisher identity or notarization. Physical Linux SSH still timed out, so no installation or model handoff was verified.
+- CI and both preview builds passed on `db4d6ad`. The Mac app was installed and opened with the previous app backed up. Docker verification exposed missing Electron desktop dependencies in the Debian metadata; these are now explicit and checked in the package workflow. Rebuild the Linux package before installing it.
 
 ## Launch readiness review — 2026-12-18
 

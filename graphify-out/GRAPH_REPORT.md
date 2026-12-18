@@ -4,39 +4,40 @@
 - cluster-only mode — file stats not available
 
 ## Summary
-- 1999 nodes · 4879 edges · 127 communities (100 shown, 27 thin omitted)
+- 2000 nodes · 4880 edges · 130 communities (101 shown, 29 thin omitted)
 - Extraction: 95% EXTRACTED · 5% INFERRED · 0% AMBIGUOUS · INFERRED: 245 edges (avg confidence: 0.86)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `221e79b9`
+- Built from commit: `db4d6ad0`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
 ## Community Hubs (Navigation)
-- re
 - compute_relay_worker.py
+- validate_ed25519_public_key
 - CredentialStore
 - doctor.py
 - .handle
 - task_socket.py
 - doctor.py
-- pairing.py
+- WorkerLifecycleTests
 - discovery.py
-- worker_protocol.py
+- DesktopBackendSecurityTests
 - os
 - with
 - DesktopBackendSecurityTests
 - TaskWorkspaceStorageTests
 - worker_protocol.py
 - compute_relay_worker.py
+- a2a_record_outcome
 - mcp_server
 - run_process
 - .do_POST
 - worker_protocol.py
 - release_update.py
 - validate_ed25519_public_key
-- compute_relay_worker.py
+- worker_service_main
 - MagnitudeBackend
 - fetch_local_agent_branch
 - test_host_inference.py
@@ -93,7 +94,7 @@
 - Compute Relay model handoff
 - Response
 - main
-- a2a_run
+- HostKeyShare
 - run_process
 - CgroupV2Tests
 - Getting started with the v0.2.14 source preview
@@ -111,26 +112,29 @@
 - .test_effective_sshd_policy_is_checked_including_accepted_environment
 - .test_only_non_listening_children_of_a_verified_sshd_are_managed_sessions
 - .test_stop_disables_and_stops_fixed_unit_across_systemd_states
-- shutil
+- default_config
 - mcp_server
-- run_process
-- SetupChecksTests
-- hashlib
-- os
+- pairing_transfer.py
+- _linux_credential_helper
+- json
+- lifecycle.py
 - set_worker_service_active
-- job_paths
+- start_worker
 - host_inference.py
-- dispatch_request
+- worker_protocol.py
 - Implementation tracker
 - Launch blockers and fixes
-- SearchResults
+- BuildInfoTests
 - _Forward
 - Set up Codex on a Mac
 - PairingAnnouncement
-- sample
+- CgroupRoot
 - Work queue
 - FakeModel
 - Setup contract
+- _write_launch_agent
+- _ShareHTTPServer
+- SetupUITests
 
 ## God Nodes (most connected - your core abstractions)
 1. `LinuxWorkerHelperTests` - 51 edges
@@ -149,29 +153,29 @@
   plans/single-install-setup.md → packaging/linux/worker_helper.py
 - `Build the status path and text handoff` --references--> `integrate_agent()`  [INFERRED]
   plans/single-install-setup.md → app/relay_app.py
+- `Observed evidence from this work` --references--> `_trusted_linux_helper()`  [INFERRED]
+  docs/host-worker-operating-model.md → app/lifecycle.py
 - `Previous checkpoint — 2026-12-04` --references--> `_trusted_linux_helper()`  [INFERRED]
   progress.md → app/lifecycle.py
 - `Real-app checks` --references--> `_write_launch_agent()`  [INFERRED]
   progress.md → app/lifecycle.py
-- `Previous checkpoint — 2026-12-04` --references--> `Sandbox`  [INFERRED]
-  progress.md → app/sandbox_runtime.py
 
 ## Import Cycles
 - None detected.
 
-## Communities (127 total, 27 thin omitted)
+## Communities (130 total, 29 thin omitted)
 
-### Community 0 - "re"
-Cohesion: 0.17
-Nodes (25): a2a_task_name(), agent_execute(), checked_repo_url(), checkout_state(), clear_job(), clone_project(), create_worktree(), create_worktree_locked() (+17 more)
-
-### Community 1 - "compute_relay_worker.py"
+### Community 0 - "compute_relay_worker.py"
 Cohesion: 0.05
-Nodes (17): fetch_host_key(), _fetch_json(), HostKeyShare, _local_transfer_address(), PairingReview, _review_code(), _review_digest(), review_host_request() (+9 more)
+Nodes (87): a2a_all_tasks(), a2a_cancel(), mutate(), a2a_card(), a2a_decide(), mutate(), a2a_directory(), a2a_finish() (+79 more)
+
+### Community 1 - "validate_ed25519_public_key"
+Cohesion: 0.13
+Nodes (3): validate_ed25519_public_key(), worker_status(), host_public_key()
 
 ### Community 2 - "CredentialStore"
 Cohesion: 0.07
-Nodes (12): parse_pairing_record(), canonical_uuid(), _check_helper_depth(), CredentialError, CredentialStore, forced_key_line(), parse_helper_frame(), _safe_options_value() (+4 more)
+Nodes (12): canonical_uuid(), _check_helper_depth(), CredentialError, CredentialStore, forced_key_line(), parse_helper_frame(), _safe_options_value(), _unique_object() (+4 more)
 
 ### Community 3 - "doctor.py"
 Cohesion: 0.15
@@ -182,31 +186,27 @@ Cohesion: 0.07
 Nodes (55): _cancel_worker_refresh(), credential_action(), ensure_relay_identity(), ensure_relay_sshd_policy(), ensure_task_tmpfs_mountpoint(), _environment_options_are_empty(), _expanded_sshd_config_lines(), install_ai_runtime() (+47 more)
 
 ### Community 6 - "doctor.py"
-Cohesion: 0.10
-Nodes (30): get_local_ip(), ai_runtime_offer(), a2a_limits(), a2a_workspace(), approve_worker_pairing(), _config(), enroll_worker_credential(), _enroll_worker_credential() (+22 more)
+Cohesion: 0.11
+Nodes (19): get_local_ip(), list_pairing_requests(), ai_runtime_offer(), a2a_limits(), a2a_workspace(), apply_runtime(), approve_worker_pairing(), _config() (+11 more)
 
-### Community 7 - "pairing.py"
-Cohesion: 0.07
-Nodes (25): bind_runtime_owner(), install_ai_runtime(), install_desktop_repair(), install_desktop_update(), _linux_credential_helper(), _linux_helper(), _mac_remote_login_setup(), _mac_worker_command() (+17 more)
+### Community 7 - "WorkerLifecycleTests"
+Cohesion: 0.13
+Nodes (3): notify_systemd_ready(), _run_bounded_credential_helper(), WorkerLifecycleTests
 
 ### Community 8 - "discovery.py"
 Cohesion: 0.09
 Nodes (6): Sandbox, validate_worker_sandbox(), Previous checkpoint — 2026-12-04, capture_process(), SandboxRuntimeTests, run()
 
-### Community 9 - "worker_protocol.py"
-Cohesion: 0.26
-Nodes (5): _check_structure(), _load_credential(), _load_trusted_module(), _load_worker_credentials(), _text_size()
-
 ### Community 10 - "os"
-Cohesion: 0.20
-Nodes (13): atomic_write_json(), atomic_write_text(), config_lock(), read_json_object(), change_inference_access(), connect_to_worker(), _check_owned_entry(), _update_codex_toml() (+5 more)
+Cohesion: 0.18
+Nodes (12): atomic_write_json(), atomic_write_text(), config_lock(), read_json_object(), connect_to_worker(), _check_owned_entry(), _update_codex_toml(), _update_json() (+4 more)
 
 ### Community 11 - "with"
 Cohesion: 0.11
-Nodes (16): _atomic_private_text(), current_host_identity(), ensure_host_identity(), _fingerprint(), _pairing_snapshot(), _pin_host_key(), prepare_worker_pairing(), _private_file() (+8 more)
+Nodes (17): _atomic_private_text(), current_host_identity(), ensure_host_identity(), _fingerprint(), _host_name(), _pairing_snapshot(), _pin_host_key(), prepare_worker_pairing() (+9 more)
 
 ### Community 12 - "DesktopBackendSecurityTests"
-Cohesion: 0.18
+Cohesion: 0.20
 Nodes (4): HostScanner, parse_worker_datagram(), DiscoveryValidationTests, HostScannerLifecycleTests
 
 ### Community 13 - "TaskWorkspaceStorageTests"
@@ -214,52 +214,52 @@ Cohesion: 0.05
 Nodes (38): description, required, ACCEPTANCE, GH_TOKEN, KEY_FINGERPRINT, PUBLIC_KEY, RUN_ID, SOURCE_SHA (+30 more)
 
 ### Community 14 - "worker_protocol.py"
-Cohesion: 0.14
-Nodes (5): inspect_build(), _open_file(), _unique_object(), BuildInfoTests, BuildInfoPackagingTests
+Cohesion: 0.15
+Nodes (8): inspect_build(), _open_file(), _unique_object(), _validate(), generate(), git(), main(), BuildInfoPackagingTests
 
 ### Community 15 - "compute_relay_worker.py"
-Cohesion: 0.06
-Nodes (10): cmd_browser_mcp(), cmd_inference(), cmd_init(), default_config(), fetch_local_agent_branch(), main(), mcp_tool_call(), ComputeRelayTests (+2 more)
+Cohesion: 0.09
+Nodes (3): main(), ComputeRelayTests, write()
 
 ### Community 17 - "mcp_server"
 Cohesion: 0.05
 Nodes (38): 0.2.14 end-to-end release acceptance — 2026-12-09, Agent-assisted setup — 2026-12-16, Compute Relay no-terminal setup, Compute Relay short — 2026-12-16, Continuation check — 2026-12-09, Current source, sync, and build, Desktop updater — 2026-12-09, Discovery and video — 2026-12-16 (+30 more)
 
 ### Community 18 - "run_process"
-Cohesion: 0.18
-Nodes (24): a2a_record_decision(), a2a_response(), cmd_a2a_dispatch(), cmd_exec(), cmd_local_agent(), cmd_project(), cmd_run(), cmd_status() (+16 more)
+Cohesion: 0.20
+Nodes (25): a2a_record_decision(), a2a_record_outcome(), a2a_response(), cmd_a2a_dispatch(), cmd_exec(), cmd_local_agent(), cmd_project(), cmd_run() (+17 more)
 
 ### Community 19 - ".do_POST"
 Cohesion: 0.13
 Nodes (4): _create_task_workspace(), TaskWorkspaceStorageTests, active_run(), create_workspace()
 
 ### Community 20 - "worker_protocol.py"
-Cohesion: 0.14
+Cohesion: 0.15
 Nodes (13): download_package(), install_linux_update(), latest_update(), linux_package_state(), open_release_url(), release_for_version(), ReleaseRedirect, select_update() (+5 more)
 
 ### Community 21 - "release_update.py"
-Cohesion: 0.14
-Nodes (4): _cleanup_task_cgroup(), _launch_in_cgroup(), TaskCgroup, CgroupV2Tests
+Cohesion: 0.17
+Nodes (3): _cleanup_task_cgroup(), TaskCgroup, CgroupV2Tests
 
-### Community 23 - "compute_relay_worker.py"
-Cohesion: 0.15
-Nodes (20): a2a_all_tasks(), a2a_card(), a2a_cpu_info(), a2a_list(), a2a_models(), build_gpu_status(), bytes_to_mib(), checked_branch() (+12 more)
+### Community 23 - "worker_service_main"
+Cohesion: 0.12
+Nodes (3): worker_service_main(), WorkerServiceStatusOnlyTests, service_state()
 
 ### Community 24 - "MagnitudeBackend"
 Cohesion: 0.05
-Nodes (11): MagnitudeBackend, _stream_lines(), worker_service_main(), check_ai_readiness(), FragmentedResponse, MagnitudeBackendTests, backend(), Response (+3 more)
+Nodes (20): MagnitudeBackend, _stream_lines(), check_ai_readiness(), _ai_inventory(), _bubblewrap(), _build_resources(), _cgroup(), inspect_setup() (+12 more)
 
 ### Community 25 - "fetch_local_agent_branch"
-Cohesion: 0.14
-Nodes (8): _credential_id_from_argv(), main(), parse_request_frame(), _read_request_frame(), run_worker_protocol(), request_frame(), run_main_from_pipe(), WorkerProtocolTests
+Cohesion: 0.24
+Nodes (3): request_frame(), run_main_from_pipe(), WorkerProtocolTests
 
 ### Community 26 - "test_host_inference.py"
-Cohesion: 0.17
-Nodes (8): install(), main(), managed_root(), resource_problem(), serve(), stop_group(), verify_runtime(), BrowserBridgeTests
+Cohesion: 0.15
+Nodes (11): _open(), running(), _remove_managed_ssh_keys(), install(), main(), managed_root(), resource_problem(), serve() (+3 more)
 
 ### Community 28 - "a2a_record_outcome"
 Cohesion: 0.18
-Nodes (6): _host_name(), cmd_gpu(), _exchange_worker_frame(), request_worker(), HostInferenceTests, exchange()
+Nodes (5): cmd_gpu(), _exchange_worker_frame(), request_worker(), HostInferenceTests, exchange()
 
 ### Community 29 - "WorkerAgentFailureTests"
 Cohesion: 0.10
@@ -267,19 +267,19 @@ Nodes (21): jobs, sandbox-linux, unittest, os, name, runs-on, steps, id (+13 mor
 
 ### Community 30 - "subprocess"
 Cohesion: 0.15
-Nodes (11): list_pairing_requests(), worker_ssh_port(), connect_verified(), _handle_fd(), _inside(), handle(), _loopback_up(), owner_uid() (+3 more)
+Nodes (9): connect_verified(), _handle_fd(), _inside(), handle(), _loopback_up(), owner_uid(), _peer_uid(), _receive_fd() (+1 more)
 
 ### Community 31 - "Compute Relay"
-Cohesion: 0.16
-Nodes (7): _allowed_url(), fetch_deb_offer(), _open(), _SafeRedirect, _unique(), verify_deb_offer(), MagnitudeReleaseTests
+Cohesion: 0.15
+Nodes (8): _allowed_url(), download_deb(), fetch_deb_offer(), _open(), _SafeRedirect, _unique(), verify_deb_offer(), MagnitudeReleaseTests
 
 ### Community 32 - "sandbox_policy.py"
 Cohesion: 0.16
 Nodes (13): API_ROUTES, checkForDesktopUpdate(), checkInstalledBuild(), createWindow(), getPythonBin(), getRelayRoot(), installDesktopUpdate(), installedBuildIdentity() (+5 more)
 
 ### Community 33 - "ProtocolError"
-Cohesion: 0.14
-Nodes (8): _Task, TaskService, emit(), _check_raw_depth(), _finite_float(), _object_no_duplicates(), ProtocolError, _reject_constant()
+Cohesion: 0.18
+Nodes (4): _Task, TaskService, emit(), ProtocolError
 
 ### Community 34 - "sandbox_runtime.py"
 Cohesion: 0.15
@@ -294,7 +294,7 @@ Cohesion: 0.24
 Nodes (4): Architecture, Code review: Worker handoff, Handoff fix token comparison, Compute Relay remote memory and RDMA research
 
 ### Community 37 - "read_json_object"
-Cohesion: 0.23
+Cohesion: 0.25
 Nodes (11): _bubblewrap_path(), _create_task_workspace_locked(), _delete_task_workspace(), _open_storage_root(), _open_task_directory(), _open_task_storage(), _remove_directory_contents(), validate_bubblewrap_version() (+3 more)
 
 ### Community 38 - "release_update.py"
@@ -318,8 +318,8 @@ Cohesion: 0.23
 Nodes (6): Handler, main(), parse_process_lines(), process_snapshot(), run_cmd(), serve()
 
 ### Community 43 - "server.py"
-Cohesion: 0.23
-Nodes (7): a2a_record_outcome(), cmd_a2a_stats(), delegations_path(), ledger_append(), read_delegations(), A2AHostTests, make_task()
+Cohesion: 0.22
+Nodes (5): cmd_a2a_stats(), delegations_path(), read_delegations(), A2AHostTests, make_task()
 
 ### Community 44 - "Compute Relay"
 Cohesion: 0.33
@@ -330,16 +330,16 @@ Cohesion: 0.15
 Nodes (13): 4. Exercise failure, recovery and resource limits, 5. Measure the Linux device and the user experience, B1 · Freeze one configuration, B2 · Compare like with like, B3 · Measurement definitions and decision, Execution order and safeguards, First execution — 17 December 2026, 05:10–05:12 UTC, First session checklist (+5 more)
 
 ### Community 46 - "Compute Relay host and worker operating model"
-Cohesion: 0.13
-Nodes (6): messages(), AccessibilityIntegrationTests, call(), request_start(), SetupUITests, request()
+Cohesion: 0.22
+Nodes (3): AccessibilityIntegrationTests, call(), request_start()
 
 ### Community 47 - "Compute Relay resource sharing between a Mac and a Linux Worker"
-Cohesion: 0.15
-Nodes (3): launch(), FakeCgroupRoot, FakeTaskCgroup
+Cohesion: 0.14
+Nodes (4): _launch_in_cgroup(), launch(), FakeCgroupRoot, FakeTaskCgroup
 
 ### Community 48 - "worker_is_running"
-Cohesion: 0.16
-Nodes (13): acquire(), release(), _wait_worker_active(), worker_is_running(), apply_mode(), apply_setup(), load_saved_role(), main() (+5 more)
+Cohesion: 0.20
+Nodes (13): acquire(), release(), worker_is_running(), apply_mode(), apply_setup(), load_saved_role(), main(), persist_role_state() (+5 more)
 
 ### Community 49 - "Compute Relay security implementation plan"
 Cohesion: 0.17
@@ -354,12 +354,12 @@ Cohesion: 0.20
 Nodes (10): jobs, sign-candidate, name, permissions, contents, environment, if, needs (+2 more)
 
 ### Community 52 - "WorkerBeacon"
-Cohesion: 0.16
-Nodes (7): get_ssh_fingerprint(), ssh_host_key_path(), worker_platform(), WorkerBeacon, prepare_worker_pairing_review(), AndroidWorkerTests, WorkerBeaconLifecycleTests
+Cohesion: 0.17
+Nodes (7): get_ssh_fingerprint(), ssh_host_key_path(), worker_platform(), worker_ssh_port(), WorkerBeacon, AndroidWorkerTests, WorkerBeaconLifecycleTests
 
 ### Community 53 - "task_socket.py"
-Cohesion: 0.15
-Nodes (7): CgroupRoot, _directory(), _encode(), _peer(), _receive(), request_task_service(), TaskSocketServer
+Cohesion: 0.24
+Nodes (6): _directory(), _encode(), _peer(), _receive(), request_task_service(), TaskSocketServer
 
 ### Community 54 - "accessibility.py"
 Cohesion: 0.20
@@ -426,7 +426,7 @@ Cohesion: 0.29
 Nodes (6): Files changed, Fixes, Limits and remaining unverified behavior, Task 3 fix report: Linux Worker identity and credentials, Verification, lstat()
 
 ### Community 72 - "re"
-Cohesion: 0.24
+Cohesion: 0.27
 Nodes (4): a2a_run_task(), a2a_token(), A2AHandler, run_worker_op()
 
 ### Community 73 - "code-review-2026-12-03.md"
@@ -457,9 +457,9 @@ Nodes (6): 2. Qualify the installed candidate, Combined failures and retest rule
 Cohesion: 0.33
 Nodes (5): Command line, Compute Relay model handoff, Delegate one task, Pair and verify, Read status
 
-### Community 81 - "a2a_run"
-Cohesion: 0.19
-Nodes (17): a2a_cancel(), mutate(), a2a_decide(), mutate(), a2a_finish(), mutate(), a2a_get(), a2a_message() (+9 more)
+### Community 81 - "HostKeyShare"
+Cohesion: 0.24
+Nodes (5): fetch_host_key(), HostKeyShare, PairingReview, host_public_key(), PairingTransferTests
 
 ### Community 82 - "run_process"
 Cohesion: 0.40
@@ -501,41 +501,45 @@ Nodes (4): Deferred acceptance, Deferred capabilities, Required for this milesto
 Cohesion: 0.67
 Nodes (3): Input, Local inference fixture, Record
 
-### Community 107 - "shutil"
-Cohesion: 0.24
-Nodes (11): _ai_inventory(), _bubblewrap(), _build_resources(), _cgroup(), inspect_setup(), _pkexec(), _run(), _runtime() (+3 more)
+### Community 107 - "default_config"
+Cohesion: 0.13
+Nodes (7): cmd_browser_mcp(), cmd_inference(), cmd_init(), default_config(), fetch_local_agent_branch(), mcp_tool_call(), HostHandoffRecoveryTests
 
 ### Community 108 - "mcp_server"
-Cohesion: 0.19
-Nodes (9): available_tools(), host_role_ready(), host_target_ready(), load_config(), mcp_server(), dispatch_tool(), finish_tool(), monitor_host_role() (+1 more)
+Cohesion: 0.15
+Nodes (10): available_tools(), host_role_ready(), host_target_ready(), load_config(), mcp_server(), dispatch_tool(), finish_tool(), monitor_host_role() (+2 more)
 
-### Community 109 - "run_process"
-Cohesion: 0.17
-Nodes (9): agent_path(), emit_event(), execute_agent_action(), group_exists(), parse_agent_action(), priority_command(), run_process(), TailCapture (+1 more)
+### Community 109 - "pairing_transfer.py"
+Cohesion: 0.18
+Nodes (7): parse_pairing_record(), _fetch_json(), _local_transfer_address(), _review_code(), _review_digest(), review_host_request(), _ShareHandler
 
-### Community 111 - "hashlib"
-Cohesion: 0.24
-Nodes (8): _validate(), create(), digest(), names(), verify(), generate(), git(), main()
-
-### Community 112 - "os"
+### Community 110 - "_linux_credential_helper"
 Cohesion: 0.23
-Nodes (9): _open(), running(), download_deb(), a2a_directory(), a2a_lock(), a2a_token(), ollama_chat(), pulse() (+1 more)
+Nodes (15): _linux_credential_helper(), change_inference_access(), _enroll_worker_credential(), _is_server_uuid(), revoke_worker_credential(), _revoke_worker_credential(), _rollback_worker_credential(), _save_worker_credential() (+7 more)
+
+### Community 111 - "json"
+Cohesion: 0.27
+Nodes (5): emit_event(), create(), digest(), names(), verify()
+
+### Community 112 - "lifecycle.py"
+Cohesion: 0.29
+Nodes (9): bind_runtime_owner(), install_ai_runtime(), install_desktop_repair(), install_desktop_update(), _linux_helper(), runtime_binding(), _runtime_binding_action(), _trusted_linux_helper() (+1 more)
 
 ### Community 113 - "set_worker_service_active"
-Cohesion: 0.24
-Nodes (8): _ensure_worker_state_dir(), process_start_ticks(), set_worker_service_active(), _set_worker_stopping(), _worker_paths(), worker_service_active(), worker_service_state(), _worker_stopping()
+Cohesion: 0.22
+Nodes (8): _ensure_worker_state_dir(), process_start_ticks(), set_worker_service_active(), _set_worker_stopping(), stop_worker(), _worker_paths(), worker_service_active(), _worker_stopping()
 
-### Community 114 - "job_paths"
-Cohesion: 0.29
-Nodes (6): cancel_all_jobs(), cancel_job(), job_directory(), job_paths(), record_job(), validate_job_token()
+### Community 114 - "start_worker"
+Cohesion: 0.18
+Nodes (6): _prepare_ssh_runtime(), setup_worker(), setup_worker_plan(), start_worker(), _wait_worker_active(), worker_service_state()
 
 ### Community 115 - "host_inference.py"
-Cohesion: 0.36
-Nodes (5): inference_request(), validate_result(), _model_id(), _submit_payload(), _is_uuid4()
+Cohesion: 0.27
+Nodes (5): inference_request(), validate_result(), _model_id(), _submit_payload(), _text_size()
 
-### Community 116 - "dispatch_request"
-Cohesion: 0.43
-Nodes (5): dispatch_request(), _error_response(), _sample_worker_status(), _unauthorized(), _write_response()
+### Community 116 - "worker_protocol.py"
+Cohesion: 0.13
+Nodes (18): _check_raw_depth(), _check_structure(), _credential_id_from_argv(), dispatch_request(), _error_response(), _finite_float(), _is_uuid4(), _load_credential() (+10 more)
 
 ### Community 117 - "Implementation tracker"
 Cohesion: 0.25
@@ -549,10 +553,6 @@ Nodes (8): Distribution and release evidence, Harness2 evaluation, Launch blocke
 Cohesion: 0.33
 Nodes (6): 1. Check for an existing installation, 2. Install the CLI and skill on a fresh Mac, 3. Authorize the Linux Worker, 4. Verify before running a task, Set up Codex on a Mac, Try a Linux test run
 
-### Community 123 - "sample"
-Cohesion: 0.50
-Nodes (4): battery_info(), is_termux(), parse_termux_battery(), sample()
-
 ### Community 124 - "Work queue"
 Cohesion: 0.40
 Nodes (5): Build the status path and text handoff, Contracts to freeze in RLY-03, Establish the baseline, Validate and deliver, Work queue
@@ -561,23 +561,31 @@ Nodes (5): Build the status path and text handoff, Contracts to freeze in RLY-03
 Cohesion: 0.50
 Nodes (4): Coordinate changes and recover, Decide the action for each component, Determine what is needed, Setup contract
 
+### Community 127 - "_write_launch_agent"
+Cohesion: 0.25
+Nodes (5): _mac_remote_login_setup(), _mac_worker_command(), ssh_server_ready(), _write_launch_agent(), Observed evidence from this work
+
+### Community 129 - "SetupUITests"
+Cohesion: 0.33
+Nodes (3): _worker_update_pending_message(), SetupUITests, request()
+
 ## Knowledge Gaps
-- **27 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **29 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `_write_launch_agent()` connect `pairing.py` to `os`, `mcp_server`, `subprocess`?**
-  _High betweenness centrality (0.097) - this node is a cross-community bridge._
-- **Should `compute_relay_worker.py` be split into smaller, more focused modules?**
-  _Cohesion score 0.05025712949976625 - nodes in this community are weakly interconnected._
-- **Why does `Compute Relay no-terminal setup` connect `mcp_server` to `discovery.py`, `DesktopBackendSecurityTests`?**
-  _High betweenness centrality (0.089) - this node is a cross-community bridge._
-- **Should `CredentialStore` be split into smaller, more focused modules?**
-  _Cohesion score 0.07010710808179163 - nodes in this community are weakly interconnected._
 - **Why does `Compute Relay master plan and implementation tracker` connect `Compute Relay master plan and implementation tracker` to `DesktopBackendSecurityTests`, `single-install-setup.md`, `Compute Relay discovery and publishing`, `Implementation tracker`, `Launch blockers and fixes`, `TaskCgroup`, `Compute Relay short`, `Compute Relay Short, version 2`, `Setup contract`?**
-  _High betweenness centrality (0.059) - this node is a cross-community bridge._
+  _High betweenness centrality (0.076) - this node is a cross-community bridge._
+- **Should `compute_relay_worker.py` be split into smaller, more focused modules?**
+  _Cohesion score 0.05037481259370315 - nodes in this community are weakly interconnected._
+- **Why does `integrate_agent()` connect `integrate_agent` to `os`, `Work queue`, `doctor.py`?**
+  _High betweenness centrality (0.073) - this node is a cross-community bridge._
+- **Should `validate_ed25519_public_key` be split into smaller, more focused modules?**
+  _Cohesion score 0.1282051282051282 - nodes in this community are weakly interconnected._
+- **Why does `Compute Relay no-terminal setup` connect `mcp_server` to `discovery.py`, `DesktopBackendSecurityTests`?**
+  _High betweenness centrality (0.068) - this node is a cross-community bridge._
+- **Should `CredentialStore` be split into smaller, more focused modules?**
+  _Cohesion score 0.0712280701754386 - nodes in this community are weakly interconnected._
 - **Should `doctor.py` be split into smaller, more focused modules?**
   _Cohesion score 0.14666666666666667 - nodes in this community are weakly interconnected._
-- **Should `task_socket.py` be split into smaller, more focused modules?**
-  _Cohesion score 0.07042253521126761 - nodes in this community are weakly interconnected._

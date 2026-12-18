@@ -103,11 +103,20 @@
         "bubblewrap",
         "ca-certificates",
         "gpgv",
+        "libatspi2.0-0",
+        "libgtk-3-0",
+        "libnotify4",
+        "libnss3",
         "libseccomp2",
+        "libsecret-1-0",
+        "libuuid1",
+        "libxss1",
+        "libxtst6",
         "openssh-client",
         "pkexec",
         "policykit-1",
-        "python3"
+        "python3",
+        "xdg-utils"
       ],
       "afterInstall": "../packaging/linux/after-install.sh"
     }
