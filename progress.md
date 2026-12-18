@@ -1,5 +1,11 @@
 # Compute Relay no-terminal setup
 
+## Host–Worker pairing retest — 2026-12-18
+
+- Confirmed local `main` matched `origin/main` at `09cd58da07fb7812d8caef9abdd940cec0739765`. Linux Mint 22.2 reports `compute-relay-worker.service`, Avahi and SSH active. A direct `ssh-keyscan` of the Worker at `192.168.29.126:22`, checked by the Host pairing fingerprint validator, matched the Worker’s displayed Ed25519 fingerprint. No `_relay-code._tcp` Host announcement was present and the Worker had no pending request. The user confirmed the Mac Host is unavailable, so physical Host advertisement, Worker review on-device, enrollment and authenticated Host status could not be exercised.
+- Source-side Host/Worker pairing checks passed: `python3 -B -m unittest tests.test_pairing tests.test_pairing_transfer tests.test_discovery tests.test_desktop_security -v` (83 tests). The review test transfers a one-time Host key over a real local HTTP socket and checks the five-digit code and explicit approval route; discovery and privileged enrollment are mocked there. No pairing credential or Worker service state was changed.
+- The v0.2.19 Linux DEB payload passed embedded build identity verification for `09cd58d` (SHA-256 `48417aeac78f9e96b15570892a78bff1b452f8f9b42798059e18aff6ac13723e`). A fresh Electron Builder invocation produced the same package but remained waiting on GitHub’s Electron checksum request and was canceled after independent package verification. Installation was not attempted successfully: noninteractive sudo reported that a password is required. The installed app remains at its prior manifest commit `d900de9`; physical installation and Mac pairing remain open.
+
 ## 0.2.19 preview release — 2026-12-18
 
 - Published [v0.2.19-preview.1](https://github.com/meharajM/compute-relay/releases/tag/v0.2.19-preview.1) from `d900de9`. GitHub asset digests matched the verified Mac and Linux downloads.
