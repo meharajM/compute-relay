@@ -113,6 +113,78 @@ class WorkerLifecycleTests(unittest.TestCase):
         self.assertIn("activating", message)
         helper.assert_not_called()
 
+    def test_setup_reconciles_lost_helper_reply_when_plan_and_service_are_ready(self):
+        ready = {"state": "ready", "changes": [], "reason": "", "revision": "b" * 64}
+        with patch.object(lifecycle, "_trusted_linux_helper", return_value=True), \
+                patch.object(lifecycle, "_trusted_pkexec", return_value=True), \
+                patch.object(lifecycle, "_run_bounded_credential_helper",
+                             return_value=(None, "", "", "helper reply timed out")) as helper, \
+                patch.object(lifecycle, "setup_worker_plan", return_value=ready) as plan, \
+                patch.object(lifecycle, "worker_service_state", return_value="active"), \
+                patch.object(lifecycle, "_wait_worker_active") as wait, \
+                patch.object(lifecycle, "_linux_helper") as service_action:
+            ok, message = lifecycle.setup_worker("a" * 64)
+
+        self.assertTrue(ok, message)
+        self.assertIn("after rechecking setup", message)
+        helper.assert_called_once()
+        plan.assert_called_once_with()
+        wait.assert_not_called()
+        service_action.assert_not_called()
+
+    def test_setup_keeps_lost_reply_pending_when_service_state_is_unknown(self):
+        ready = {"state": "ready", "changes": [], "reason": "", "revision": "b" * 64}
+        with patch.object(lifecycle, "_trusted_linux_helper", return_value=True), \
+                patch.object(lifecycle, "_trusted_pkexec", return_value=True), \
+                patch.object(lifecycle, "_run_bounded_credential_helper",
+                             return_value=(None, "", "", "helper reply timed out")) as helper, \
+                patch.object(lifecycle, "setup_worker_plan", return_value=ready), \
+                patch.object(lifecycle, "worker_service_state", return_value="unknown"), \
+                patch.object(lifecycle, "_linux_helper") as service_action:
+            ok, message = lifecycle.setup_worker("a" * 64)
+
+        self.assertFalse(ok)
+        self.assertIn("service state is unknown", message)
+        helper.assert_called_once()
+        service_action.assert_not_called()
+
+    def test_setup_does_not_retry_mutation_when_lost_reply_leaves_changes(self):
+        changes = {
+            "state": "changes", "changes": [{"id": "service", "description": "pending",
+                                                "privileged": True, "bytes": None}],
+            "reason": "pending", "revision": "b" * 64,
+        }
+        with patch.object(lifecycle, "_trusted_linux_helper", return_value=True), \
+                patch.object(lifecycle, "_trusted_pkexec", return_value=True), \
+                patch.object(lifecycle, "_run_bounded_credential_helper",
+                             return_value=(None, "", "", "helper reply timed out")) as helper, \
+                patch.object(lifecycle, "setup_worker_plan", return_value=changes), \
+                patch.object(lifecycle, "worker_service_state", return_value="activating"), \
+                patch.object(lifecycle, "_linux_helper") as service_action:
+            ok, message = lifecycle.setup_worker("a" * 64)
+
+        self.assertFalse(ok)
+        self.assertIn("status is changes", message)
+        self.assertIn("service state is activating", message)
+        helper.assert_called_once()
+        service_action.assert_not_called()
+
+    def test_setup_accepts_a_delayed_start_after_a_successful_helper_reply(self):
+        with patch.object(lifecycle, "_trusted_linux_helper", return_value=True), \
+                patch.object(lifecycle, "_trusted_pkexec", return_value=True), \
+                patch.object(lifecycle, "_run_bounded_credential_helper",
+                             return_value=(0, "setup complete", "", None)) as helper, \
+                patch.object(lifecycle, "worker_is_running", side_effect=[False, False, True]), \
+                patch.object(lifecycle.time, "monotonic", side_effect=[0, 0, 1, 2]), \
+                patch.object(lifecycle.time, "sleep") as sleep, \
+                patch.object(lifecycle, "_linux_helper") as service_action:
+            ok, message = lifecycle.setup_worker("a" * 64)
+
+        self.assertTrue(ok, message)
+        helper.assert_called_once()
+        self.assertEqual(sleep.call_count, 2)
+        service_action.assert_not_called()
+
     def test_setup_rejects_invalid_approval_before_authorization(self):
         with patch.object(lifecycle, "_trusted_linux_helper") as helper:
             self.assertFalse(lifecycle.setup_worker("bad")[0])

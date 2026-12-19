@@ -427,7 +427,23 @@ def setup_worker(revision: str) -> tuple[bool, str]:
          str(LINUX_HELPER), "setup"], revision + "\n",
     )
     if error or code != 0:
-        return False, error or stderr.strip() or "Worker setup was canceled or failed."
+        # The helper may have committed setup before its reply was lost. Reconcile
+        # from read-only state; never repeat setup or stop a possibly healthy service.
+        plan = setup_worker_plan()
+        state = worker_service_state()
+        if plan.get("state") == "ready" and state == "active":
+            return True, "Worker service is ready after rechecking setup."
+        detail = error or stderr.strip() or "Worker setup was canceled or failed."
+        plan_state = plan.get("state", "unknown")
+        if plan_state == "ready":
+            return False, (
+                f"{detail} Setup is complete, but Worker service state is {state}; "
+                "check setup before retrying."
+            )
+        return False, (
+            f"{detail} Setup status is {plan_state} and Worker service state is {state}; "
+            "check setup before retrying."
+        )
     if not _wait_worker_active():
         return False, (f"Worker readiness was not confirmed (service state: {worker_service_state()}). "
                        "The service was left unchanged. Check setup before retrying.")

@@ -1,5 +1,13 @@
 # Compute Relay no-terminal setup
 
+## Main-branch Worker Start recovery — 2026-12-19
+
+- On `main` starting at `74198ca`, reviewed the Linux lifecycle path and found that `setup_worker()` returned failure immediately when the privileged helper's response was lost, even if setup had completed and the Worker service was active. The source now rechecks the read-only setup plan and systemd state; it reports success only for `ready` + `active`, keeps unknown or incomplete outcomes pending, and never repeats setup or stops the service.
+- Added four lifecycle regressions for a lost reply after success, unknown service state, incomplete setup without a second mutation, and delayed success. The lifecycle module passes 30 tests; the full repository suite passes 455 tests. `py_compile` and `git diff --check` pass.
+- Installed Google Research Harness² `6868817` outside the repository and used its local adapter from PR #160 with a machine-local Codex CLI bridge. Run `local-6a067b05-cx-agg1-s7` used `gpt-6-luna`, seed 7 and k=1. The base rollout's patch passed the applicability judge (1/1) and the hidden behavior cases; the INV patch also passed those cases. Harness²'s adapted final produced no deliverable, so its selection is ungraded and there is no measured harness improvement. The earlier HTTP 401 run remains preserved.
+- The source Electron app opened after using a checksum-verified user-local Node 22.24.0 runtime because system Node 18 could not load the locked ESM Electron dependency. The installed Linux package is still 0.2.19, and its active `compute-relay` Worker service/account were not switched or restarted. The user selected another Host device, which is not available to operate here; live pairing and installed-build acceptance remain pending.
+- Refreshed the local-only Graphify outputs after the lifecycle change. Reusable lesson: after a privileged setup acknowledgment is lost, confirm both the desired setup plan and the actual service state before reporting success; do not retry a non-idempotent setup mutation or roll back a service whose state is uncertain.
+
 ## Linux background workload helper — 2026-12-19
 
 - The user clarified that the desired outcome is automatic pausing of resource-heavy applications, similar to macOS. Verified the desktop is Linux Mint 22.2 x86_64 on Cinnamon/X11 with kernel `6.14.0-37-generic`.
