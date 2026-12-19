@@ -1,5 +1,11 @@
 # Compute Relay no-terminal setup
 
+## Cross-flow review and 0.2.20 qualification — 2026-12-19
+
+- Reviewed the changes from `c19deca` through `54a9f8c` across Host request preparation/publication, Worker LAN discovery/review/approval, expiry/retry UX, Host status verification, Worker credential actions, trusted helper selection, and both platform packaging paths. No new issue was found. The pairing identity, fingerprint pinning, five-digit comparison, explicit Worker approval, and Host status check remain linked end to end. Inference removal preserves status access; Revoke removes the saved credential after helper confirmation.
+- Full suite: 457 tests passed in 89.1 seconds. `git diff --check` and `python3 -m compileall -q app packaging/linux` passed. Existing CI for `54a9f8c` is green. Graphify refresh again failed in its installed NumPy `_generator` shared library with `Input/output error`; no graph output changed.
+- Bumped desktop package metadata to 0.2.20 for a new Linux/Mac candidate. The owner authorized attempting publication, but the release remains gated on signed artifact provenance and independent acceptance of the exact bytes; physical two-device pairing/handoff is still open. Candidate builds, install and final release decision pending.
+
 ## Approved Host controls from source app — 2026-12-19
 
 - Found why the source-run Linux UI could not finish **Approve Host**, **Remove inference access** or **Revoke**: `app/lifecycle.py` resolved `ROOT/linux_worker_helper.py`, but the checkout has only `packaging/linux/worker_helper.py`; `_trusted_linux_helper()` returned false before `pkexec`. The installed trusted helper exists at `/opt/Compute Relay/resources/relay/linux_worker_helper.py`.

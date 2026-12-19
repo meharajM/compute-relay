@@ -17,7 +17,7 @@ Use a spare Linux computer for builds and tests while you work in **Codex on you
 
 Open Compute Relay on Linux, select **Worker**, start it and approve the system authorization prompt. On the Mac select **Host**, start it, and pair using the matching five-digit codes. In the linked 0.2.17 Worker app, open **Pair with a Host** below Local models within two minutes. If it expires, start Pair Worker again on the Host and review the fresh request. The newer source moves that inbox above Worker readiness. Local AI still requires an existing Magnitude installation and model. Full automatic AI provisioning and physical two-machine acceptance remain pending.
 
-The source checkout is now at version `0.2.19` and includes changes newer than the linked `0.2.17` installers. The pairing inbox/countdown update described by this checkout has not been packaged for the other Host or published; a local build is not a release.
+The source checkout is now at version `0.2.20` and includes changes newer than the linked `0.2.17` installers. The pairing inbox/countdown update described by this checkout is not in the linked public installers. Any 0.2.20 build made for qualification is a candidate until it passes the exact-byte acceptance and release checks; it is not a public release.
 
 The older instructions below describe the v0.2.6 public release and its broader SSH access. Use the v0.2.17 pairing flow for the restricted Worker.
 
