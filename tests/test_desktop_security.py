@@ -383,11 +383,12 @@ class DesktopBackendSecurityTests(unittest.TestCase):
 
     def test_worker_credential_approval_is_visible_only_in_worker_mode_and_requires_checkbox(self):
         self.assertIn('id="workerCredentialsCard"', relay_app.HTML)
+        self.assertIn('id="workerPairingCard"', relay_app.HTML)
         self.assertIn('id="hostKeyConfirmation"', relay_app.HTML)
         self.assertIn('id="hostPairingRequests"', relay_app.HTML)
-        self.assertIn("confirmation.disabled = hostKeyReviewBusy || !hostKeyReviewed", relay_app.HTML)
+        self.assertIn("confirmation.disabled = hostKeyReviewBusy || !hostKeyReviewed || !reviewActive", relay_app.HTML)
         self.assertIn("confirmation.disabled || !confirmation.checked", relay_app.HTML)
-        self.assertIn("credentialCard.hidden = s.mode !== 'worker' || s.credential_enrollment_supported !== true", relay_app.HTML)
+        self.assertIn("const credentialUiAvailable = s.mode === 'worker' && s.credential_enrollment_supported === true", relay_app.HTML)
         self.assertIn("worker.credential_enrollment_protocol === 1", relay_app.HTML)
         self.assertIn("Pairing unavailable for this Worker", relay_app.HTML)
         self.assertIn("Check the approval box after comparing both codes.", relay_app.HTML)
@@ -401,11 +402,15 @@ class DesktopBackendSecurityTests(unittest.TestCase):
         self.assertNotIn("Eight-digit code", relay_app.HTML)
         self.assertIn("Check that the displayed five-digit code matches the Host screen", relay_app.HTML)
         self.assertIn("The Host checks SSH first; the comparison code appears after the Worker opens the request", relay_app.HTML)
-        self.assertIn("After its SSH check succeeds, the request appears here", relay_app.HTML)
+        self.assertIn('id="workerPairingCard"', relay_app.HTML)
+        self.assertLess(relay_app.HTML.index('id="workerPairingCard"'), relay_app.HTML.index("<h2>Worker readiness</h2>"))
+        self.assertIn("Requests appear here after its SSH check and expire after two minutes", relay_app.HTML)
+        self.assertIn("That request is no longer active", relay_app.HTML)
+        self.assertIn("pairingCountdownText", relay_app.HTML)
         self.assertIn("There is no PIN field", relay_app.HTML)
         self.assertIn("No PIN entry is needed", relay_app.HTML)
         self.assertIn('id="pairingStatus" class="pair-status" role="status" aria-live="polite"', relay_app.HTML)
-        self.assertIn("The same five-digit code appears on both screens; compare it here. No PIN field is used.", relay_app.HTML)
+        self.assertIn("Open the pairing request on the Worker promptly. The same five-digit code appears on both screens; compare it here. Requests expire after two minutes. No PIN field is used.", relay_app.HTML)
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for UI behavior checks")
     def test_model_submission_recovers_lost_ack_and_ignores_stale_response(self):
@@ -489,6 +494,8 @@ function element() {
 }
 const document = {getElementById(id) { return elements[id] ||= element(); }, createElement: element};
 let pairingDraftRevision = 0, pairingBusy = false, activePairButton = null;
+function pairingCountdownText() { return '2m 00s'; }
+function updatePairingCountdowns() {}
 function setTimeout(callback) { queueMicrotask(callback); }
 const requests = [];
 let failures = 0, failureCode = '';
@@ -496,7 +503,7 @@ async function api(path, options) {
   if (path === '/api/pair/review-code') return {commitment: 'test-commit', code: '00421'};
   requests.push([path, JSON.parse(options.body)]);
   if (failures-- > 0) throw Object.assign(new Error('scan failed'), {code: failureCode, hostAddress: '192.0.2.9'});
-  return {commitment: 'test-commit'};
+  return {commitment: 'test-commit', expires_at: Math.floor(Date.now() / 1000) + 120};
 }
 """
         check += setup + cards + r"""
@@ -537,30 +544,83 @@ check().catch(error => { console.error(error); process.exitCode = 1; });
         subprocess.run([shutil.which("node"), "-e", check], check=True, capture_output=True, text=True)
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for UI behavior checks")
+    def test_pairing_inbox_countdown_and_expiry_recovery(self):
+        script = relay_app.HTML.split("<script>", 1)[1].split("</script>", 1)[0]
+        setup = script[script.index("function pairingCountdownText"):script.index("async function verifyWorkerPairing")]
+        check = r"""
+const assert = require('assert');
+const elements = {};
+function element() {
+  return {style: {}, children: [], value: '', checked: false, textContent: '',
+    append(...items) { this.children.push(...items); },
+    replaceChildren() { this.children = []; this.textContent = ''; },
+    setAttribute(name, value) { this[name] = value; },
+    focus() {}, addEventListener(name, callback) { this[name] = callback; }};
+}
+const document = {getElementById(id) { return elements[id] ||= element(); }, createElement: element};
+let currentRequests = [{target: '192.0.2.8', commitment: 'a'.repeat(64), expires_at: 1002}];
+async function api(path) {
+  assert.strictEqual(path, '/api/pair/requests');
+  return {requests: currentRequests};
+}
+let now = 1000000;
+Date.now = () => now;
+"""
+        check += setup + r"""
+async function check() {
+await loadPairingRequests();
+const list = elements.hostPairingRequests;
+assert.strictEqual(list.children.length, 1);
+assert.strictEqual(list.children[0].children[0].textContent, 'Review Host request from 192.0.2.8');
+assert.strictEqual(list.children[0].children[0].className, 'primary');
+assert.match(list.children[0].children[1].textContent, /Expires in 2s/);
+now = 1003000;
+updatePairingCountdowns();
+assert.match(list.children[0].children[1].textContent, /Request expired/);
+currentRequests = [];
+await loadPairingRequests();
+assert.match(list.textContent, /no longer active.*Resend request/i);
+
+pairingCommitment = 'b'.repeat(64);
+pairingExpiresAt = 1005;
+updatePairingCountdowns();
+assert.match(elements.hostPairingExpiry.textContent, /expires in 2s/i);
+now = 1006000;
+updatePairingCountdowns();
+assert.strictEqual(pairingCommitment, null);
+assert.match(elements.pairingStatus.textContent, /request expired/i);
+}
+check().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        subprocess.run([shutil.which("node"), "-e", check], check=True, capture_output=True, text=True)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for UI behavior checks")
     def test_reviewed_worker_request_still_requires_explicit_approval(self):
         script = relay_app.HTML.split("<script>", 1)[1].split("</script>", 1)[0]
+        countdown = script[script.index("function pairingCountdownText"):script.index("let hostKeyReviewed")]
         review = script[script.index("let hostKeyReviewed"):script.index("async function revokeWorkerCredential")]
         check = r"""
 const assert = require('assert');
 const elements = {};
 function element() {
-  return {style: {}, children: [], value: '', checked: false,
+  return {style: {}, children: [], value: '', checked: false, textContent: '',
     append(...items) { this.children.push(...items); },
-    replaceChildren() { this.children = []; }, focus() {},
+    replaceChildren() { this.children = []; }, setAttribute(name, value) { this[name] = value; }, focus() {},
     addEventListener(name, callback) { this[name] = callback; }};
 }
 const document = {getElementById(id) { return elements[id] ||= element(); }, createElement: element};
+let pairingCommitment = null, pairingCode = null, pairingExpiresAt = 0;
 const requests = [];
 async function api(path, options) {
   const body = JSON.parse(options.body);
   requests.push([path, body]);
-  if (path === '/api/pair/review') return {code: '00421'};
+  if (path === '/api/pair/review') return {code: '00421', expires_at: Date.now() / 1000 + 120};
   if (path === '/api/pair/approve') return {credential: {fingerprint: 'fp', credential_id: 'id', host_id: 'host', grants: ['worker.status']}};
   throw new Error(`unexpected route ${path}`);
 }
 async function loadWorkerCredentials() {}
 """
-        check += review + r"""
+        check += countdown + review + r"""
 async function check() {
 await reviewHostRequest({commitment: 'first-key'});
 assert.strictEqual(elements.workerKeyApprovalStep.hidden, false);
@@ -575,6 +635,13 @@ assert.strictEqual(elements.workerKeyApprovalStep.hidden, true);
 await reviewHostRequest({commitment: 'different-key'});
 assert.strictEqual(elements.hostKeyConfirmation.checked, false);
 assert.strictEqual(elements.approveHostKeyButton.disabled, true);
+elements.hostKeyConfirmation.checked = true;
+workerReviewExpiresAt = Date.now() / 1000 - 1;
+updatePairingCountdowns();
+assert.strictEqual(elements.hostKeyConfirmation.disabled, true);
+assert.strictEqual(elements.approveHostKeyButton.disabled, true);
+assert.strictEqual(elements.workerPairingCode.textContent, 'Review expired');
+assert.match(elements.workerCredentialStatus.textContent, /review expired/i);
 }
 check().catch(error => { console.error(error); process.exitCode = 1; });
 """
@@ -585,16 +652,19 @@ check().catch(error => { console.error(error); process.exitCode = 1; });
         prepare = {"host": "192.168.1.8", "ssh_port": 22, "fingerprint": fingerprint,
                    "confirmed": True, "worker_platform": "Linux"}
         headers = {"X-Compute-Relay-Token": self.token}
+        announcement = {"commitment": "a" * 64, "expires_at": int(relay_app.time.time()) + 120}
         with patch.dict(relay_app.STATE, {"mode": "host", "running": True}), \
              patch.object(relay_app.pairing, "prepare_worker_pairing", return_value=(
                  True, {"host": prepare["host"], "fingerprint": fingerprint, "public_key": "host-public-key"},
-             )) as prepare_pairing, patch.object(relay_app, "start_pairing_review", return_value="a" * 64) as announce:
+             )) as prepare_pairing, patch.object(relay_app, "start_pairing_review", return_value=announcement) as announce:
             status, _ = self.post("/api/pair/request", prepare)
             self.assertEqual(status, 403)
             announce.assert_not_called()
-            status, _ = self.post("/api/pair/request", prepare, headers)
+            status, body = self.post("/api/pair/request", prepare, headers)
             self.assertEqual(status, 200)
-            announce.assert_called_once_with({"host": prepare["host"], "fingerprint": fingerprint, "public_key": "host-public-key", "commitment": "a" * 64})
+            announce.assert_called_once_with({"host": prepare["host"], "fingerprint": fingerprint, "public_key": "host-public-key"})
+            self.assertEqual(body["commitment"], announcement["commitment"])
+            self.assertEqual(body["expires_at"], announcement["expires_at"])
             prepare_pairing.return_value = (False, "Worker fingerprint did not match.")
             status, _ = self.post("/api/pair/request", prepare, headers)
             self.assertEqual(status, 400)
@@ -603,7 +673,8 @@ check().catch(error => { console.error(error); process.exitCode = 1; });
     def test_worker_lists_only_requests_for_its_own_fingerprint_without_enrolling(self):
         fingerprint = "SHA256:" + "A" * 43
         request = {"target": "192.168.1.8", "commitment": "a" * 64,
-                   "public_key": "host-public-key", "fingerprint": "host-fingerprint"}
+                   "public_key": "host-public-key", "fingerprint": "host-fingerprint",
+                   "expires_at": int(relay_app.time.time()) + 60}
         with patch.dict(relay_app.STATE, {"mode": "worker"}), \
              patch.object(relay_app.platform, "system", return_value="Linux"), \
              patch.object(relay_app, "get_ssh_fingerprint", return_value=fingerprint), \
@@ -611,7 +682,10 @@ check().catch(error => { console.error(error); process.exitCode = 1; });
              patch.object(relay_app, "enroll_worker_credential") as enroll:
             status, _, body = self.request("/api/pair/requests", {"X-Compute-Relay-Token": self.token})
             self.assertEqual(status, 200)
-            self.assertEqual(json.loads(body)["requests"], [{"target": request["target"], "commitment": request["commitment"]}])
+            self.assertEqual(json.loads(body)["requests"], [{
+                "target": request["target"], "commitment": request["commitment"],
+                "expires_at": request["expires_at"],
+            }])
             browse.assert_called_once_with(fingerprint)
             enroll.assert_not_called()
 
@@ -642,7 +716,10 @@ check().catch(error => { console.error(error); process.exitCode = 1; });
              patch.object(relay_app, "enroll_worker_credential", return_value=(200, {"ok": True, "credential": {}})) as enroll:
             status, body = self.post("/api/pair/review", {"commitment": commitment}, headers)
             self.assertEqual(status, 200)
-            self.assertEqual(body, {"ok": True, "code": host_review.code})
+            self.assertEqual(body["ok"], True)
+            self.assertEqual(body["code"], host_review.code)
+            self.assertGreater(body["expires_at"], relay_app.time.time())
+            self.assertLessEqual(body["expires_at"], request["expires_at"] + 1)
             self.assertRegex(body["code"], r"^\d{5}$")
             self.assertNotIn("public_key", body)
             self.assertEqual(relay_app.WORKER_PAIRING_REVIEW["public_key"], public_key)

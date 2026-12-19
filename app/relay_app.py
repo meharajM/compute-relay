@@ -136,7 +136,7 @@ def stop_pairing_review() -> None:
     PAIRING_REVIEW_SHARE.stop()
 
 
-def start_pairing_review(result: dict) -> str:
+def start_pairing_review(result: dict) -> dict:
     global PAIRING_REVIEW
     stop_pairing_review()
     host, port = result["host"], result["ssh_port"]
@@ -145,12 +145,14 @@ def start_pairing_review(result: dict) -> str:
         result["public_key"], result["host_fingerprint"], get_local_ip((host, port)), review=review,
     )
     try:
-        PAIRING_ANNOUNCEMENT.start(result["fingerprint"], result["public_key"], share["port"], review.commitment)
+        expires_at = PAIRING_ANNOUNCEMENT.start(
+            result["fingerprint"], result["public_key"], share["port"], review.commitment,
+        )
     except BaseException:
         PAIRING_REVIEW_SHARE.stop()
         raise
     PAIRING_REVIEW = review
-    return review.commitment
+    return {"commitment": review.commitment, "expires_at": expires_at}
 
 
 def _unique_request_object(pairs: list[tuple[str, object]]) -> dict:
@@ -260,6 +262,10 @@ HTML = """<!doctype html>
   .pair-key label { margin-top:0; }
   .pair-code { font-size:1.6rem; font-weight:700; font-variant-numeric:tabular-nums; }
   .pair-status { margin-top:12px; }
+  .pairing-inbox { border-color:var(--accent); }
+  .pairing-request-entry { margin-top:8px; padding:12px; border:1px solid var(--accent); border-radius:10px; background:var(--accent-tint); }
+  .pairing-request-entry button { width:100%; min-height:44px; text-align:left; }
+  .pairing-expiry { margin:8px 0 0; color:var(--muted); font-size:14px; font-variant-numeric:tabular-nums; }
   .pair-step details { margin-top:10px; }
   .pair-step summary { cursor:pointer; color:var(--accent-strong); font-size:14px; }
   @media (max-width: 700px) { body { padding:18px 16px; } .role-card { align-items:flex-start; flex-direction:column; } .role-actions { width:100%; justify-content:space-between; } .worker-item { align-items:flex-start; flex-direction:column; } }
@@ -331,8 +337,9 @@ HTML = """<!doctype html>
         <input id="pairFingerprint" type="hidden" />
         <section class="pair-step" id="hostVerifyStep" aria-label="Approve on the Worker" hidden>
           <h3>Approve on the Worker</h3>
-          <p class="muted">Open the pairing request on the Worker. The same five-digit code appears on both screens; compare it here. No PIN field is used.</p>
+          <p class="muted">Open the pairing request on the Worker promptly. The same five-digit code appears on both screens; compare it here. Requests expire after two minutes. No PIN field is used.</p>
           <p id="hostPairingCode" class="pair-code" role="status">Waiting for the Worker to open the request…</p>
+          <p id="hostPairingExpiry" class="pairing-expiry" aria-live="off"></p>
           <label class="pair-confirm"><input type="checkbox" id="workerApprovalConfirmation" onchange="updateWorkerApprovalState()" />Both codes match and I approved this Host on the Worker.</label>
           <button type="button" class="primary" id="pairButton" onclick="verifyWorkerPairing()" disabled>Verify Worker status</button>
         </section>
@@ -385,6 +392,20 @@ HTML = """<!doctype html>
   </div>
 
   <div id="workerView" style="display:none;">
+    <section class="card pairing-inbox" id="workerPairingCard" aria-labelledby="workerPairingTitle" hidden>
+      <h2 id="workerPairingTitle">Pair with a Host</h2>
+      <p class="muted">Choose <strong>Pair Worker</strong> on the Host. Requests appear here after its SSH check and expire after two minutes. Open a request promptly, compare the five-digit codes on both screens, and approve only if they match. No PIN entry is needed.</p>
+      <div id="hostPairingRequests" role="status" aria-live="polite">Waiting for a Host pairing request. Start Pair Worker on the Host to send one.</div>
+      <section class="pair-step" id="workerKeyApprovalStep" aria-label="Compare and approve" hidden>
+        <h3>Compare and approve</h3>
+        <p class="muted">Check that the displayed five-digit code matches the Host screen. Approval gives this Host Worker status access.</p>
+        <p id="workerPairingCode" class="pair-code" role="status"></p>
+        <p id="workerPairingExpiry" class="pairing-expiry" aria-live="off"></p>
+        <label class="pair-confirm"><input type="checkbox" id="hostKeyConfirmation" onchange="updateHostKeyApprovalState()" />Both codes match. I approve this Host for Worker status.</label>
+        <button type="button" class="primary" id="approveHostKeyButton" onclick="enrollWorkerCredential()" disabled>Approve Host</button>
+      </section>
+      <pre id="workerCredentialStatus" role="status" aria-live="polite" style="margin-top:10px;">No Host key has been approved.</pre>
+    </section>
     <div class="card">
       <h2>Worker readiness</h2>
       <p class="muted">Start the Linux Worker to serve aggregate status in the background. Stopping it stops the Worker service, but approved Relay credentials remain authorized for worker.status until explicitly revoked here.</p>
@@ -404,19 +425,8 @@ HTML = """<!doctype html>
       </div>
       <pre class="pair-status" id="runtimeStatus" role="status">After Magnitude opens, download a recommended text model and check that it appears here.</pre>
     </section>
-    <section class="card" id="workerCredentialsCard" aria-labelledby="workerCredentialsTitle" hidden>
-      <h2 id="workerCredentialsTitle">Pair with a Host</h2>
-      <p class="muted">Choose <strong>Pair Worker</strong> on the Host. After its SSH check succeeds, the request appears here. Open it to display the five-digit code, then compare both screens. There is no PIN field.</p>
-      <div id="hostPairingRequests" role="status" aria-live="polite">Waiting for a Host pairing request…</div>
-      <section class="pair-step" id="workerKeyApprovalStep" aria-label="Compare and approve" hidden>
-        <h3>Compare and approve</h3>
-        <p class="muted">Check that the displayed five-digit code matches the Host screen. No PIN entry is needed. Approval gives the Host Worker status access.</p>
-        <p id="workerPairingCode" class="pair-code" role="status"></p>
-        <label class="pair-confirm"><input type="checkbox" id="hostKeyConfirmation" onchange="updateHostKeyApprovalState()" />Both codes match. I approve this Host for Worker status.</label>
-        <button type="button" class="primary" id="approveHostKeyButton" onclick="enrollWorkerCredential()" disabled>Approve Host</button>
-      </section>
-      <pre id="workerCredentialStatus" role="status" aria-live="polite" style="margin-top:10px;">No Host key has been approved.</pre>
-      <h3>Approved Hosts</h3>
+    <section class="card" id="workerCredentialsCard" aria-labelledby="approvedHostsTitle" hidden>
+      <h2 id="approvedHostsTitle">Approved Hosts</h2>
       <div class="muted">Revoke any Host credential from this Worker.</div>
       <div id="workerCredentialsList" aria-live="polite">Loading approved Hosts…</div>
       <p class="muted" style="margin-top:12px;">Local inference lets a Host send text to any model Magnitude makes available, including models added later. Remove inference access to stop its active tasks and keep status access.</p>
@@ -498,15 +508,28 @@ async function loadWorkerCredentials() {
     list.textContent = `Approved Hosts could not be loaded: ${error.message}`;
   }
 }
+function pairingCountdownText(expiresAt) {
+  const expiry = Number(expiresAt);
+  if (!Number.isFinite(expiry)) return '';
+  const seconds = Math.max(0, Math.ceil(expiry - Date.now() / 1000));
+  if (!seconds) return '';
+  const minutes = Math.floor(seconds / 60);
+  const remainder = seconds % 60;
+  return minutes ? `${minutes}m ${String(remainder).padStart(2, '0')}s` : `${seconds}s`;
+}
 let hostKeyReviewed = false;
 let hostKeyReviewBusy = false;
 let displayedRequests = '';
 let hostPairingCommitment = null;
+let workerRequestCountdowns = [];
+let workerReviewExpiresAt = 0;
 function resetHostKeyReview() {
   hostPairingCommitment = null;
+  workerReviewExpiresAt = 0;
   document.getElementById('hostKeyConfirmation').checked = false;
   hostKeyReviewed = false;
   document.getElementById('workerKeyApprovalStep').hidden = true;
+  document.getElementById('workerPairingExpiry').textContent = '';
   updateHostKeyApprovalState();
 }
 function setHostKeyReviewBusy(busy) {
@@ -515,7 +538,8 @@ function setHostKeyReviewBusy(busy) {
 }
 function updateHostKeyApprovalState() {
   const confirmation = document.getElementById('hostKeyConfirmation');
-  confirmation.disabled = hostKeyReviewBusy || !hostKeyReviewed;
+  const reviewActive = workerReviewExpiresAt > Date.now() / 1000;
+  confirmation.disabled = hostKeyReviewBusy || !hostKeyReviewed || !reviewActive;
   document.getElementById('approveHostKeyButton').disabled = confirmation.disabled || !confirmation.checked;
 }
 async function reviewHostRequest(request) {
@@ -529,10 +553,12 @@ async function reviewHostRequest(request) {
       method: 'POST', body: JSON.stringify({ commitment: request.commitment }),
     });
     hostPairingCommitment = request.commitment;
+    workerReviewExpiresAt = Number(result.expires_at) || Number(request.expires_at) || 0;
     document.getElementById('workerPairingCode').textContent = result.code;
     hostKeyReviewed = true;
     document.getElementById('workerKeyApprovalStep').hidden = false;
     status.textContent = '';
+    updatePairingCountdowns();
   } catch (error) {
     status.textContent = error.message;
   } finally {
@@ -544,21 +570,74 @@ async function loadPairingRequests() {
   const list = document.getElementById('hostPairingRequests');
   try {
     const {requests} = await api('/api/pair/requests');
-    const snapshot = JSON.stringify(requests);
+    const available = Array.isArray(requests) ? requests : [];
+    const snapshot = JSON.stringify(available.map(({target, commitment, expires_at}) => ({target, commitment, expires_at})));
     if (snapshot === displayedRequests) return;
+    const hadRequests = Boolean(displayedRequests && displayedRequests !== '[]');
     displayedRequests = snapshot;
+    workerRequestCountdowns = [];
     list.replaceChildren();
-    if (!requests.length) list.textContent = 'Waiting for a Host pairing request…';
-    for (const request of requests) {
+    if (!available.length) {
+      list.textContent = hadRequests
+        ? 'That request is no longer active. If the Host is still waiting, ask it to choose Resend request.'
+        : 'Waiting for a Host request. Start Pair Worker on the Host to send one.';
+      return;
+    }
+    for (const request of available) {
+      const entry = document.createElement('div');
+      entry.className = 'pairing-request-entry';
       const button = document.createElement('button');
       button.type = 'button';
+      button.className = 'primary';
       button.textContent = `Review Host request from ${request.target}`;
       button.addEventListener('click', () => reviewHostRequest(request));
-      list.append(button);
+      const expiry = document.createElement('p');
+      expiry.className = 'pairing-expiry';
+      expiry.setAttribute('aria-live', 'off');
+      entry.append(button, expiry);
+      list.append(entry);
+      workerRequestCountdowns.push({expiresAt: request.expires_at, element: expiry});
     }
+    updatePairingCountdowns();
   } catch (error) {
     displayedRequests = '';
+    workerRequestCountdowns = [];
     list.textContent = error.message;
+  }
+}
+function updatePairingCountdowns() {
+  for (const request of workerRequestCountdowns) {
+    const remaining = pairingCountdownText(request.expiresAt);
+    request.element.textContent = remaining
+      ? `Expires in ${remaining}. Open now and compare the codes on both screens.`
+      : 'Request expired. Ask the Host to send it again.';
+  }
+  if (hostKeyReviewed && workerReviewExpiresAt && !hostKeyReviewBusy) {
+    const remaining = pairingCountdownText(workerReviewExpiresAt);
+    if (!remaining) {
+      hostKeyReviewed = false;
+      document.getElementById('workerPairingCode').textContent = 'Review expired';
+      document.getElementById('workerPairingExpiry').textContent = 'Start a fresh Pair Worker request on the Host. If a key was already approved, check Approved Hosts.';
+      document.getElementById('workerCredentialStatus').textContent = 'This review expired before approval.';
+      document.getElementById('hostKeyConfirmation').checked = false;
+      updateHostKeyApprovalState();
+    } else {
+      document.getElementById('workerPairingExpiry').textContent = `Approve within ${remaining}.`;
+    }
+  }
+  if (!pairingCommitment || !pairingExpiresAt) return;
+  const remaining = pairingCountdownText(pairingExpiresAt);
+  const expiry = document.getElementById('hostPairingExpiry');
+  if (remaining) {
+    expiry.textContent = pairingCode
+      ? `Complete the Worker code comparison and approval within ${remaining}.`
+      : `Request expires in ${remaining}. Open it on the Worker and compare both codes.`;
+    return;
+  }
+  if (!pairingCode) {
+    expireHostPairingRequest();
+  } else {
+    expiry.textContent = 'The review window elapsed. If the Worker already approved, verify status now; otherwise send a fresh request.';
   }
 }
 async function enrollWorkerCredential() {
@@ -771,21 +850,44 @@ let workerPickerOpen = false;
 let displayedWorkers = '';
 let pairingCommitment = null;
 let pairingCode = null;
-function setPairingRequest(commitment) {
+let pairingExpiresAt = 0;
+function expireHostPairingRequest() {
+  if (!pairingCommitment || pairingCode || !pairingExpiresAt || pairingCountdownText(pairingExpiresAt)) return;
+  pairingCommitment = null;
+  pairingExpiresAt = 0;
+  document.getElementById('hostPairingCode').textContent = 'Request expired before the Worker opened it.';
+  document.getElementById('hostPairingExpiry').textContent = '';
+  document.getElementById('pairingStatus').textContent =
+    'This request expired. Choose Resend request to start a fresh review. If a Host key was approved, check Approved Hosts on the Worker.';
+  updateWorkerApprovalState();
+}
+function setPairingRequest(commitment, expiresAt) {
   pairingCommitment = commitment;
   pairingCode = null;
+  pairingExpiresAt = Number(expiresAt) || 0;
   document.getElementById('hostVerifyStep').hidden = !commitment;
   document.getElementById('hostPairingCode').textContent = 'Waiting for the Worker to open the request…';
+  document.getElementById('hostPairingExpiry').textContent = '';
+  if (commitment) updatePairingCountdowns();
   updateWorkerApprovalState();
 }
 async function loadHostPairingCode() {
   const pending = pairingCommitment;
   if (!pending || pairingCode) return;
+  if (pairingExpiresAt && !pairingCountdownText(pairingExpiresAt)) {
+    expireHostPairingRequest();
+    return;
+  }
   try {
     const result = await api('/api/pair/review-code');
     if (pairingCommitment !== pending || result.commitment !== pending || !result.code) return;
+    if (pairingExpiresAt && !pairingCountdownText(pairingExpiresAt)) {
+      expireHostPairingRequest();
+      return;
+    }
     pairingCode = result.code;
     document.getElementById('hostPairingCode').textContent = pairingCode;
+    updatePairingCountdowns();
     updateWorkerApprovalState();
   } catch (_error) {
     // The next refresh can retry a transient local connection error.
@@ -818,9 +920,9 @@ async function prepareWorkerPairing() {
         body: JSON.stringify({ host, ssh_port: port, fingerprint, confirmed: true, worker_platform: 'Linux' }),
       });
       if (revision !== pairingDraftRevision) return false;
-      setPairingRequest(result.commitment);
+      setPairingRequest(result.commitment, result.expires_at);
       loadHostPairingCode();
-      status.textContent = 'Pairing request sent. Open Compute Relay on the Worker to review it.';
+      status.textContent = 'Pairing request sent. Open it on the Worker within two minutes and compare the codes.';
       return true;
     } catch (error) {
       if (revision !== pairingDraftRevision) return false;
@@ -1574,9 +1676,10 @@ async function refresh() {
       `Beacon: ${s.beacon_running ? 'Broadcasting on LAN (UDP 45454)' : 'Stopped'}\n` +
       `Relay SSH account: compute-relay\nAddress: ${s.ip}:${s.ssh_port}\n` +
       `SSH Fingerprint: ${s.fingerprint}`;
-    const credentialCard = document.getElementById('workerCredentialsCard');
-    credentialCard.hidden = s.mode !== 'worker' || s.credential_enrollment_supported !== true;
-    if (!credentialCard.hidden) await Promise.all([loadWorkerCredentials(), loadPairingRequests()]);
+    const credentialUiAvailable = s.mode === 'worker' && s.credential_enrollment_supported === true;
+    document.getElementById('workerPairingCard').hidden = !credentialUiAvailable;
+    document.getElementById('workerCredentialsCard').hidden = !credentialUiAvailable;
+    if (credentialUiAvailable) await Promise.all([loadWorkerCredentials(), loadPairingRequests()]);
   }
   } finally {
     refreshing = false;
@@ -1585,6 +1688,7 @@ async function refresh() {
 refresh();
 setInterval(refresh, 3000);
 setInterval(loadHostPairingCode, 1500);
+setInterval(updatePairingCountdowns, 1000);
 setInterval(() => { if (modelTask && modelWorkerFingerprint && modelWorkerConnected) readModelTask(modelCancelRequested); }, 2500);
 runAppUpdate('check');
 setInterval(() => runAppUpdate('check'), 6 * 60 * 60 * 1000);
@@ -1786,6 +1890,7 @@ def prepare_worker_pairing_review(payload: dict) -> tuple[int, dict]:
             remaining = min(SHARE_TTL_SECONDS, request["expires_at"] - time.time())
             if remaining <= 0:
                 raise ValueError("Pairing request expired. Send a fresh request from the Host.")
+            expires_at_unix = time.time() + remaining
             expires_at = time.monotonic() + remaining
             code = review_host_request(request["target"], request["port"], commitment, worker, host_fingerprint)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -1796,7 +1901,7 @@ def prepare_worker_pairing_review(payload: dict) -> tuple[int, dict]:
             "fingerprint": host_fingerprint,
             "expires_at": expires_at,
         }
-        return 200, {"ok": True, "code": code}
+        return 200, {"ok": True, "code": code, "expires_at": expires_at_unix}
 
 
 def approve_worker_pairing(payload: dict) -> tuple[int, dict]:
@@ -2343,7 +2448,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send_json({"error": f"Local network discovery is unavailable: {error}"}, status=409)
                 return
             self._send_json({"requests": [
-                {"target": item["target"], "commitment": item["commitment"]}
+                {"target": item["target"], "commitment": item["commitment"],
+                 "expires_at": item["expires_at"]}
                 for item in requests
             ]})
             return
@@ -2584,7 +2690,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         with ROLE_OPERATION_LOCK:
                             if STATE["mode"] != "host" or not STATE["running"]:
                                 raise ValueError("Start Host before sending a pairing request.")
-                            result["commitment"] = start_pairing_review(result)
+                            result = {**result, **start_pairing_review(result)}
                     except (OSError, ValueError, worker_credentials.CredentialError) as error:
                         self._send_json({"ok": False, "error": f"Could not send the pairing request: {error}"}, status=409)
                         return

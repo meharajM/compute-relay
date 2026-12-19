@@ -1,5 +1,13 @@
 # Compute Relay no-terminal setup
 
+## Pairing inbox and expiry recovery — 2026-12-19
+
+- The Worker request was visible in the earlier screenshot, but the review button was below readiness and model setup. The request expired after two minutes before the user opened it; the Host kept waiting. The source UI now places the pairing inbox first on the Worker page, styles the review action prominently, shows expiry countdowns on Worker and Host, disables Worker approval after expiration, and explains how to restart a fresh request. Fingerprint pinning, same-code comparison, explicit Worker approval, and Host status verification are unchanged.
+- Updated the README quick setup and version note, master plan, and Host/Worker operating model to distinguish the local 0.2.19 source from the linked 0.2.17 installers. The UI change is not packaged for the Host device.
+- `python3 -m unittest discover -s tests -p 'test_desktop_security.py' -v`: 50 passed. `python3 -m unittest discover -s tests -p 'test_discovery.py' -v`: 12 passed. Full `python3 -m unittest discover -s tests -v`: 456 passed in 84.5 seconds. `py_compile` and `git diff --check` passed.
+- Fully stopped and relaunched the source Electron app with verified user-local Node 22.24.0 at 15:15:57 IST. Electron process `80864` and UI backend `80932` are running; installed `compute-relay-worker.service` remained active. The current 120-second LAN discovery watch has not yet observed a fresh Host request. A live pair and installed-package acceptance remain pending.
+- Attempted to refresh the four-file Graphify bundle twice with `GRAPHIFY_BACKEND=none`; both runs failed because the installed Graphify environment's NumPy `_generator` shared library returns `Input/output error` on direct reads. The current Graphify outputs were not changed. Retry after repairing that local Graphify installation; no repository code or data loss was observed.
+
 ## Main-branch Worker Start recovery — 2026-12-19
 
 - On `main` starting at `74198ca`, reviewed the Linux lifecycle path and found that `setup_worker()` returned failure immediately when the privileged helper's response was lost, even if setup had completed and the Worker service was active. The source now rechecks the read-only setup plan and systemd state; it reports success only for `ready` + `active`, keeps unknown or incomplete outcomes pending, and never repeats setup or stops the service.

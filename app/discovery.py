@@ -109,11 +109,12 @@ class PairingAnnouncement:
         self._process = None
         self._timer = None
 
-    def start(self, worker: str, public_key: str, port: int, commitment: str) -> None:
+    def start(self, worker: str, public_key: str, port: int, commitment: str) -> int:
         key, _ = validate_ed25519_public_key(" ".join(public_key.split()[:2]))
+        expires_at = int(time.time() + SHARE_TTL_SECONDS)
         args = [
             f"Compute Relay {secrets.token_hex(6)}", PAIRING_SERVICE, str(port),
-            f"worker={worker}", f"key={key.split()[1]}", f"expires={int(time.time()) + SHARE_TTL_SECONDS}",
+            f"worker={worker}", f"key={key.split()[1]}", f"expires={expires_at}",
             f"commit={commitment}",
         ]
         if platform.system() == "Darwin":
@@ -134,6 +135,7 @@ class PairingAnnouncement:
             self._timer = threading.Timer(SHARE_TTL_SECONDS, self.stop, args=(process,))
             self._timer.daemon = True
             self._timer.start()
+        return expires_at
 
     def stop(self, expected_process=None) -> None:
         with self._lock:
