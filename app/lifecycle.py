@@ -29,6 +29,8 @@ PKEXEC_ERROR = ("Linux authorization requires a root-owned, setuid system pkexec
                 "Reinstall its distribution package, then retry.")
 MAX_CREDENTIAL_HELPER_IO_BYTES = 16 * 1024
 LINUX_WORKER_UNIT = "compute-relay-worker.service"
+# Source checkouts omit the package-only helper; this candidate is verified before use.
+INSTALLED_LINUX_HELPER = pathlib.Path("/opt/Compute Relay/resources/relay/linux_worker_helper.py")
 
 
 def _worker_paths() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
@@ -199,19 +201,28 @@ def notify_systemd_ready() -> tuple[bool, str]:
     return True, ""
 
 
-def _trusted_linux_helper() -> bool:
+def _trusted_linux_helper_file(helper: pathlib.Path) -> bool:
     try:
-        if LINUX_HELPER.is_symlink():
+        if helper.is_symlink():
             return False
-        trusted_paths = (LINUX_HELPER, *LINUX_HELPER.parents)
+        trusted_paths = (helper, *helper.parents)
         for path in trusted_paths:
             info = path.stat()
             if info.st_uid != 0 or info.st_mode & 0o022:
                 return False
-        info = LINUX_HELPER.stat()
+        info = helper.stat()
     except OSError:
         return False
     return stat.S_ISREG(info.st_mode)
+
+
+def _trusted_linux_helper() -> bool:
+    global LINUX_HELPER
+    for helper in dict.fromkeys((LINUX_HELPER, INSTALLED_LINUX_HELPER)):
+        if _trusted_linux_helper_file(helper):
+            LINUX_HELPER = helper
+            return True
+    return False
 
 
 def _trusted_pkexec() -> bool:

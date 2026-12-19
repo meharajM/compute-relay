@@ -1,5 +1,12 @@
 # Compute Relay no-terminal setup
 
+## Approved Host controls from source app — 2026-12-19
+
+- Found why the source-run Linux UI could not finish **Approve Host**, **Remove inference access** or **Revoke**: `app/lifecycle.py` resolved `ROOT/linux_worker_helper.py`, but the checkout has only `packaging/linux/worker_helper.py`; `_trusted_linux_helper()` returned false before `pkexec`. The installed trusted helper exists at `/opt/Compute Relay/resources/relay/linux_worker_helper.py`.
+- The UI showed a permission change marked pending. That state means the prior outcome is unknown, not evidence that inference was removed. I did not change the grants or call the privileged helper.
+- Source now falls back only to that fixed installed helper path when the helper and all parents pass the root ownership and writable-mode checks. If neither candidate is trusted, it still fails closed. This fixes the source-app action path and Worker approval; it does not affect LAN request discovery. Removing inference retains `worker.status`; full **Revoke** removes it.
+- Lifecycle tests: 31 passed. Desktop security tests: 50 passed. Full suite: 457 passed. The installed helper and `worker_credentials.py` match the source byte-for-byte. Read-only verification after the change selected the installed helper and confirmed root-owned `pkexec`. Relaunched the source app at 16:44 IST; the Worker service stayed active. The pending state remains unchanged until the owner retries with the system authorization prompt. Installed-package behavior and the resulting credential change remain unverified.
+
 ## Pairing inbox and expiry recovery — 2026-12-19
 
 - The Worker request was visible in the earlier screenshot, but the review button was below readiness and model setup. The request expired after two minutes before the user opened it; the Host kept waiting. The source UI now places the pairing inbox first on the Worker page, styles the review action prominently, shows expiry countdowns on Worker and Host, disables Worker approval after expiration, and explains how to restart a fresh request. Fingerprint pinning, same-code comparison, explicit Worker approval, and Host status verification are unchanged.

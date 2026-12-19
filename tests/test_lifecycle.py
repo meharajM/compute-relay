@@ -55,6 +55,21 @@ class WorkerLifecycleTests(unittest.TestCase):
                 ),
             )
 
+    def test_source_app_falls_back_only_to_trusted_installed_worker_helper(self):
+        source_helper = Path("/workspace/compute-relay/linux_worker_helper.py")
+        installed_helper = Path("/opt/Compute Relay/resources/relay/linux_worker_helper.py")
+        with patch.object(lifecycle, "LINUX_HELPER", source_helper), \
+                patch.object(lifecycle, "INSTALLED_LINUX_HELPER", installed_helper), \
+                patch.object(lifecycle, "_trusted_linux_helper_file", side_effect=lambda path: path == installed_helper):
+            self.assertTrue(lifecycle._trusted_linux_helper())
+            self.assertEqual(lifecycle.LINUX_HELPER, installed_helper)
+
+        with patch.object(lifecycle, "LINUX_HELPER", source_helper), \
+                patch.object(lifecycle, "INSTALLED_LINUX_HELPER", installed_helper), \
+                patch.object(lifecycle, "_trusted_linux_helper_file", return_value=False):
+            self.assertFalse(lifecycle._trusted_linux_helper())
+            self.assertEqual(lifecycle.LINUX_HELPER, source_helper)
+
     def test_linux_service_helper_uses_trusted_fixed_command(self):
         with patch.object(lifecycle, "_trusted_linux_helper", return_value=True), \
                 patch.object(lifecycle, "_trusted_pkexec", return_value=True), \
