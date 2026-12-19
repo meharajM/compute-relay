@@ -1,6 +1,6 @@
 # Compute Relay master plan and implementation tracker
 
-**18 December 2026 · Implementation in progress · Installed testing pending**
+**19 December 2026 · Implementation in progress · Installed testing pending**
 
 **Success means** someone with a supported Mac and Linux laptop downloads only Compute Relay on each computer. The desktop app detects existing components, installs anything missing for the selected role, starts the services and verifies the connection. A user who chooses local AI can get a first answer without finding another installer, cloning a repository, opening a terminal, editing configuration or knowing which model fits.
 
@@ -15,6 +15,10 @@ The first target is an Apple silicon Mac Host and a Linux amd64 Worker on the sa
 **18 December preview release.** [v0.2.19-preview.1](https://github.com/meharajM/compute-relay/releases/tag/v0.2.19-preview.1) contains the Mac and Linux builds from `d900de9`. [Source CI](https://github.com/meharajM/compute-relay/actions/runs/50281491902) and [package CI](https://github.com/meharajM/compute-relay/actions/runs/50281492098) passed. Clean Ubuntu installation and a Debian desktop upgrade and same-build reinstall passed in containers. The old relaunch prompt disappeared after upgrading. Physical Linux pairing, Worker handoff and signed release acceptance remain open.
 
 **18 December physical-device UX follow-up.** This task is checking the latest `main` build on Linux Mint 22.2, including the installed desktop and Worker experience, then repairing confirmed regressions and checking Mac/shared paths. Keep package, running app/backend and Worker identities separate. The v0.2.19 baseline at `d900de9` had ten detached desktop backends. An isolated parent-death test reproduced the orphan listeners; source now passes the regression test. Installed package verification and Mac CI remain open.
+
+**19 December Linux utility selection.** `SYS-01` checks existing Linux Mint options before building a duplicate cleaner. The community and upstream review selected the maintained Nexis AppImage for Mint 22 x86_64. Verify its published digest, install and launch it, then use its resource view and cleaner preview without running any deletion. Record the device baseline and install evidence in [progress](../progress.md#linux-system-utility-review-and-resource-baseline--2026-12-19).
+
+**19 December background resource helper.** `SYS-02` checked for a safe automatic pause/reclaim option compatible with this Mint 22.2 Cinnamon/X11 desktop. The RAM-aware FrostByte project requires GNOME Shell, and systemd-oomd kills configured cgroups rather than pausing and restoring them. Installed Spry 0.7.0 as a current-session CPU helper after verifying the official x64 release digest. Spry does not reclaim app RAM. Current session status and limitations are recorded in [progress](../progress.md#linux-background-workload-helper--2026-12-19).
 
 **18 December packaging regression check.** Source now binds the desktop archive to the installed manifest and checks packaged metadata in both platform builds. Automated checks cover mismatched archives and repeated identity reads. Keep physical Linux upgrade and relaunch acceptance open until observed on the device.
 
@@ -76,6 +80,8 @@ Use GPT Luna when selectable. Record the actual model used by each agent and eva
 | RLY-17 · 18 Dec 2026 | review · coordinator and Worker reviewer | Through `167793c` · [CI evidence](#parallel-implementation-checkpoint) | Pin every socket peer role and repeat P1 on the final integrated revision with both Python versions. | Ubuntu regression fixed. All three source jobs passed. Signed acceptance remains separate. |
 | RLY-18 · 18 Dec 2026 | blocked · evaluator | Harness² role-reconcile task | Resume model evaluation after Codex authorization is restored. | No model artifact or improvement score because of revoked-token 401. |
 | DEVICE-QA · 18 Dec 2026 | active · coordinator | `3923c97` · Mint 22.2 x86_64 | Build and install the latest main package, exercise installed Linux Host/Worker setup and status, verify backend cleanup and title fixes, and run cross-platform regression checks. | Parent-death leak and duplicate backend on window reopen reproduced; source fixes are pushed. Linux suite: 451 passed; Node suite: 4 passed. The final Mac regression and final package install/lifecycle checks remain open. Worker service remains active and untouched while idle state is uncertain. |
+| SYS-01 · 19 Dec 2026 | review · coordinator | Mint 22.2 x86_64 · Nexis v2.16.2 | Check existing community options; install and use the best fit rather than duplicating it in Compute Relay. Review the resource metrics and cleaner preview. | Official AppImage digest matches GitHub release metadata; user launcher created and Nexis Dashboard window is open. App metrics and cleaner preview still need visual review. No cleanup has been run. |
+| SYS-02 · 19 Dec 2026 | review · coordinator | Mint 22.2 x86_64 · Cinnamon/X11 | Select a compatible automatic resource helper and distinguish CPU pausing from RAM reclamation. | Spry 0.7.0 installed per-user from the official x64 archive after the published digest matched. It is running in Saver mode; foreground is `firefox-bin`, reported CPU is 23%, memory free is 37%, and no app is currently held. Memory PSI is near zero. It does not free app memory; login auto-start is not enabled. |
 
 ### Current evidence
 
@@ -643,6 +649,30 @@ Recheck after a session, target, credential, service process, runtime version, g
 - [ ] Cover normal app removal and removal outside the app. Ensure Relay-owned forced commands cannot turn into general login access when the dispatcher is missing. Stop and disable the owned service during confirmed removal, preserve unrelated authentication and prevent a later reinstall from silently restoring prior access. Show what still needs cleanup when only the Mac app was moved to Trash.
 
 **Exit** — repair restores the missing component alone. A failed upgrade leaves a safe route to recovery. Uninstall leaves independent software, keys, models and ordinary SSH usable.
+
+### 8. Select an existing Linux system utility
+
+**Owner — Coordinator.** Check Linux Mint community recommendations, current upstream maintenance and exact distribution compatibility before implementing overlapping features.
+
+- [x] Review Stacer, the maintained Stacer fork and the community-suggested Nexis. Select Nexis because it covers the requested monitoring and cleanup and adds current hardware/resource charts, disk analysis, GPU monitoring and system tools. Keep the forum's caution about broad cleaner and service controls visible.
+- [x] Select the upstream x86_64 AppImage for Mint 22 rather than adding a third-party package repository. Mint 22's Qt libraries are below the requirement for the latest Nexis `.deb`; upstream directs Mint 21/22 users to the AppImage.
+- [x] Download the exact upstream release, verify its published SHA-256, install under the current user's Applications directory and create a local launcher. Record exact version, source, digest and launch result. Do not add an APT PPA or alter system package sources.
+- [x] Launch the verified desktop entry and confirm that the Nexis Dashboard window opens.
+- [ ] Review the current resource metrics and cleanup preview in the app. Use read-only monitoring first. Do not run deletion, schedule cleanup, alter services/startup/CPU settings or use elevated cleaner choices without an itemized preview and explicit authorization.
+
+**Exit** — the current user can launch the verified upstream app and inspect resource pressure. Cleanup remains a separate user-confirmed operation; never claim file cleanup alone will reduce active CPU or memory use.
+
+### 9. Apply automatic background CPU prioritization
+
+**Owner — Coordinator.** Check whether an existing Linux application can safely pause background work on this device. Distinguish CPU throttling from freeing resident memory.
+
+- [x] Compare Nexis, Spry, FrostByte, app-powerd, lmkd-linux and systemd-oomd against Mint 22.2 Cinnamon/X11. FrostByte's RAM-aware idle freeze depends on a GNOME Shell extension and is not compatible with the installed desktop. systemd-oomd terminates configured cgroups with `SIGKILL`; it does not pause and restore applications. Inspected lmkd-linux source: it has no published release or Cinnamon adapter, its default policy includes process termination/kill actions, and this device lacks the Rust compiler it requires to build. Do not install it as an unreviewed daemon.
+- [x] Choose upstream Spry v0.7.0 as the compatible CPU-focused option. Its Linux x64 archive matched the digest published by the official GitHub release API. Install the binary per-user at `~/.local/bin/spry` and add a desktop-menu entry at `~/.local/share/applications/spry.desktop`; no system packages, service, or global settings changed.
+- [x] Start Spry in the current session and inspect its status. It reports Saver mode, active window `firefox-bin`, 23% CPU, 37% memory free, and no apps held at the time of the sample. `/proc/pressure/memory` showed `avg10=0.00`; this is a transient sample, not a guarantee about later load.
+- [x] Record the limitation: Spry can hold busy background GUI apps and restore them on focus, but its upstream documentation explicitly says it does not shrink their memory. The installed option therefore addresses background CPU contention, not the original RAM-reclamation requirement.
+- [x] Leave login auto-start disabled. Spry is running for this session; the user can start it from the app menu in later sessions and enable start-at-login from Spry if wanted.
+
+**Exit** — this device has a reversible, user-level background CPU helper. Do not describe it as a memory cleaner. Keep the Nexis Cleaner preview in `SYS-01` separate from process resource management; do not run deletions or kill applications as part of this packet.
 
 ## Delivery and verification
 
