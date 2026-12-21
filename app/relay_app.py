@@ -51,7 +51,7 @@ WORKER_CREDENTIAL_FIELDS = {"credential_id", "host_id", "fingerprint", "grants"}
 WORKER_CREDENTIAL_FINGERPRINT_RE = re.compile(r"^SHA256:[A-Za-z0-9+/]{43}$")
 
 STATE = {
-    "mode": "host" if platform.system() == "Darwin" else "worker",
+    "mode": "worker" if platform.system() == "Linux" else "host",
     "running": False,
     "issue": "",
 }

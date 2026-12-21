@@ -6,7 +6,6 @@ import os
 from concurrent.futures import CancelledError
 from contextlib import ExitStack
 from pathlib import Path
-import pwd
 import re
 import selectors
 import stat
@@ -17,6 +16,11 @@ import time
 import uuid
 
 from app.sandbox_policy import task_policy
+
+try:
+    import pwd
+except ImportError:  # The Linux-only Worker service is unavailable on Windows.
+    pwd = None
 
 
 MANAGER_SUBGROUP = "manager"
@@ -40,7 +44,8 @@ TASK_ID_RE = r"[0-9a-f]{32}"
 TASK_SUBDIRECTORIES = ("workspace", "tmp", "home", "dev-shm")
 TASK_RESULT_NAME = ".compute-relay-result"
 TASK_RESULT_MAX_BYTES = 1024 * 1024
-_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_DIRECTORY_FLAGS = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
+                    getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
 _LAUNCHER_CODE = (
     "import os,sys; fd=int(sys.argv[1]); ready=os.read(fd,1); os.close(fd); "
     "sys.exit(125) if ready != b'1' else os.execv(sys.argv[2],sys.argv[2:])"
@@ -272,6 +277,8 @@ class CgroupRoot:
         cls, proc_cgroup: Path = Path("/proc/self/cgroup"),
         cgroup_mount: Path = Path("/sys/fs/cgroup"),
     ) -> CgroupRoot:
+        if pwd is None:
+            raise RuntimeError("The Linux Worker cgroup service is unavailable on this platform.")
         try:
             entries = [
                 line[3:] for line in proc_cgroup.read_text(encoding="utf-8").splitlines()

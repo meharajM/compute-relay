@@ -14,6 +14,10 @@ The desktop **Pair Worker** flow in source prepares a Relay-only Ed25519 identit
 
 The current source places the Worker pairing inbox before readiness, shows the request's two-minute countdown on both screens, disables approval once the review expires, and explains how to request a fresh review. This improves discoverability without changing the pinned-key check, code comparison, explicit Worker approval, or Host status verification. The 0.2.20 Linux qualification candidate from `0efb414` is installed on the local Linux device; its Worker service remained active after upgrade. The Mac Host and public downloads remain on their earlier versions, and physical two-device acceptance is still open.
 
+**Windows support is not implemented or available.** The desktop currently packages macOS and Linux. The source now has preliminary Windows manifest handling, while the backend still has POSIX-only assumptions and Host discovery needs a Windows implementation. Windows Host and Worker roles are tracked in the [master plan's WIN-01–WIN-05 workstream](../plans/single-install-setup.md#windows-host-and-worker-workstream). The Windows Host lane comes first; the Worker lane requires a reviewed native service and task-isolation boundary before implementation or release. Magnitude currently lists Windows upstream, but Relay's owner-bound broker, service setup and isolation remain unverified there.
+
+The first Windows portability slice introduces a native file-lock wrapper and a Windows-specific build-manifest reader, and defaults an unconfigured Windows app to Host mode. Linux regression checks pass. No Windows runner, installer, pairing flow or Worker service has passed yet; these changes are implementation groundwork only.
+
 When the Linux desktop runs from an unpackaged checkout, its root-relative `linux_worker_helper.py` may be absent. The lifecycle now accepts the helper from the installed `/opt/Compute Relay/resources/relay/` location only after verifying the helper and each parent directory are root-owned and not group/world-writable; it never runs the checkout's writable `packaging/linux/worker_helper.py` through `pkexec`. Without a trusted copy, it still fails closed. This lets the source Worker UI reach the installed fixed helper for Host approval, inference removal and credential revocation. An entry in `relay_inference_pending` means a previous permission change was not confirmed. Removing inference deliberately preserves `worker.status`; only successful **Revoke** removes status access. These credential operations are separate from LAN request discovery.
 
 ## Desktop installation and relaunch flow
@@ -29,7 +33,7 @@ Electron presents files inside `app.asar` through a virtual filesystem. Its `fs.
 
 ## User-approved product decisions
 
-- Host mode supports macOS and Linux. The current staged Worker mode supports Linux only; Mac and Termux Worker roles remain unavailable.
+- Host mode supports macOS and Linux. The current staged Worker mode supports Linux only; Mac and Termux Worker roles remain unavailable. Windows Host and Worker support are planned but unavailable until WIN-01–WIN-05 pass their platform-specific gates.
 - The app owns normal setup: package prerequisites, SSH integration, pairing, and role Start/Stop. Users should not need terminal commands for normal setup.
 - Linux system changes use the desktop's graphical authorization prompt. Worker runs as a background service after setup.
 - Use system OpenSSH. Preserve existing SSH settings and keys; manage only Relay-owned keys. LAN or existing VPN is in scope.

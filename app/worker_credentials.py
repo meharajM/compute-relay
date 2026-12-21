@@ -12,9 +12,10 @@ import shlex
 import stat
 import struct
 import uuid
-import fcntl
 from contextlib import contextmanager
 from typing import Any
+
+from app.file_lock import exclusive_file_lock
 
 
 SERVICE_NAME = "compute-relay"
@@ -375,11 +376,10 @@ class CredentialStore:
                 if (not stat.S_ISREG(info.st_mode) or info.st_uid != self.root_uid or
                         info.st_gid != self.root_gid or stat.S_IMODE(info.st_mode) != 0o600):
                     raise CredentialError("Credential lock ownership or mode is unsafe.")
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                yield
+                with exclusive_file_lock(fd):
+                    yield
             finally:
                 if fd >= 0:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
                     os.close(fd)
         finally:
             os.close(dir_fd)

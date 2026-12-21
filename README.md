@@ -117,6 +117,8 @@ The worktree starts from committed files. Uncommitted Mac edits stay on the Mac.
 
 The unpublished v0.2.14 preview supports macOS and Linux Hosts with Linux Workers. It uses a dedicated SSH identity, five-digit comparison on both computers, and Worker-local approval. The packaged preview exposes aggregate status. [v0.2.14 preview setup](docs/getting-started-0.2.14-preview.md)
 
+Windows is not currently supported. Windows Host and Worker roles are planned, with native Host portability and a reviewed Worker security boundary tracked as separate acceptance lanes in the [master plan](plans/single-install-setup.md#windows-host-and-worker-workstream). An Electron package build alone will not qualify Windows Worker support.
+
 ### Local AI text handoff — source preview
 
 The current source branch adds a bounded text-only path: the Mac coding agent remains the lead, checks exact model IDs on the paired Linux Worker, sends an approved excerpt to a Worker-local Magnitude model, and reviews the returned answer. It does not send a repository, credentials, shell command, or files. The Worker owner explicitly allows inference for each Host, and can revoke that access. Model output is untrusted and is never executed by Relay.

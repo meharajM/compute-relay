@@ -1,8 +1,11 @@
 import hashlib
 import json
+import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from app import build_info
@@ -93,3 +96,24 @@ class BuildInfoTests(unittest.TestCase):
                                    "setup.sh": hashlib.sha256(b"setup").hexdigest()})
         self.assertEqual(build_info.inspect_build(self.root),
                          {"verified": True, "status": "verified", **self.identity})
+
+    def test_windows_path_verifier_accepts_a_valid_windows_manifest(self):
+        self.identity["platform"] = "win32"
+        self.write_manifest()
+        self.assertEqual(build_info._inspect_build_windows(self.root),
+                         {"verified": True, "status": "verified", **self.identity})
+
+    def test_windows_path_verifier_rejects_a_reparse_like_app_directory(self):
+        self.identity["platform"] = "win32"
+        self.write_manifest()
+        real_lstat = os.lstat
+
+        def reparse_app(path):
+            if os.fspath(path) == os.path.join(str(self.root), "app"):
+                return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x400, st_size=0)
+            return real_lstat(path)
+
+        with patch.object(build_info.os, "lstat", side_effect=reparse_app):
+            result = build_info._inspect_build_windows(self.root)
+        self.assertEqual(result, {"status": "mismatch", "verified": False,
+                                  "file": "app/relay_app.py"})

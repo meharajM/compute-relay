@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-import fcntl
 import errno
 import json
 import os
 from pathlib import Path
 import stat
 import tempfile
+
+from app.file_lock import exclusive_file_lock
 
 
 @contextmanager
@@ -24,11 +25,12 @@ def config_lock(path: Path):
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError(f"Configuration lock is not a regular file: {lock_path}")
-        os.fchmod(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        if path.is_symlink():
-            raise ValueError(f"Refusing to update symlinked configuration: {path}")
-        yield
+        if os.name != "nt":
+            os.fchmod(fd, 0o600)
+        with exclusive_file_lock(fd):
+            if path.is_symlink():
+                raise ValueError(f"Refusing to update symlinked configuration: {path}")
+            yield
     finally:
         os.close(fd)
 
@@ -68,15 +70,17 @@ def atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
             stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
-        os.chmod(temporary, mode)
+        if os.name != "nt":
+            os.chmod(temporary, mode)
         if path.is_symlink():
             raise ValueError(f"Refusing to replace symlinked configuration: {path}")
         os.replace(temporary, path)
-        directory_fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        if os.name != "nt":
+            directory_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)

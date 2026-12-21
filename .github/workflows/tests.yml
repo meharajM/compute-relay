@@ -59,3 +59,24 @@ jobs:
         with:
           node-version: '24'
       - run: node --test desktop-app/build-identity.test.js
+
+  windows-host-smoke:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Compile the desktop backend and import it on Windows
+        run: |
+          python -m py_compile app/relay_app.py app/build_info.py app/config_io.py app/file_lock.py app/host_session.py app/sandbox_runtime.py
+          python -m app.relay_app --help
+      - name: Check Windows-compatible state, manifest and locking paths
+        run: python -m unittest tests.test_file_lock tests.test_host_session tests.test_build_info -v
+      - name: Check desktop build identity code
+        run: node --test desktop-app/build-identity.test.js
