@@ -36,7 +36,7 @@ class WindowsHostTransportTests(unittest.TestCase):
                 f"status=json.loads({status!r}); "
                 "response={'protocol_version':1,'request_id':request['request_id'],"
                 "'ok':True,'result':{'status':status}}; "
-                "print(json.dumps(response,separators=(',',':')))"
+                "sys.stdout.buffer.write(json.dumps(response,separators=(',',':')).encode()+b'\\n')"
             )
             config = {
                 "managed_pairing": True,

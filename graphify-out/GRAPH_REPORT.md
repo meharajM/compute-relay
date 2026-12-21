@@ -9,7 +9,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `a088aec9`
+- Built from commit: `67433824`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -598,7 +598,7 @@ _Questions this graph is uniquely positioned to answer:_
   _High betweenness centrality (0.046) - this node is a cross-community bridge._
 - **Should `CredentialStore` be split into smaller, more focused modules?**
   _Cohesion score 0.07222222222222222 - nodes in this community are weakly interconnected._
-- **Why does `request_worker()` connect `request_worker` to `LinuxWorkerHelperTests`, `relay_app.py`, `release_update.py`, `DesktopBackendSecurityTests`, `WorkerAgentFailureTests`, `discovery.py`, `ProtocolError`, `pairing_transfer.py`, `package.json`, `server.py`, `electron-builder.config.js`, `Implementation decisions for the remaining work`, `setup.sh`?**
+- **Why does `Compute Relay no-terminal setup` connect `task_socket.py` to `Sandbox`, `inspect_build`, `relay_browser.py`, `BuildInfoPackagingTests`?**
   _High betweenness centrality (0.041) - this node is a cross-community bridge._
 - **Should `lifecycle.py` be split into smaller, more focused modules?**
   _Cohesion score 0.07042253521126761 - nodes in this community are weakly interconnected._
