@@ -25,8 +25,10 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from app import host_session
+from app.bounded_process import run_bounded_process
 from app.host_inference import MODEL_TOOLS, TOOL_OPERATIONS, inference_request, validate_result
 from app.platform_paths import config_path as platform_config_path
+from app.windows_security import secure_user_private_path
 
 
 CONFIG_PATH = platform_config_path()
@@ -217,7 +219,11 @@ def _exchange_worker_frame(config: dict[str, Any], request: dict[str, Any],
             raise ValueError("Saved pairing does not use Relay-managed SSH files.")
         for path in (identity, known_hosts):
             info = path.lstat()
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077):
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("Relay SSH identity or pinned host-key path is not a regular file.")
+            if os.name == "nt":
+                secure_user_private_path(path)
+            elif info.st_uid != os.getuid() or info.st_mode & 0o077:
                 raise ValueError("Relay SSH identity or pinned host-key file has unsafe ownership or permissions.")
         host_field = host if port == 22 else f"[{host}]:{port}"
         lines = known_hosts.read_text(encoding="utf-8").splitlines()
@@ -230,7 +236,7 @@ def _exchange_worker_frame(config: dict[str, Any], request: dict[str, Any],
         if (not isinstance(expected_fingerprint, str) or not expected_fingerprint.isascii() or
                 not hmac.compare_digest(_fingerprint(" ".join(fields[1:])), expected_fingerprint)):
             raise ValueError("Relay known_hosts key does not match the saved Worker fingerprint.")
-        if identity.stat().st_mode & 0o077:
+        if os.name != "nt" and identity.stat().st_mode & 0o077:
             raise ValueError("Relay Host private key permissions are unsafe.")
         ssh_cmd = [SSH_CLIENT, *_ssh_options(port, known_hosts, identity), f"compute-relay@{host}"]
     except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -240,109 +246,146 @@ def _exchange_worker_frame(config: dict[str, Any], request: dict[str, Any],
     frame = json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
     if len(frame) > (WORKER_STATUS_FRAME_BYTES if status_request else 128 * 1024):
         return {"ok": False, "code": "request_too_large", "error": "Worker request exceeds its size limit."}
-    try:
-        selector = selectors.DefaultSelector()
-    except (OSError, RuntimeError) as error:
-        return {"ok": False, "code": "transport_error", "error": f"Could not set up SSH transport: {error}"}
-    try:
-        process = subprocess.Popen(
-            ssh_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-    except FileNotFoundError:
-        selector.close()
-        return {"ok": False, "code": "transport_error", "error": "OpenSSH client not found."}
-    except OSError as error:
-        selector.close()
-        return {"ok": False, "code": "transport_error", "error": f"Could not start OpenSSH: {error}"}
-
-    stdout = bytearray()
-    stderr = bytearray()
-    oversized = False
-    timed_out = False
-
-    def stop_ssh() -> None:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except OSError:
-            if process.poll() is None:
-                process.kill()
-
-    try:
-        for stream, buffer in ((process.stdout, stdout), (process.stderr, stderr)):
-            os.set_blocking(stream.fileno(), False)
-            selector.register(stream, selectors.EVENT_READ, ("read", buffer))
-        os.set_blocking(process.stdin.fileno(), False)
-        selector.register(process.stdin, selectors.EVENT_WRITE, ("write", frame))
-        written = 0
-        deadline = time.monotonic() + (DISCOVERY_TIMEOUT_SECONDS if discovery else WORKER_STATUS_TIMEOUT_SECONDS)
-        while selector.get_map():
+    if os.name == "nt":
+        def should_abort() -> str:
             config_path = config.get("_config_path")
             if ((request["operation"] in TOOL_OPERATIONS.values() or request["operation"] == "task.lookup")
-                    and config_path and
-                    not host_target_ready(Path(config_path), config)):
-                stop_ssh()
-                process.wait()
-                return {"ok": False, "code": "worker_changed",
-                        "error": "Host stopped or pairing changed during the request."}
+                    and config_path and not host_target_ready(Path(config_path), config)):
+                return "worker_changed"
             if cancel_event and cancel_event.is_set():
-                stop_ssh()
-                process.wait()
-                return {"ok": False, "code": "cancelled", "error": "Worker request was cancelled."}
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                timed_out = True
-                stop_ssh()
-                break
-            for key, _ in selector.select(min(remaining, 0.25)):
-                operation, value = key.data
-                if operation == "write":
+                return "cancelled"
+            return ""
+
+        try:
+            result = run_bounded_process(
+                ssh_cmd, input_bytes=frame,
+                timeout=DISCOVERY_TIMEOUT_SECONDS if discovery else WORKER_STATUS_TIMEOUT_SECONDS,
+                stdout_limit=WORKER_STATUS_FRAME_BYTES if status_request else WORKER_MODEL_FRAME_BYTES,
+                stderr_limit=WORKER_STATUS_FRAME_BYTES,
+                should_abort=should_abort,
+            )
+        except FileNotFoundError:
+            return {"ok": False, "code": "transport_error", "error": "OpenSSH client not found."}
+        except OSError as error:
+            return {"ok": False, "code": "transport_error", "error": f"Could not start OpenSSH: {error}"}
+        if result.abort_reason == "worker_changed":
+            return {"ok": False, "code": "worker_changed",
+                    "error": "Host stopped or pairing changed during the request."}
+        if result.abort_reason == "cancelled":
+            return {"ok": False, "code": "cancelled", "error": "Worker request was cancelled."}
+        if result.abort_reason:
+            return {"ok": False, "code": "transport_error", "error": "SSH supervision failed safely."}
+        if result.error:
+            return {"ok": False, "code": "transport_error", "error": "SSH transport failed safely."}
+        stdout = bytearray(result.stdout)
+        stderr = bytearray(result.stderr)
+        return_code = result.returncode
+        oversized = result.oversized
+        timed_out = result.timed_out
+    else:
+        try:
+            selector = selectors.DefaultSelector()
+        except (OSError, RuntimeError) as error:
+            return {"ok": False, "code": "transport_error", "error": f"Could not set up SSH transport: {error}"}
+        try:
+            process = subprocess.Popen(
+                ssh_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+        except FileNotFoundError:
+            selector.close()
+            return {"ok": False, "code": "transport_error", "error": "OpenSSH client not found."}
+        except OSError as error:
+            selector.close()
+            return {"ok": False, "code": "transport_error", "error": f"Could not start OpenSSH: {error}"}
+
+        stdout = bytearray()
+        stderr = bytearray()
+        oversized = False
+        timed_out = False
+
+        def stop_ssh() -> None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                if process.poll() is None:
+                    process.kill()
+
+        try:
+            for stream, buffer in ((process.stdout, stdout), (process.stderr, stderr)):
+                os.set_blocking(stream.fileno(), False)
+                selector.register(stream, selectors.EVENT_READ, ("read", buffer))
+            os.set_blocking(process.stdin.fileno(), False)
+            selector.register(process.stdin, selectors.EVENT_WRITE, ("write", frame))
+            written = 0
+            deadline = time.monotonic() + (DISCOVERY_TIMEOUT_SECONDS if discovery else WORKER_STATUS_TIMEOUT_SECONDS)
+            while selector.get_map():
+                config_path = config.get("_config_path")
+                if ((request["operation"] in TOOL_OPERATIONS.values() or request["operation"] == "task.lookup")
+                        and config_path and
+                        not host_target_ready(Path(config_path), config)):
+                    stop_ssh()
+                    process.wait()
+                    return {"ok": False, "code": "worker_changed",
+                            "error": "Host stopped or pairing changed during the request."}
+                if cancel_event and cancel_event.is_set():
+                    stop_ssh()
+                    process.wait()
+                    return {"ok": False, "code": "cancelled", "error": "Worker request was cancelled."}
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    stop_ssh()
+                    break
+                for key, _ in selector.select(min(remaining, 0.25)):
+                    operation, value = key.data
+                    if operation == "write":
+                        try:
+                            written += os.write(key.fileobj.fileno(), value[written:written + 4096])
+                        except BlockingIOError:
+                            continue
+                        except BrokenPipeError:
+                            written = len(value)
+                        if written == len(value):
+                            selector.unregister(key.fileobj)
+                            key.fileobj.close()
+                        continue
                     try:
-                        written += os.write(key.fileobj.fileno(), value[written:written + 4096])
+                        chunk = os.read(key.fileobj.fileno(), 4096)
                     except BlockingIOError:
                         continue
-                    except BrokenPipeError:
-                        written = len(value)
-                    if written == len(value):
+                    if not chunk:
                         selector.unregister(key.fileobj)
                         key.fileobj.close()
-                    continue
-                try:
-                    chunk = os.read(key.fileobj.fileno(), 4096)
-                except BlockingIOError:
-                    continue
-                if not chunk:
-                    selector.unregister(key.fileobj)
-                    key.fileobj.close()
-                    continue
-                limit = WORKER_STATUS_FRAME_BYTES if status_request or value is stderr else WORKER_MODEL_FRAME_BYTES
-                if len(value) + len(chunk) > limit:
-                    oversized = True
-                    stop_ssh()
-                elif not oversized:
-                    value.extend(chunk)
-        try:
-            return_code = process.wait(timeout=max(0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
+                        continue
+                    limit = WORKER_STATUS_FRAME_BYTES if status_request or value is stderr else WORKER_MODEL_FRAME_BYTES
+                    if len(value) + len(chunk) > limit:
+                        oversized = True
+                        stop_ssh()
+                    elif not oversized:
+                        value.extend(chunk)
+            try:
+                return_code = process.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                stop_ssh()
+                process.wait()
+                timed_out = True
+                return_code = process.returncode
+        except (OSError, UnicodeError) as error:
             stop_ssh()
             process.wait()
-            timed_out = True
-            return_code = process.returncode
-    except (OSError, UnicodeError) as error:
-        stop_ssh()
-        process.wait()
-        return {"ok": False, "code": "transport_error", "error": f"SSH transport failed: {error}"}
-    except KeyboardInterrupt:
-        stop_ssh()
-        process.wait()
-        raise
-    finally:
-        selector.close()
-        for stream in (process.stdin, process.stdout, process.stderr):
-            if stream and not stream.closed:
-                stream.close()
+            return {"ok": False, "code": "transport_error", "error": f"SSH transport failed: {error}"}
+        except KeyboardInterrupt:
+            stop_ssh()
+            process.wait()
+            raise
+        finally:
+            selector.close()
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream and not stream.closed:
+                    stream.close()
     if timed_out:
         return {"ok": False, "code": "timeout", "error": "SSH Worker request timed out."}
     if oversized:

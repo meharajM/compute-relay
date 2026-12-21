@@ -16,6 +16,7 @@ import time
 import uuid
 
 from app.config_io import atomic_write_json, config_lock, read_json_object
+from app.bounded_process import run_bounded_process
 from app.platform_paths import ssh_directory as platform_ssh_directory
 from app.windows_security import secure_user_private_path
 
@@ -192,6 +193,43 @@ def _host_name(host: object) -> str:
 
 def _scan_host_key(host: str, port: int, expected: str) -> str:
     command = [SSH_KEYSCAN, "-T", "5", "-p", str(port), "-t", "ed25519", host]
+    if os.name != "nt":
+        return _scan_host_key_posix(command, host, port, expected)
+    result = run_bounded_process(
+        command, input_bytes=None, timeout=10,
+        stdout_limit=KEYSCAN_OUTPUT_BYTES, stderr_limit=KEYSCAN_OUTPUT_BYTES,
+    )
+    if result.timed_out:
+        raise WorkerSSHUnavailable(
+            f"SSH at {host}:{port} did not respond. Check that the Worker is running and reachable from this Host."
+        )
+    if result.oversized:
+        raise ValueError("Worker host-key scan exceeded its output limit.")
+    if result.error:
+        raise ValueError("Could not safely read the Worker's SSH host key.")
+    return_code = result.returncode
+    stdout = result.stdout.decode("utf-8", errors="replace")
+    if return_code:
+        raise WorkerSSHUnavailable(
+            f"Could not read the Worker's Ed25519 SSH key at {host}:{port}. "
+            "Check the Worker address, SSH service and firewall, and ensure both machines "
+            "are reachable over the same LAN or VPN."
+        )
+    found_key = False
+    for line in stdout.splitlines():
+        fields = line.split()
+        if len(fields) != 3 or fields[1] != "ssh-ed25519":
+            continue
+        found_key = True
+        if hmac.compare_digest(_fingerprint(" ".join(fields[1:])), expected):
+            host_field = host if port == 22 else f"[{host}]:{port}"
+            return f"{host_field} {fields[1]} {fields[2]}"
+    if not found_key:
+        raise WorkerSSHUnavailable(f"SSH at {host}:{port} did not return an Ed25519 host key. Check the Worker SSH service.")
+    raise ValueError("The Worker SSH fingerprint does not match its screen. Check the address and compare again.")
+
+
+def _scan_host_key_posix(command: list[str], host: str, port: int, expected: str) -> str:
     try:
         selector = selectors.DefaultSelector()
     except (OSError, RuntimeError) as error:
