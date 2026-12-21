@@ -253,10 +253,10 @@
     "semantic_hash": "9fa4d950b3811c996d344f814dd40c61"
   },
   "tests/test_packaging_config.py": {
-    "mtime": 1797840647.2138379,
-    "seen": 1797841082.6756606,
-    "ast_hash": "dbb09c94e45fc961563e118831e6236a",
-    "semantic_hash": "dbb09c94e45fc961563e118831e6236a"
+    "mtime": 1797841999.7722664,
+    "seen": 1797842013.4115303,
+    "ast_hash": "4047297e5c8998cebaa4218426a33db5",
+    "semantic_hash": "4047297e5c8998cebaa4218426a33db5"
   },
   "skills/project-learning/SKILL.md": {
     "mtime": 1797535453.224619,
@@ -824,9 +824,9 @@
     "semantic_hash": "133b1bac2182b29cede960a0140ae52d"
   },
   "scripts/stage-python-runtime-windows.ps1": {
-    "mtime": 1797841579.8046257,
-    "seen": 1797841687.713492,
-    "ast_hash": "f1685f5155ae681f5a258a0ddcbd3ebf",
-    "semantic_hash": "f1685f5155ae681f5a258a0ddcbd3ebf"
+    "mtime": 1797841999.7712665,
+    "seen": 1797842013.4097655,
+    "ast_hash": "eecdb58c5759aa014e96b9f829491d1b",
+    "semantic_hash": "eecdb58c5759aa014e96b9f829491d1b"
   }
 }

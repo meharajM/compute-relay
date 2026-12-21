@@ -46,7 +46,7 @@ try {
     }
     & $python -c "import ssl, sys, sysconfig; assert sys.version_info[:3] == tuple(map(int, '$runtimeVersion'.split('.'))); assert sysconfig.get_platform().endswith('win-amd64'); print(sys.version)"
     if ($LASTEXITCODE -ne 0) { throw "The staged CPython runtime failed its Windows x64 check." }
-    uv pip install --python $python --require-hashes --requirements-file $requirements
+    uv pip install --python $python --require-hashes --requirements $requirements
     if ($LASTEXITCODE -ne 0) { throw "Could not install the pinned Windows DNS-SD dependencies." }
     & $python -c "import ifaddr, zeroconf; assert zeroconf.__version__ == '0.154.1'; print('Windows DNS-SD runtime ready:', zeroconf.__version__)"
     if ($LASTEXITCODE -ne 0) { throw "The Windows DNS-SD runtime failed its import check." }

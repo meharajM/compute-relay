@@ -27,7 +27,9 @@ class PackagingConfigTests(unittest.TestCase):
         requirements = (root / "desktop-app" / "python-runtime-windows-requirements.txt").read_text()
         self.assertIn("zeroconf==0.154.1", requirements)
         self.assertIn("ifaddr==0.2.0", requirements)
-        self.assertIn("--require-hashes", (root / "scripts" / "stage-python-runtime-windows.ps1").read_text())
+        windows_stage = (root / "scripts" / "stage-python-runtime-windows.ps1").read_text()
+        self.assertIn("--require-hashes", windows_stage)
+        self.assertIn("--requirements $requirements", windows_stage)
 
         workflow = (root / ".github" / "workflows" / "desktop-package-smoke.yml").read_text()
         windows_job = workflow.split("  windows-package:", 1)[1].split("\n\n  sign-candidate:", 1)[0]
