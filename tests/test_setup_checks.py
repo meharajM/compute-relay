@@ -63,7 +63,8 @@ class SetupChecksTests(unittest.TestCase):
     def test_windows_host_uses_the_root_python_executable(self):
         root = checks.Path(checks.__file__).resolve().parents[1] / "runtime"
         with patch.object(checks.sys, "platform", "win32"), \
-                patch.object(checks.sys, "prefix", str(root)):
+                patch.object(checks.sys, "prefix", str(root)), \
+                patch.object(checks.sys, "version_info", (3, 11)):
             self.assertEqual(self.states("host")["bundled_runtime"], "ready")
         self.which.assert_any_call(str(root / "python.exe"))
 

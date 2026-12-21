@@ -15,7 +15,11 @@ if ($runtimeVersion -notmatch '^3\.\d+\.\d+$') { throw "Invalid pinned Python ru
 if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     throw "Install uv $uvVersion to stage the pinned CPython $runtimeVersion runtime."
 }
-if ((uv --version).Trim() -ne "uv $uvVersion") { throw "uv $uvVersion is required." }
+$uvVersionOutput = (uv --version).Trim()
+$uvVersionPattern = '^uv ' + [regex]::Escape($uvVersion) + '($|\s)'
+if ($uvVersionOutput -notmatch $uvVersionPattern) {
+    throw "uv $uvVersion is required; found '$uvVersionOutput'."
+}
 
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 try {

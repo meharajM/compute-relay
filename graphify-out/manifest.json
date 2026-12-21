@@ -637,10 +637,10 @@
     "semantic_hash": "9d56b2efde8a206b0154c9f9b46e89aa"
   },
   "tests/test_setup_checks.py": {
-    "mtime": 1797840019.6976335,
-    "seen": 1797841082.6786704,
-    "ast_hash": "50594df6062b9b4f9da455e9442f25a8",
-    "semantic_hash": "50594df6062b9b4f9da455e9442f25a8"
+    "mtime": 1797841522.5520532,
+    "seen": 1797841687.7152345,
+    "ast_hash": "f4c093c048b524225007d3888c8bf40e",
+    "semantic_hash": "f4c093c048b524225007d3888c8bf40e"
   },
   "site/media/compute-relay-short.mp4": {
     "mtime": 1797535453.2240176,
@@ -824,9 +824,9 @@
     "semantic_hash": "133b1bac2182b29cede960a0140ae52d"
   },
   "scripts/stage-python-runtime-windows.ps1": {
-    "mtime": 1797840525.42142,
-    "seen": 1797841082.672526,
-    "ast_hash": "fc3790198aa7db5e16d1890796bda29f",
-    "semantic_hash": "fc3790198aa7db5e16d1890796bda29f"
+    "mtime": 1797841579.8046257,
+    "seen": 1797841687.713492,
+    "ast_hash": "f1685f5155ae681f5a258a0ddcbd3ebf",
+    "semantic_hash": "f1685f5155ae681f5a258a0ddcbd3ebf"
   }
 }
