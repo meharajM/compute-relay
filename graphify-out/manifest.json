@@ -1,9 +1,9 @@
 {
   ".github/workflows/tests.yml": {
-    "mtime": 1797836871.5203903,
-    "seen": 1797837098.0636523,
-    "ast_hash": "7f1184b721194217d1c95b292e299d23",
-    "semantic_hash": "7f1184b721194217d1c95b292e299d23"
+    "mtime": 1797837901.8103943,
+    "seen": 1797838162.732898,
+    "ast_hash": "25c29dcbb582f9ae5dd829a08329c77b",
+    "semantic_hash": "25c29dcbb582f9ae5dd829a08329c77b"
   },
   "app/discovery.py": {
     "mtime": 1797672627.824882,
@@ -12,10 +12,10 @@
     "semantic_hash": "2059ea3f94b25738ab2ed06692aff73f"
   },
   "app/relay_app.py": {
-    "mtime": 1797835612.6106446,
-    "seen": 1797836144.8080044,
-    "ast_hash": "fc7c859f243c94b17c9b676cb53d5c47",
-    "semantic_hash": "fc7c859f243c94b17c9b676cb53d5c47"
+    "mtime": 1797837840.421768,
+    "seen": 1797838162.7340126,
+    "ast_hash": "37a026d577bfb1f4e1df854b17c8033b",
+    "semantic_hash": "37a026d577bfb1f4e1df854b17c8033b"
   },
   "browser/relay_browser.py": {
     "mtime": 1797535453.0630255,
@@ -24,10 +24,10 @@
     "semantic_hash": "686666043d8b8e528db73265cbac235d"
   },
   "compute_handoff.py": {
-    "mtime": 1797593593.5192125,
-    "seen": 1797594573.7770617,
-    "ast_hash": "527d71192694558c5b2b9fd69ea28a56",
-    "semantic_hash": "527d71192694558c5b2b9fd69ea28a56"
+    "mtime": 1797837840.423768,
+    "seen": 1797838162.7351224,
+    "ast_hash": "6e0b567022b4e90f8ec4c30f7ba0bc27",
+    "semantic_hash": "6e0b567022b4e90f8ec4c30f7ba0bc27"
   },
   "compute_relay_worker.py": {
     "mtime": 1797535453.0650253,
@@ -121,10 +121,10 @@
     "semantic_hash": ""
   },
   "app/config_io.py": {
-    "mtime": 1797835487.6057448,
-    "seen": 1797836144.8048277,
-    "ast_hash": "f70eebd472513836b8c1ce61b7304c4f",
-    "semantic_hash": "f70eebd472513836b8c1ce61b7304c4f"
+    "mtime": 1797838256.5017157,
+    "seen": 1797838283.0262778,
+    "ast_hash": "3f2340e0b2810d2daf07f9e401c5ca5f",
+    "semantic_hash": "3f2340e0b2810d2daf07f9e401c5ca5f"
   },
   "app/lifecycle.py": {
     "mtime": 1797678922.7492864,
@@ -133,10 +133,10 @@
     "semantic_hash": "1c3fe99107678c82d9d727e6ea718436"
   },
   "app/pairing.py": {
-    "mtime": 1797535453.0590258,
-    "seen": 1797594573.7758515,
-    "ast_hash": "275521dee47cad870f28bce939767b27",
-    "semantic_hash": "275521dee47cad870f28bce939767b27"
+    "mtime": 1797837998.5197055,
+    "seen": 1797838162.7339118,
+    "ast_hash": "bad1f0a14ca96ef8f2e1c2ba13233417",
+    "semantic_hash": "bad1f0a14ca96ef8f2e1c2ba13233417"
   },
   "desktop-app/preload.js": {
     "mtime": 1797535453.0660253,
@@ -205,10 +205,10 @@
     "semantic_hash": "5d48584fc30b06f2ebf3ce3940473ce6"
   },
   "tests/test_pairing.py": {
-    "mtime": 1797535453.2270174,
-    "seen": 1797594573.7790816,
-    "ast_hash": "76162ddbf05369581f2be02b7e6ec7ee",
-    "semantic_hash": "76162ddbf05369581f2be02b7e6ec7ee"
+    "mtime": 1797837998.5207055,
+    "seen": 1797838162.7378082,
+    "ast_hash": "b80c13dfd9f0b30fd08832df6afb6e25",
+    "semantic_hash": "b80c13dfd9f0b30fd08832df6afb6e25"
   },
   "AGENTS.md": {
     "mtime": 1797535453.0577707,
@@ -776,9 +776,33 @@
     "semantic_hash": "04d90f0e2c80c65eedd3b21b291e22dd"
   },
   "tests/windows_backend_smoke.py": {
-    "mtime": 1797836900.0747726,
-    "seen": 1797837098.0725372,
-    "ast_hash": "10a55c4f0cb30d9d7c990c2c8c2c3797",
-    "semantic_hash": "10a55c4f0cb30d9d7c990c2c8c2c3797"
+    "mtime": 1797837901.8103943,
+    "seen": 1797838162.7384105,
+    "ast_hash": "781f5ada2292fca1e79e2f9d59154929",
+    "semantic_hash": "781f5ada2292fca1e79e2f9d59154929"
+  },
+  "app/platform_paths.py": {
+    "mtime": 1797837922.3509095,
+    "seen": 1797838162.7340019,
+    "ast_hash": "57cfce5788a38969a2699478b9fba223",
+    "semantic_hash": "57cfce5788a38969a2699478b9fba223"
+  },
+  "app/windows_security.py": {
+    "mtime": 1797837791.8502772,
+    "seen": 1797838162.7347472,
+    "ast_hash": "57c31458dddffe1889aa351a5f10cc8e",
+    "semantic_hash": "57c31458dddffe1889aa351a5f10cc8e"
+  },
+  "tests/test_platform_paths.py": {
+    "mtime": 1797837922.3509095,
+    "seen": 1797838162.737858,
+    "ast_hash": "23ff5f47435319a4cf2bbfef3540ecf2",
+    "semantic_hash": "23ff5f47435319a4cf2bbfef3540ecf2"
+  },
+  "tests/test_windows_security.py": {
+    "mtime": 1797838256.5027158,
+    "seen": 1797838283.0312757,
+    "ast_hash": "09734a061f88987523b38165b6af78d7",
+    "semantic_hash": "09734a061f88987523b38165b6af78d7"
   }
 }

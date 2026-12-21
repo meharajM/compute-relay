@@ -7,6 +7,7 @@ import hmac
 import os
 from pathlib import Path
 import re
+import shutil
 import selectors
 import stat
 import subprocess
@@ -15,13 +16,31 @@ import time
 import uuid
 
 from app.config_io import atomic_write_json, config_lock, read_json_object
+from app.platform_paths import ssh_directory as platform_ssh_directory
+from app.windows_security import secure_user_private_path
 
 
 MANAGED_MARKER = "compute-relay:"
 HOST_IDENTITY_NAME = "host-ed25519"
-SSH_CLIENT = "/usr/bin/ssh"
-SSH_KEYGEN = "/usr/bin/ssh-keygen"
-SSH_KEYSCAN = "/usr/bin/ssh-keyscan"
+
+
+def _openssh_tool(name: str, *, windows: bool | None = None) -> str:
+    windows = os.name == "nt" if windows is None else windows
+    executable = name + (".exe" if windows else "")
+    if windows:
+        root = os.environ.get("SystemRoot", r"C:\Windows")
+        candidate = Path(root) / "System32" / "OpenSSH" / executable
+        if candidate.is_file():
+            return str(candidate)
+    found = shutil.which(executable) or shutil.which(name)
+    if found:
+        return found
+    return executable if windows else f"/usr/bin/{name}"
+
+
+SSH_CLIENT = _openssh_tool("ssh")
+SSH_KEYGEN = _openssh_tool("ssh-keygen")
+SSH_KEYSCAN = _openssh_tool("ssh-keyscan")
 _HOST_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
 _FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{20,50}\Z")
 KEYSCAN_OUTPUT_BYTES = 16 * 1024
@@ -32,6 +51,17 @@ class WorkerSSHUnavailable(ValueError):
 
 
 def ssh_directory(home: Path | None = None) -> Path:
+    if os.name == "nt":
+        if home is None:
+            directory = platform_ssh_directory()
+        else:
+            directory = Path(home) / "AppData" / "Local" / "Compute Relay" / "ssh"
+        for path in (directory.parent, directory):
+            if path.is_symlink():
+                raise ValueError(f"Relay SSH storage contains a reparse point: {path}")
+            path.mkdir(parents=True, exist_ok=True)
+            secure_user_private_path(path, directory=True)
+        return directory
     home = Path(home or Path.home())
     directory = home / ".local" / "share" / "compute-relay" / "ssh"
     current = home
@@ -54,6 +84,9 @@ def ssh_directory(home: Path | None = None) -> Path:
 def _private_file(path: Path) -> None:
     if path.is_symlink():
         raise ValueError(f"Refusing to use a symlink for Relay SSH identity: {path}")
+    if os.name == "nt" and path.exists():
+        secure_user_private_path(path)
+        return
     if path.exists():
         info = path.stat()
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
@@ -69,7 +102,10 @@ def _atomic_private_text(path: Path, content: str) -> None:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-        os.chmod(temporary, 0o600)
+        if os.name != "nt":
+            os.chmod(temporary, 0o600)
+        else:
+            secure_user_private_path(temporary)
         os.replace(temporary, path)
     finally:
         if os.path.exists(temporary):
@@ -113,8 +149,12 @@ def ensure_host_identity(home: Path | None = None) -> dict[str, str]:
             )
             if generated.returncode:
                 raise ValueError(generated.stderr.strip() or "Could not create a Relay-only Host identity.")
-            os.chmod(identity, 0o600)
-            os.chmod(public_path, 0o600)
+            if os.name != "nt":
+                os.chmod(identity, 0o600)
+                os.chmod(public_path, 0o600)
+            else:
+                secure_user_private_path(identity)
+                secure_user_private_path(public_path)
         derived = subprocess.run([SSH_KEYGEN, "-y", "-f", str(identity)],
                                  capture_output=True, text=True, timeout=10, check=False)
         if derived.returncode:
@@ -249,11 +289,11 @@ def _pin_host_key(host: str, port: int, key_line: str, home: Path | None = None)
 
 def _ssh_options(port: int, known_hosts: Path, identity: Path) -> list[str]:
     return [
-        "-F", "/dev/null", "-T", "-p", str(port),
+        "-F", os.devnull, "-T", "-p", str(port),
         "-o", "BatchMode=yes", "-o", "ConnectTimeout=7",
         "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
         "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}",
-        "-o", "GlobalKnownHostsFile=/dev/null", "-o", "IdentityAgent=none",
+        "-o", f"GlobalKnownHostsFile={os.devnull}", "-o", "IdentityAgent=none",
         "-o", "IdentityFile=none", "-o", "IdentitiesOnly=yes",
         "-o", "PreferredAuthentications=publickey", "-o", "PasswordAuthentication=no",
         "-o", "KbdInteractiveAuthentication=no", "-i", str(identity),

@@ -26,9 +26,10 @@ from urllib.parse import urlsplit
 
 from app import host_session
 from app.host_inference import MODEL_TOOLS, TOOL_OPERATIONS, inference_request, validate_result
+from app.platform_paths import config_path as platform_config_path
 
 
-CONFIG_PATH = Path.home() / ".config" / "compute-handoff" / "config.json"
+CONFIG_PATH = platform_config_path()
 WORKER_STATUS_TIMEOUT_SECONDS = 20
 WORKER_STATUS_FRAME_BYTES = 16 * 1024
 WORKER_MODEL_FRAME_BYTES = 512 * 1024

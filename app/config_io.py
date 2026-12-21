@@ -11,6 +11,7 @@ import stat
 import tempfile
 
 from app.file_lock import exclusive_file_lock
+from app.windows_security import secure_user_private_path
 
 
 @contextmanager
@@ -19,6 +20,8 @@ def config_lock(path: Path):
     if path.is_symlink():
         raise ValueError(f"Refusing to update symlinked configuration: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        secure_user_private_path(path.parent, directory=True)
     lock_path = path.with_name(path.name + ".lock")
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(lock_path, flags, 0o600)
@@ -27,9 +30,13 @@ def config_lock(path: Path):
             raise ValueError(f"Configuration lock is not a regular file: {lock_path}")
         if os.name != "nt":
             os.fchmod(fd, 0o600)
+        else:
+            secure_user_private_path(lock_path)
         with exclusive_file_lock(fd):
             if path.is_symlink():
                 raise ValueError(f"Refusing to update symlinked configuration: {path}")
+            if os.name == "nt" and path.exists():
+                secure_user_private_path(path)
             yield
     finally:
         os.close(fd)
@@ -39,6 +46,11 @@ def read_json_object(path: Path) -> dict:
     path = Path(path)
     if path.is_symlink():
         raise ValueError(f"Refusing to read symlinked configuration: {path}")
+    if os.name == "nt":
+        path.parent.mkdir(parents=True, exist_ok=True)
+        secure_user_private_path(path.parent, directory=True)
+        if path.exists():
+            secure_user_private_path(path)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(path, flags)
@@ -72,6 +84,8 @@ def atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
             os.fsync(stream.fileno())
         if os.name != "nt":
             os.chmod(temporary, mode)
+        else:
+            secure_user_private_path(temporary)
         if path.is_symlink():
             raise ValueError(f"Refusing to replace symlinked configuration: {path}")
         os.replace(temporary, path)

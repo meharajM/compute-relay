@@ -35,6 +35,7 @@ from app.discovery import (
     list_pairing_requests, worker_ssh_port,
 )
 from app.config_io import atomic_write_json, atomic_write_text, config_lock, read_json_object
+from app.platform_paths import config_path as platform_config_path
 from app import host_session, lifecycle
 from app import pairing
 from app import release_update
@@ -44,7 +45,7 @@ from app import sandbox_runtime
 from app import worker_credentials
 from app.setup_operations import SetupOperations, operations as setup_operations
 
-CONFIG_PATH = pathlib.Path.home() / ".config" / "compute-handoff" / "config.json"
+CONFIG_PATH = platform_config_path()
 AGY_MCP_PATH = pathlib.Path.home() / ".gemini" / "config" / "mcp_config.json"
 WORKER_CREDENTIALS_KEY = "relay_worker_credentials"
 WORKER_CREDENTIAL_FIELDS = {"credential_id", "host_id", "fingerprint", "grants"}

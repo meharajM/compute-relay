@@ -15,6 +15,22 @@ FINGERPRINT = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDE"
 
 
 class PairingTests(unittest.TestCase):
+    def test_windows_openssh_resolves_the_in_box_client_first(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            tool = root / "System32" / "OpenSSH" / "ssh.exe"
+            tool.parent.mkdir(parents=True)
+            tool.write_bytes(b"fixture")
+            with patch.dict(os.environ, {"SystemRoot": str(root)}), \
+                    patch.object(pairing.shutil, "which", return_value="C:/Git/usr/bin/ssh.exe"):
+                self.assertEqual(pairing._openssh_tool("ssh", windows=True), str(tool))
+
+    def test_windows_openssh_falls_back_to_path_when_in_box_client_is_missing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.dict(os.environ, {"SystemRoot": temporary}), \
+                    patch.object(pairing.shutil, "which", return_value="C:/Git/usr/bin/ssh.exe"):
+                self.assertEqual(pairing._openssh_tool("ssh", windows=True), "C:/Git/usr/bin/ssh.exe")
+
     def test_scan_failure_is_retryable_but_fingerprint_mismatch_is_not(self):
         with tempfile.TemporaryDirectory() as temporary:
             config = Path(temporary) / "config.json"

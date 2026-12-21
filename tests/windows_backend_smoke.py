@@ -22,6 +22,8 @@ def main() -> None:
             **os.environ,
             "HOME": profile,
             "USERPROFILE": profile,
+            "APPDATA": str(Path(profile) / "AppData" / "Roaming"),
+            "LOCALAPPDATA": str(Path(profile) / "AppData" / "Local"),
             "COMPUTE_RELAY_SESSION_TOKEN": token,
             "PYTHONDONTWRITEBYTECODE": "1",
         }
