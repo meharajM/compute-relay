@@ -19,7 +19,8 @@ def _run(*args):
 
 def _runtime():
     root = Path(__file__).resolve().parents[1] / "runtime"
-    if not shutil.which(str(root / "bin/python3")):
+    executable = root / ("python.exe" if sys.platform == "win32" else "bin/python3")
+    if not shutil.which(str(executable)):
         return "missing", "Bundled Python executable not found."
     if Path(sys.prefix).resolve() != root:
         return "unknown", "The running backend is outside the bundled runtime."

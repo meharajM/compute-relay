@@ -117,7 +117,7 @@ The worktree starts from committed files. Uncommitted Mac edits stay on the Mac.
 
 The unpublished v0.2.14 preview supports macOS and Linux Hosts with Linux Workers. It uses a dedicated SSH identity, five-digit comparison on both computers, and Worker-local approval. The packaged preview exposes aggregate status. [v0.2.14 preview setup](docs/getting-started-0.2.14-preview.md)
 
-Windows is not currently supported. Windows Host and Worker roles are planned, with native Host portability and a reviewed Worker security boundary tracked as separate acceptance lanes in the [master plan](plans/single-install-setup.md#windows-host-and-worker-workstream). An Electron package build alone will not qualify Windows Worker support.
+Windows is not supported yet. A Windows x64 Host installer and pairing path are being qualified; the Windows Worker role remains disabled until its native service and task-isolation boundary pass review. See the separate Host and Worker gates in the [master plan](plans/single-install-setup.md#windows-host-and-worker-workstream).
 
 ### Local AI text handoff — source preview
 

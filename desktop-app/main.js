@@ -237,8 +237,9 @@ function getPythonBin() {
   if (!app.isPackaged) {
     return process.env.COMPUTE_RELAY_PYTHON || "python3";
   }
-  const executable = process.platform === "win32" ? "python.exe" : "python3";
-  const bundled = path.join(getRelayRoot(), "runtime", "bin", executable);
+  const bundled = process.platform === "win32"
+    ? path.join(getRelayRoot(), "runtime", "python.exe")
+    : path.join(getRelayRoot(), "runtime", "bin", "python3");
   if (!fs.existsSync(bundled)) {
     throw new Error("The installed Python runtime is missing. Reinstall Compute Relay to restore the app runtime.");
   }

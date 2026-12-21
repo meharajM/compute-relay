@@ -148,6 +148,7 @@ def start_pairing_review(result: dict) -> dict:
     try:
         expires_at = PAIRING_ANNOUNCEMENT.start(
             result["fingerprint"], result["public_key"], share["port"], review.commitment,
+            host_address=share["host"],
         )
     except BaseException:
         PAIRING_REVIEW_SHARE.stop()

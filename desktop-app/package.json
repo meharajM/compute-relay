@@ -13,8 +13,10 @@
     "start": "electron .",
     "stage:runtime:mac": "COMPUTE_RELAY_TARGET=mac bash ../scripts/stage-python-runtime.sh",
     "stage:runtime:linux": "COMPUTE_RELAY_TARGET=linux bash ../scripts/stage-python-runtime.sh",
+    "stage:runtime:win": "powershell -NoProfile -ExecutionPolicy Bypass -File ..\\scripts\\stage-python-runtime-windows.ps1",
     "build:mac": "npm run stage:runtime:mac && electron-builder --config electron-builder.config.js --mac dmg zip",
-    "build:linux": "npm run stage:runtime:linux && electron-builder --config electron-builder.config.js --linux deb"
+    "build:linux": "npm run stage:runtime:linux && electron-builder --config electron-builder.config.js --linux deb",
+    "build:win": "npm run stage:runtime:win && electron-builder --config electron-builder.config.js --win nsis"
   },
   "devDependencies": {
     "electron": "45.6.0",
@@ -98,6 +100,25 @@
           "to": "relay/linux_worker_helper.py"
         }
       ]
+    },
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "runAfterFinish": false
     },
     "deb": {
       "depends": [

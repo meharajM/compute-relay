@@ -60,6 +60,13 @@ class SetupChecksTests(unittest.TestCase):
         })
         self.run_command.assert_not_called()
 
+    def test_windows_host_uses_the_root_python_executable(self):
+        root = checks.Path(checks.__file__).resolve().parents[1] / "runtime"
+        with patch.object(checks.sys, "platform", "win32"), \
+                patch.object(checks.sys, "prefix", str(root)):
+            self.assertEqual(self.states("host")["bundled_runtime"], "ready")
+        self.which.assert_any_call(str(root / "python.exe"))
+
     def test_optional_ai_only_discovers_executable(self):
         self.assertEqual(self.states("ai"), {"magnitude": "ready"})
         self.which.side_effect = lambda name: None

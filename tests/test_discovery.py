@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import socket
+import sys
 import threading
 import time
+import types
 import unittest
 from unittest.mock import Mock, patch
 
@@ -70,6 +72,55 @@ class DiscoveryValidationTests(unittest.TestCase):
         self.assertIsNone(discovery.parse_pairing_record(record, worker_pin, 1121))
         self.assertIsNone(discovery.parse_pairing_record(record.replace("192.168.1.2", "203.0.113.5"), worker_pin, 1000))
         self.assertIsNone(discovery.parse_pairing_record(record.replace(encoded, "invalid-key"), worker_pin, 1000))
+
+
+class WindowsPairingAnnouncementTests(unittest.TestCase):
+    def test_windows_zeroconf_publishes_a_record_the_linux_avahi_parser_accepts(self):
+        encoded = "AAAAC3NzaC1lZDI1NTE5AAAAIGtra2tra2tra2tra2tra2tra2tra2tra2tra2tra2tr"
+        captured = {}
+
+        class ServiceInfo:
+            def __init__(self, *args, **kwargs):
+                captured["args"] = args
+                captured["kwargs"] = kwargs
+                captured["info"] = self
+
+        zeroconf = Mock()
+        zeroconf_module = types.SimpleNamespace(
+            IPVersion=types.SimpleNamespace(V4Only=object()),
+            ServiceInfo=ServiceInfo,
+            Zeroconf=Mock(return_value=zeroconf),
+        )
+        announcement = discovery.PairingAnnouncement()
+        worker = "SHA256:" + "A" * 43
+        commitment = "b" * 64
+        host_address = "192.168.1.8"
+        with patch.object(discovery.platform, "system", return_value="Windows"), \
+                patch.object(discovery.socket, "gethostname", return_value="Windows Host"), \
+                patch.dict(sys.modules, {"zeroconf": zeroconf_module}):
+            expires = announcement.start(worker, f"ssh-ed25519 {encoded}", 45454, commitment,
+                                         host_address=host_address)
+
+            self.assertEqual(captured["args"][0], f"{discovery.PAIRING_SERVICE}.local.")
+            self.assertTrue(captured["args"][1].startswith("Compute Relay "))
+            self.assertEqual(captured["kwargs"]["port"], 45454)
+            self.assertEqual(captured["kwargs"]["addresses"], [socket.inet_aton(host_address)])
+            self.assertEqual(captured["kwargs"]["server"], "Windows-Host.local.")
+            properties = captured["kwargs"]["properties"]
+            record = (f"=;eth0;IPv4;Host;{discovery.PAIRING_SERVICE};local;Windows-Host.local;"
+                      f"{host_address};45454;" + " ".join(f'\"{key}={value}\"' for key, value in properties.items()))
+            request = discovery.parse_pairing_record(record, worker, int(time.time()))
+            self.assertEqual(request["target"], host_address)
+            self.assertEqual(request["commitment"], commitment)
+            self.assertGreaterEqual(expires, int(time.time()))
+
+            resource = announcement._resource
+            announcement.stop()
+            announcement.stop(resource)
+
+        zeroconf.register_service.assert_called_once_with(captured["info"])
+        zeroconf.unregister_service.assert_called_once_with(captured["info"])
+        zeroconf.close.assert_called_once_with()
 
 
 class HostScannerLifecycleTests(unittest.TestCase):

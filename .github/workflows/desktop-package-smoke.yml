@@ -157,6 +157,90 @@ jobs:
           compression-level: 0
 
 
+  windows-package:
+    runs-on: windows-2025
+    environment: preview
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: desktop-app
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned build dependencies
+        shell: pwsh
+        run: |
+          $uvVersion = (Get-Content -Raw uv-build-version).Trim()
+          python -m pip install --disable-pip-version-check "uv==$uvVersion"
+          npm ci
+      - name: Build Windows x64 installer and runtime
+        run: npm run build:win -- --publish never
+      - name: Verify the Windows package and install it for a smoke run
+        shell: pwsh
+        run: |
+          $version = node -p 'require("./package.json").version'
+          $unpacked = Join-Path $PWD 'dist/win-unpacked'
+          $resources = Join-Path $unpacked 'resources'
+          $relay = Join-Path $resources 'relay'
+          $python = Join-Path $relay 'runtime/python.exe'
+          $app = Join-Path $unpacked 'Compute Relay.exe'
+          $installer = Get-ChildItem -LiteralPath (Join-Path $PWD 'dist') -Filter '*.exe' -File |
+            Where-Object { $_.Name -notmatch 'Uninstall' } | Select-Object -First 1
+          if (-not (Test-Path -LiteralPath $app -PathType Leaf)) { throw 'Unpacked Windows app is missing.' }
+          if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Bundled Windows Python is missing.' }
+          if (-not $installer) { throw 'Windows NSIS installer is missing.' }
+          node verify-build.js $resources
+          $env:PYTHONPATH = $relay
+          $env:COMPUTE_RELAY_EXPECTED_SHA = $env:GITHUB_SHA
+          & $python -B -c 'import os; from app.build_info import inspect_build; r = inspect_build(os.environ["PYTHONPATH"]); assert r["verified"] and r["platform"] == "win32" and r["commit"] == os.environ["COMPUTE_RELAY_EXPECTED_SHA"], r'
+          if ($LASTEXITCODE -ne 0) { throw 'Windows build manifest or bundled dependencies failed verification.' }
+          Push-Location $relay
+          try {
+            & $python -B app/relay_app.py --help
+            if ($LASTEXITCODE -ne 0) { throw 'Packaged Windows backend did not start.' }
+            & $python -B -c 'import zeroconf, ifaddr; print("Windows DNS-SD dependencies:", zeroconf.__version__)'
+            if ($LASTEXITCODE -ne 0) { throw 'Packaged Windows DNS-SD dependencies did not import.' }
+          } finally { Pop-Location }
+          $install = Start-Process -FilePath $installer.FullName -ArgumentList '/S' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "NSIS installer failed with exit code $($install.ExitCode)." }
+          $programs = Join-Path $env:LOCALAPPDATA 'Programs'
+          $installedApp = Get-ChildItem -LiteralPath $programs -Filter 'Compute Relay.exe' -File -Recurse |
+            Select-Object -First 1
+          if (-not $installedApp) { throw 'The per-user NSIS install did not create Compute Relay.exe.' }
+          $reinstall = Start-Process -FilePath $installer.FullName -ArgumentList '/S' -Wait -PassThru
+          if ($reinstall.ExitCode -ne 0) { throw "Same-build NSIS reinstall failed with exit code $($reinstall.ExitCode)." }
+          $installedApp = Get-ChildItem -LiteralPath $programs -Filter 'Compute Relay.exe' -File -Recurse |
+            Select-Object -First 1
+          if (-not $installedApp) { throw 'Same-build NSIS reinstall removed Compute Relay.exe.' }
+          $installedResources = Join-Path $installedApp.Directory.FullName 'resources'
+          node verify-build.js $installedResources
+          $installedRelay = Join-Path $installedResources 'relay'
+          $installedPython = Join-Path $installedRelay 'runtime/python.exe'
+          $env:PYTHONPATH = $installedRelay
+          Push-Location $installedRelay
+          try {
+            & $installedPython -B app/relay_app.py --help
+            if ($LASTEXITCODE -ne 0) { throw 'Installed Windows backend did not start.' }
+            & $installedPython -B -c 'import zeroconf; print("Installed DNS-SD provider:", zeroconf.__version__)'
+            if ($LASTEXITCODE -ne 0) { throw 'Installed Windows DNS-SD provider did not import.' }
+          } finally { Pop-Location }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-preview-win-${{ github.sha }}
+          path: |
+            desktop-app/dist/*.exe
+            desktop-app/dist/*.blockmap
+          if-no-files-found: error
+          compression-level: 0
+
+
   sign-candidate:
     if: inputs.signed_candidate && github.ref == 'refs/heads/main'
     needs: package

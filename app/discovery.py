@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import platform
+import re
 import secrets
 import shlex
 import shutil
@@ -106,10 +107,11 @@ class PairingAnnouncement:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._process = None
+        self._resource = None
         self._timer = None
 
-    def start(self, worker: str, public_key: str, port: int, commitment: str) -> int:
+    def start(self, worker: str, public_key: str, port: int, commitment: str,
+              host_address: str | None = None) -> int:
         key, _ = validate_ed25519_public_key(" ".join(public_key.split()[:2]))
         expires_at = int(time.time() + SHARE_TTL_SECONDS)
         args = [
@@ -117,6 +119,8 @@ class PairingAnnouncement:
             f"worker={worker}", f"key={key.split()[1]}", f"expires={expires_at}",
             f"commit={commitment}",
         ]
+        if platform.system() == "Windows":
+            return self._start_windows(args, host_address, expires_at)
         if platform.system() == "Darwin":
             args[2:2] = ["local"]
             command = ["dns-sd", "-R", *args]
@@ -131,27 +135,71 @@ class PairingAnnouncement:
                 pass
             else:
                 raise OSError("The local network discovery service could not publish the request.")
-            self._process = process
+            self._resource = process
             self._timer = threading.Timer(SHARE_TTL_SECONDS, self.stop, args=(process,))
             self._timer.daemon = True
             self._timer.start()
         return expires_at
 
-    def stop(self, expected_process=None) -> None:
+    def _start_windows(self, args: list[str], host_address: str | None, expires_at: int) -> int:
+        if host_address is None:
+            raise OSError("The local IPv4 address for pairing discovery was not provided.")
+        try:
+            address = _local_transfer_address(host_address)
+        except ValueError as error:
+            raise OSError(str(error)) from error
+        try:
+            from zeroconf import IPVersion, ServiceInfo, Zeroconf
+        except ImportError as error:
+            raise OSError("Windows pairing discovery is unavailable. Reinstall Compute Relay.") from error
+
+        hostname = re.sub(r"[^A-Za-z0-9-]", "-", socket.gethostname())[:63].strip("-") or "compute-relay-host"
+        service_type = f"{PAIRING_SERVICE}.local."
+        info = ServiceInfo(
+            service_type,
+            f"{args[0]}.{service_type}",
+            port=int(args[2]),
+            properties={item.split("=", 1)[0]: item.split("=", 1)[1] for item in args[3:]},
+            server=f"{hostname}.local.",
+            addresses=[socket.inet_aton(address)],
+        )
+
         with self._lock:
-            if expected_process is not None and expected_process is not self._process:
+            self.stop()
+            zeroconf = Zeroconf(interfaces=[address], ip_version=IPVersion.V4Only)
+            try:
+                zeroconf.register_service(info)
+            except BaseException:
+                zeroconf.close()
+                raise
+            resource = (zeroconf, info)
+            self._resource = resource
+            self._timer = threading.Timer(SHARE_TTL_SECONDS, self.stop, args=(resource,))
+            self._timer.daemon = True
+            self._timer.start()
+        return expires_at
+
+    def stop(self, expected_resource=None) -> None:
+        with self._lock:
+            if expected_resource is not None and expected_resource is not self._resource:
                 return
-            process, timer = self._process, self._timer
-            self._process = self._timer = None
+            resource, timer = self._resource, self._timer
+            self._resource = self._timer = None
             if timer is not None:
                 timer.cancel()
-            if process is not None and process.poll() is None:
-                process.terminate()
+            if isinstance(resource, tuple):
+                zeroconf, info = resource
                 try:
-                    process.wait(timeout=1)
+                    zeroconf.unregister_service(info)
+                finally:
+                    zeroconf.close()
+            elif resource is not None and resource.poll() is None:
+                resource.terminate()
+                try:
+                    resource.wait(timeout=1)
                 except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+                    resource.kill()
+                    resource.wait()
 
 
 def parse_pairing_record(line: str, worker: str, now: int) -> dict | None:

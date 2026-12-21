@@ -26,7 +26,7 @@ module.exports = {
   },
   linux: { ...build.linux, extraResources: linuxExtraResources },
   afterPack: async ({ appOutDir, arch, electronPlatformName, packager }) => {
-    if (!["linux", "darwin"].includes(electronPlatformName)) return;
+    if (!["linux", "darwin", "win32"].includes(electronPlatformName)) return;
 
     const resourceRoot = electronPlatformName === "darwin"
       ? path.join(appOutDir, packager.appInfo.productFilename + ".app", "Contents", "Resources")
@@ -43,7 +43,8 @@ module.exports = {
         .some(value => value === "true" || value === "1")) {
       args.push("--required");
     }
-    execFileSync("python3", ["-B", ...args], { stdio: "inherit" });
+    const python = electronPlatformName === "win32" ? "python" : "python3";
+    execFileSync(python, ["-B", ...args], { stdio: "inherit" });
 
     if (electronPlatformName === "darwin" && process.env.COMPUTE_RELAY_ADHOC_SIGN === "1") {
       const app = path.join(appOutDir, packager.appInfo.productFilename + ".app");

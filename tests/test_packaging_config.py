@@ -15,6 +15,27 @@ from app.build_info import inspect_build
 
 
 class PackagingConfigTests(unittest.TestCase):
+    def test_windows_package_stages_a_relocatable_host_runtime_and_nsis_installer(self):
+        root = Path(__file__).resolve().parents[1]
+        package = json.loads((root / "desktop-app" / "package.json").read_text())
+        self.assertIn("stage:runtime:win", package["scripts"])
+        self.assertIn("build:win", package["scripts"])
+        self.assertEqual(package["build"]["win"]["target"][0]["target"], "nsis")
+        self.assertEqual(package["build"]["win"]["target"][0]["arch"], ["x64"])
+        self.assertTrue((root / "desktop-app" / package["build"]["win"]["icon"]).is_file())
+        self.assertFalse(package["build"]["nsis"]["perMachine"])
+        requirements = (root / "desktop-app" / "python-runtime-windows-requirements.txt").read_text()
+        self.assertIn("zeroconf==0.154.1", requirements)
+        self.assertIn("ifaddr==0.2.0", requirements)
+        self.assertIn("--require-hashes", (root / "scripts" / "stage-python-runtime-windows.ps1").read_text())
+
+        workflow = (root / ".github" / "workflows" / "desktop-package-smoke.yml").read_text()
+        windows_job = workflow.split("  windows-package:", 1)[1].split("\n\n  sign-candidate:", 1)[0]
+        self.assertIn("runs-on: windows-2025", windows_job)
+        self.assertIn("npm run build:win", windows_job)
+        self.assertIn("NSIS installer", windows_job)
+        self.assertIn("zeroconf", windows_job)
+
     def test_linux_package_requires_graphical_authorization_helper(self):
         package = json.loads((Path(__file__).parents[1] / "desktop-app" / "package.json").read_text())
         self.assertIn("pkexec", package["build"]["deb"]["depends"])
@@ -162,6 +183,14 @@ class BuildInfoPackagingTests(unittest.TestCase):
         (self.root / "linux_worker_helper.py").unlink()
         self.generate(platform="darwin")
         self.assertTrue(inspect_build(self.root)["verified"])
+        self.assertNotIn("linux_worker_helper.py", json.loads(self.manifest.read_text())["files"])
+
+    def test_windows_resources_verify_without_linux_helper(self):
+        (self.root / "linux_worker_helper.py").unlink()
+        self.generate(platform="win32")
+        result = inspect_build(self.root)
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["platform"], "win32")
         self.assertNotIn("linux_worker_helper.py", json.loads(self.manifest.read_text())["files"])
 
     def test_desktop_archive_is_bound_to_manifest(self):
