@@ -103,6 +103,20 @@ class BuildInfoTests(unittest.TestCase):
         self.assertEqual(build_info._inspect_build_windows(self.root),
                          {"verified": True, "status": "verified", **self.identity})
 
+    def test_windows_path_verifier_reports_a_manifest_reparse_point_as_unreadable(self):
+        self.identity["platform"] = "win32"
+        self.write_manifest()
+        real_lstat = os.lstat
+
+        def reparse_manifest(path):
+            if os.fspath(path) == os.path.join(str(self.root), "build-info.json"):
+                return SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=0x400, st_size=1)
+            return real_lstat(path)
+
+        with patch.object(build_info.os, "lstat", side_effect=reparse_manifest):
+            self.assertEqual(build_info._inspect_build_windows(self.root),
+                             {"status": "unreadable", "verified": False})
+
     def test_windows_path_verifier_rejects_a_reparse_like_app_directory(self):
         self.identity["platform"] = "win32"
         self.write_manifest()

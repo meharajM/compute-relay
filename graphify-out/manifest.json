@@ -601,10 +601,10 @@
     "semantic_hash": ""
   },
   "app/build_info.py": {
-    "mtime": 1797835996.9719818,
-    "seen": 1797836144.804686,
-    "ast_hash": "698d7b9bff46e3f5773aa22607a1c5b8",
-    "semantic_hash": "698d7b9bff46e3f5773aa22607a1c5b8"
+    "mtime": 1797836429.4242947,
+    "seen": 1797836509.064068,
+    "ast_hash": "feb50f043bc0820f9d2ef939fcaf3ab9",
+    "semantic_hash": "feb50f043bc0820f9d2ef939fcaf3ab9"
   },
   "app/setup_ai.py": {
     "mtime": 1797535453.0620255,
@@ -625,10 +625,10 @@
     "semantic_hash": "5e10e58c76548620061052ef2facd780"
   },
   "tests/test_build_info.py": {
-    "mtime": 1797836106.4315758,
-    "seen": 1797836144.82035,
-    "ast_hash": "706cc340b42a2b306e495998ee287802",
-    "semantic_hash": "706cc340b42a2b306e495998ee287802"
+    "mtime": 1797836446.2425334,
+    "seen": 1797836509.072053,
+    "ast_hash": "36ba2cadb4646f3e08b78576635c850b",
+    "semantic_hash": "36ba2cadb4646f3e08b78576635c850b"
   },
   "tests/test_setup_ai.py": {
     "mtime": 1797535453.2270174,

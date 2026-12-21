@@ -136,8 +136,9 @@ def _inspect_build_windows(root):
             return {"status": "unreadable", "verified": False}
         manifest = os.path.join(base, _MANIFEST)
         info = os.lstat(manifest)
-        if (not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_MANIFEST or
-                getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+        if getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+            return {"status": "unreadable", "verified": False}
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_MANIFEST:
             raise ValueError("unsafe or oversized manifest")
         with open(manifest, "rb") as stream:
             raw = stream.read(_MAX_MANIFEST + 1)
